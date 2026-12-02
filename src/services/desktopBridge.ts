@@ -8,7 +8,7 @@ import type {
 import { invokeDesktop, isRunningInWebView2, sendWindowControl } from './desktopHostBridge';
 import { idbGet, idbSet } from './indexedDbStorage';
 
-const DEFAULT_REPO_PATH = 'Documents\\ULM Library Data';
+const DEFAULT_REPO_PATH = 'Documents\\Digital Library Data';
 const REPO_PATH_STORAGE_KEY = 'ulm_library_repo_path_v1';
 const REPO_DIR_HANDLE_IDB_KEY = 'ulm_repo_dir_handle';
 const LEGACY_REPO_DIR_HANDLE_IDB_KEY = 'repo_dir_handle';
@@ -443,10 +443,27 @@ export async function saveBinaryExport(
     const link = document.createElement('a');
     link.href = url;
     link.download = defaultName;
+    link.style.position = 'fixed';
+    link.style.left = '-9999px';
+    link.style.top = '0';
+    link.style.opacity = '0';
+    link.style.pointerEvents = 'none';
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setTimeout(() => {
+      try {
+        link.remove();
+      } catch {
+        // ignore cleanup error
+      }
+    }, 300);
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore revoke error
+      }
+    }, 30_000);
     return true;
   } catch {
     return false;

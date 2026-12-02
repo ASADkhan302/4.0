@@ -22,6 +22,9 @@ import { MemberCard } from '../cards/MemberCard';
 import { PhotoCropModal } from '../shared/PhotoCropModal';
 import { resolveMemberCardStanding } from '../../utils/memberStanding';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
+import { getSanitizedShortCode, useSystemSettings } from '../../utils/themeTransition';
+import { getLocalTodayIso, getRolePolicy } from '../../utils/circulationRules';
+import { Button } from '../ui/cnippet-button';
 
 interface AddEditBorrowerModalProps {
   isOpen: boolean;
@@ -32,6 +35,7 @@ interface AddEditBorrowerModalProps {
   allBorrowers: Borrower[];
   onOpenExisting?: (borrowerId: string) => void;
   onCreated?: (borrower: Borrower) => void;
+  onIssueCard?: (borrower: Borrower) => void;
 }
 
 const DEFAULT_DEPARTMENTS = [
@@ -106,8 +110,40 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
   allBorrowers,
   onOpenExisting,
   onCreated,
+  onIssueCard,
 }) => {
   const isEditMode = Boolean(borrowerToEdit);
+  const sysSettings = useSystemSettings();
+  const shortCode = getSanitizedShortCode();
+  const showRtlField = sysSettings.enable_rtl_secondary_fields !== false;
+  const secondaryScriptLabel = (sysSettings.secondary_script_label || 'Urdu').trim() || 'Urdu';
+
+  const departmentOptions = useMemo(() => {
+    const base =
+      Array.isArray(sysSettings.departments) && sysSettings.departments.length > 0
+        ? sysSettings.departments
+        : DEFAULT_DEPARTMENTS;
+    return base;
+  }, [sysSettings.departments]);
+
+  const degreeLevelOptions = useMemo(() => {
+    const base =
+      Array.isArray(sysSettings.degree_levels) && sysSettings.degree_levels.length > 0
+        ? sysSettings.degree_levels
+        : DEGREE_LEVELS;
+    return Array.from(new Set([...base, 'Other']));
+  }, [sysSettings.degree_levels]);
+
+  const sessionOptions = useMemo(() => {
+    return Array.isArray(sysSettings.academic_sessions) && sysSettings.academic_sessions.length > 0
+      ? sysSettings.academic_sessions
+      : ['FA24', 'SP25', 'FA25', 'SP26', 'FA26'];
+  }, [sysSettings.academic_sessions]);
+
+  const defaultDept = departmentOptions[0] || 'General';
+  const defaultDegree = degreeLevelOptions[0] || 'BS';
+  const defaultSession = sessionOptions[sessionOptions.length - 1] || 'FA26';
+  const defaultStudentLimit = getRolePolicy('Student', sysSettings).max_books;
 
   // Form Fields
   const [role, setRole] = useState<BorrowerRole>('Student');
@@ -115,15 +151,15 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
   const [name, setName] = useState('');
   const [nameUrdu, setNameUrdu] = useState('');
   const [fatherName, setFatherName] = useState('');
-  const [department, setDepartment] = useState('Computer Science');
+  const [department, setDepartment] = useState(defaultDept);
   const [customDept, setCustomDept] = useState('');
   
   // Student Specific
   const [rollNumber, setRollNumber] = useState('');
-  const [degreeLevel, setDegreeLevel] = useState('BS');
+  const [degreeLevel, setDegreeLevel] = useState(defaultDegree);
   const [studyMode, setStudyMode] = useState('Regular');
-  const [program, setProgram] = useState('Computer Science');
-  const [session, setSession] = useState('FA23');
+  const [program, setProgram] = useState(defaultDept);
+  const [session, setSession] = useState(defaultSession);
   const [semester, setSemester] = useState<number>(1);
 
   // Faculty / Staff Specific
@@ -136,9 +172,9 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState('');
   const [photoUrl, setPhotoUrl] = useState('');
-  const [joinedDate, setJoinedDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [joinedDate, setJoinedDate] = useState(() => getLocalTodayIso());
   const [validUntil, setValidUntil] = useState('');
-  const [borrowLimit, setBorrowLimit] = useState(3);
+  const [borrowLimit, setBorrowLimit] = useState(defaultStudentLimit);
   const [status, setStatus] = useState<BorrowerStatus>('active');
   const [notes, setNotes] = useState('');
 
@@ -168,6 +204,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
   });
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const modalBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Load draft or populate for edit
   useEffect(() => {
@@ -179,9 +216,9 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       setName(borrowerToEdit.name || '');
       setNameUrdu(borrowerToEdit.name_urdu || '');
       setFatherName(borrowerToEdit.father_name || '');
-      setDepartment(borrowerToEdit.department || 'Computer Science');
+      setDepartment((borrowerToEdit.department || '').trim() || defaultDept);
       setRollNumber(borrowerToEdit.roll_number || '');
-      setDegreeLevel(borrowerToEdit.degree_level || 'BS');
+      setDegreeLevel(borrowerToEdit.degree_level || defaultDegree);
       setStudyMode(borrowerToEdit.study_mode || 'Regular');
       setProgram(borrowerToEdit.program || '');
       setSession(borrowerToEdit.session || '');
@@ -200,7 +237,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
           borrowerToEdit.photo ||
           ''
       );
-      setJoinedDate(borrowerToEdit.joined_date || new Date().toISOString().split('T')[0]);
+      setJoinedDate(borrowerToEdit.joined_date || getLocalTodayIso());
       setValidUntil(borrowerToEdit.valid_until || '');
       setBorrowLimit(borrowerToEdit.borrow_limit || (borrowerToEdit.role === 'Faculty' ? 10 : borrowerToEdit.role === 'Staff' ? 5 : 3));
       setStatus(borrowerToEdit.status || 'active');
@@ -219,12 +256,12 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
           setName(draft.name || '');
           setNameUrdu(draft.nameUrdu || '');
           setFatherName(draft.fatherName || '');
-          setDepartment(draft.department || 'Computer Science');
+          setDepartment((draft.department || '').trim() || defaultDept);
           setRollNumber(draft.rollNumber || '');
-          setDegreeLevel(draft.degreeLevel || 'BS');
+          setDegreeLevel(draft.degreeLevel || defaultDegree);
           setStudyMode(draft.studyMode || 'Regular');
-          setProgram(draft.program || 'Computer Science');
-          setSession(draft.session || 'FA23');
+          setProgram((draft.program || '').trim() || defaultDept);
+          setSession(draft.session || defaultSession);
           setSemester(draft.semester || 1);
           setEmployeeNo(draft.employeeNo || '');
           setDesignation(draft.designation || 'Assistant Professor');
@@ -233,11 +270,14 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
           setEmail(draft.email || '');
           setAddress(draft.address || '');
           setPhotoUrl(draft.photoUrl || '');
-          setJoinedDate(draft.joinedDate || new Date().toISOString().split('T')[0]);
-          setValidUntil(draft.validUntil || computeStudentValidUntil(draft.session || 'FA23', draft.degreeLevel || 'BS'));
-          setBorrowLimit(draft.borrowLimit || 3);
+          setJoinedDate(draft.joinedDate || getLocalTodayIso());
+          setValidUntil(draft.validUntil || computeStudentValidUntil(draft.session || defaultSession, draft.degreeLevel || defaultDegree));
+          setBorrowLimit(draft.borrowLimit || defaultStudentLimit);
           setStatus(draft.status || 'active');
           setNotes(draft.notes || '');
+          setDuplicateError(null);
+          setSamePersonWarning(null);
+          setFormError(null);
         } else {
           resetNewForm();
         }
@@ -253,12 +293,12 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
     setName('');
     setNameUrdu('');
     setFatherName('');
-    setDepartment('Computer Science');
+    setDepartment(defaultDept);
     setRollNumber('');
-    setDegreeLevel('BS');
+    setDegreeLevel(defaultDegree);
     setStudyMode('Regular');
-    setProgram('Computer Science');
-    setSession('FA23');
+    setProgram(defaultDept);
+    setSession(defaultSession);
     setSemester(1);
     setEmployeeNo('');
     setDesignation('Assistant Professor');
@@ -267,9 +307,9 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
     setEmail('');
     setAddress('');
     setPhotoUrl('');
-    setJoinedDate(new Date().toISOString().split('T')[0]);
-    setValidUntil(computeStudentValidUntil('FA23', 'BS'));
-    setBorrowLimit(3);
+    setJoinedDate(getLocalTodayIso());
+    setValidUntil(computeStudentValidUntil(defaultSession, defaultDegree));
+    setBorrowLimit(getRolePolicy('Student', sysSettings).max_books);
     setStatus('active');
     setNotes('');
     setDuplicateError(null);
@@ -355,18 +395,15 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
     notes,
   ]);
 
-  // Adjust default limit when role changes
+  // Adjust default limit from Universal Role Policies when role changes
   const handleRoleChange = (newRole: BorrowerRole) => {
     setRole(newRole);
     if (!isEditMode) {
-      if (newRole === 'Faculty') {
-        setBorrowLimit(10);
-        setValidUntil('');
-      } else if (newRole === 'Staff') {
-        setBorrowLimit(5);
+      const policy = getRolePolicy(newRole, sysSettings);
+      setBorrowLimit(policy.max_books);
+      if (newRole === 'Faculty' || newRole === 'Staff') {
         setValidUntil('');
       } else {
-        setBorrowLimit(3);
         setValidUntil(computeStudentValidUntil(session, degreeLevel));
       }
     }
@@ -383,7 +420,10 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       return;
     }
 
-    const match = trimmed.match(/^ULM-([A-Z]{2}\d{2})-([A-Z]+)-(\d{3,4})$/i);
+    const shortCode = (sysSettings.short_code || getSanitizedShortCode() || 'LIB').toUpperCase();
+    const escapedCode = shortCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const idPattern = new RegExp(`^${escapedCode}-([A-Z]{2}\\d{2})-([A-Z]+)-(\\d{3,4})$`, 'i');
+    const match = trimmed.match(idPattern);
     if (match) {
       setIdPatternWarning(null);
       if (role === 'Student') {
@@ -394,12 +434,12 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
         setValidUntil(computeStudentValidUntil(detectedSession, degreeLevel));
       }
     } else {
-      setIdPatternWarning('Format note: Standard student ID follows pattern ULM-FA23-BCS-042 (Faculty & Staff IDs may vary).');
+      setIdPatternWarning(`Format note: Standard student ID follows pattern ${shortCode}-FA26-BCS-042 (Faculty & Staff IDs may vary).`);
     }
 
     // Live duplicate check
     const existing = allBorrowers.find(
-      b => (b.university_id || b.student_id).trim().toUpperCase() === trimmed.toUpperCase() && 
+      b => (b.university_id || b.student_id || '').trim().toUpperCase() === trimmed.toUpperCase() && 
            b.status !== 'left' &&
            (!borrowerToEdit || b.id !== borrowerToEdit.id)
     );
@@ -421,8 +461,8 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
     const cleanPhone = phone.replace(/\D/g, '');
     if (cleanPhone.length >= 7) {
       const match = allBorrowers.find(
-        b => b.name.toLowerCase().trim() === name.toLowerCase().trim() &&
-             b.phone.replace(/\D/g, '') === cleanPhone &&
+        b => (b.name || '').toLowerCase().trim() === name.toLowerCase().trim() &&
+             (b.phone || '').replace(/\D/g, '') === cleanPhone &&
              (!borrowerToEdit || b.id !== borrowerToEdit.id)
       );
       if (match) {
@@ -505,60 +545,80 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
     }
   };
 
-  // Pakistani phone normalizer
-  const normalizePakistaniPhone = (raw: string): string => {
-    let digits = raw.replace(/\D/g, '');
-    if (digits.startsWith('92') && digits.length >= 12) {
+  // Universal phone normalizer (preserves Pakistani 03XX-XXXXXXX auto-format, accepts any international format)
+  const normalizePhoneNumber = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    let digits = trimmed.replace(/\D/g, '');
+    if (digits.startsWith('0092') && digits.length === 14) {
+      digits = '0' + digits.substring(4);
+    } else if (digits.startsWith('92') && digits.length === 12) {
       digits = '0' + digits.substring(2);
     }
     if (digits.length === 11 && digits.startsWith('03')) {
       return `${digits.substring(0, 4)}-${digits.substring(4)}`;
     }
-    return raw.trim();
+    return trimmed;
+  };
+
+  const reportValidationError = (message: string, title: string = 'Check Required Fields') => {
+    setFormError(message);
+    modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    notifyGlassToast({
+      type: 'warning',
+      title,
+      message,
+    });
   };
 
   // Collect & Validate
-  const handleSave = (isSaveAndNext: boolean = false) => {
+  const handleSave = (mode: 'save' | 'saveAndNext' | 'saveAndCard' = 'save') => {
     setFormError(null);
 
     if (!universityId.trim()) {
-      setFormError('University ID is required.');
+      reportValidationError('University ID is required.');
       return;
     }
     if (!name.trim()) {
-      setFormError('Full Name is required.');
-      return;
-    }
-    if (!department.trim()) {
-      setFormError('Department is required.');
+      reportValidationError('Full Name is required.');
       return;
     }
 
-    // Phone validation
-    const normPhone = normalizePakistaniPhone(phone);
-    if (phone.trim() && !/^(\+92\s?3\d{2}|03\d{2})[- ]?\d{7}$/.test(phone.trim())) {
-      setFormError('Please enter a valid Pakistani phone number format (03XX-XXXXXXX or +92 3XX XXXXXXX).');
+    const resolvedDepartment = department.trim() || defaultDept;
+    if (!resolvedDepartment) {
+      reportValidationError('Department is required.');
       return;
     }
+
+    // Universal flexible phone validation (optional; if provided, accept 7–16 digits in any international/local format)
+    const trimmedPhone = phone.trim();
+    const phoneDigits = trimmedPhone.replace(/\D/g, '');
+    if (trimmedPhone && (phoneDigits.length < 7 || phoneDigits.length > 16)) {
+      reportValidationError('Please enter a valid phone number (7 to 16 digits), or leave it blank.');
+      return;
+    }
+    const normPhone = normalizePhoneNumber(trimmedPhone);
 
     // Email validation
     if (email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-      setFormError('Please enter a valid university email address.');
+      reportValidationError('Please enter a valid university email address.');
       return;
     }
 
     // Check duplicate ID again
     const dup = allBorrowers.find(
-      b => (b.university_id || b.student_id).trim().toUpperCase() === universityId.trim().toUpperCase() &&
+      b => (b.university_id || b.student_id || '').trim().toUpperCase() === universityId.trim().toUpperCase() &&
            b.status !== 'left' &&
            (!borrowerToEdit || b.id !== borrowerToEdit.id)
     );
     if (dup) {
+      const dupMsg = `University ID "${universityId.trim().toUpperCase()}" is already assigned to ${dup.name}.`;
       setDuplicateError({
         message: `Already exists: ${dup.name}`,
         existingId: dup.id,
         existingName: dup.name
       });
+      reportValidationError(dupMsg, 'Duplicate University ID');
       return;
     }
 
@@ -569,7 +629,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       name: name.trim(),
       name_urdu: nameUrdu.trim() || undefined,
       father_name: role === 'Student' ? fatherName.trim() : undefined,
-      department: department.trim(),
+      department: resolvedDepartment,
       roll_number: role === 'Student' ? (rollNumber.trim() || undefined) : undefined,
       degree_level: role === 'Student' ? degreeLevel : undefined,
       study_mode: role === 'Student' ? studyMode : undefined,
@@ -579,15 +639,11 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       employee_no: role !== 'Student' ? (employeeNo.trim() || undefined) : undefined,
       designation: role !== 'Student' ? designation.trim() : undefined,
       blood_group: bloodGroup !== 'Unknown' ? bloodGroup : undefined,
-      phone: normPhone || '0300-0000000',
+      phone: normPhone,
       email: email.trim() || undefined,
       address: address.trim() || undefined,
       photo_url: photoUrl || undefined,
-      photo_path: photoUrl || undefined,
-      photoUrl: photoUrl || undefined,
-      photoDataUrl: photoUrl || undefined,
-      photo: photoUrl || undefined,
-      joined_date: joinedDate || new Date().toISOString().split('T')[0],
+      joined_date: joinedDate || getLocalTodayIso(),
       valid_until: validUntil ? validUntil : null,
       borrow_limit: borrowLimit,
       status,
@@ -599,6 +655,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       const res = onUpdate(borrowerToEdit.id, borrowerPayload);
       if (!res.success) {
         setFormError(res.message);
+        modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
       onClose();
@@ -606,6 +663,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       const res = onSave(borrowerPayload);
       if (!res.success) {
         setFormError(res.message);
+        modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
         if (res.existingBorrowerId) {
           setDuplicateError({
             message: res.message,
@@ -618,7 +676,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       // Save fields to memory for "Save & Next" and "Same as above"
       const remembered = {
         role,
-        department,
+        department: resolvedDepartment,
         degreeLevel,
         studyMode,
         program,
@@ -637,11 +695,13 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
         // ignore
       }
 
-      if (res.borrower && onCreated) {
-        onCreated(res.borrower);
+      try {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      } catch {
+        // ignore
       }
 
-      if (isSaveAndNext) {
+      if (mode === 'saveAndNext') {
         setUniversityId('');
         setName('');
         setNameUrdu('');
@@ -657,16 +717,19 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
         setDuplicateError(null);
         setSamePersonWarning(null);
         setFormError(null);
-        try {
-          localStorage.removeItem(DRAFT_STORAGE_KEY);
-        } catch {
-          // ignore
+        modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      } else if (mode === 'saveAndCard') {
+        onClose();
+        if (res.borrower) {
+          if (onIssueCard) {
+            onIssueCard(res.borrower);
+          } else if (onCreated) {
+            onCreated(res.borrower);
+          }
         }
       } else {
-        try {
-          localStorage.removeItem(DRAFT_STORAGE_KEY);
-        } catch {
-          // ignore
+        if (res.borrower && onCreated) {
+          onCreated(res.borrower);
         }
         onClose();
       }
@@ -679,9 +742,9 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
     if (e.key === 'Enter' && (e.target as HTMLElement).tagName !== 'TEXTAREA') {
       e.preventDefault();
       if (isEditMode) {
-        handleSave(false);
+        handleSave('save');
       } else {
-        handleSave(true);
+        handleSave('saveAndNext');
       }
     } else if (e.key === 'Escape') {
       onClose();
@@ -690,7 +753,8 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
 
   // Live Card Preview Data Object
   const previewMember: Borrower = useMemo(() => {
-    const uid = universityId.trim().toUpperCase() || 'ULM-FA23-BCS-042';
+    const shortCode = (sysSettings.short_code || getSanitizedShortCode() || 'LIB').toUpperCase();
+    const uid = universityId.trim().toUpperCase() || `${shortCode}-FA26-BCS-042`;
     return {
       id: borrowerToEdit?.id || 'temp-preview',
       role,
@@ -713,10 +777,6 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
       email: email || undefined,
       address: address || undefined,
       photo_url: photoUrl || undefined,
-      photo_path: photoUrl || undefined,
-      photoUrl: photoUrl || undefined,
-      photoDataUrl: photoUrl || undefined,
-      photo: photoUrl || undefined,
       joined_date: joinedDate,
       valid_until: validUntil || (role === 'Student' ? '2027-06-30' : 'PERMANENT'),
       borrow_limit: borrowLimit,
@@ -765,27 +825,27 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
   return createPortal(
     <>
       <div
-        className="ulm-modal-backdrop fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-md"
+        className="fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-3 sm:p-5 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
         onKeyDown={handleKeyDown}
         role="dialog"
         aria-modal="true"
         aria-labelledby="borrower-dialog-title"
       >
-        {/* Unified Frosted Crystal Modal Container */}
+        {/* Unified 65% Frosted Crystal Modal Container */}
         <div
-          className="ulm-modal-dialog ulm-preserve-glass w-full max-w-[1040px] max-h-[90vh] flex flex-col rounded-[26px] bg-gradient-to-br from-white/95 via-white/90 to-white/85 dark:from-[#1B1130]/95 dark:via-[#130B24]/95 dark:to-[#0D071A]/95 backdrop-blur-2xl backdrop-saturate-[180%] border border-white/80 dark:border-white/[0.14] shadow-[0_28px_80px_rgba(15,23,42,0.32)] dark:shadow-[0_28px_80px_rgba(0,0,0,0.85)] overflow-hidden transition-all text-slate-900 dark:text-slate-100"
+          className="ulm-glass-modal-65 w-full max-w-[1040px] max-h-[90vh] flex flex-col rounded-[26px] overflow-hidden transition-all text-slate-900 dark:text-slate-100"
         >
           {/* Header */}
-          <div className="shrink-0 px-6 py-4 bg-white/70 dark:bg-white/[0.03] border-b border-slate-200/80 dark:border-white/[0.10] flex items-center justify-between gap-3">
+          <div className="shrink-0 px-6 py-4 border-b border-slate-300/65 dark:border-white/10 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-amber-500/[0.14] border border-amber-500/35 flex items-center justify-center text-amber-700 dark:text-[#FFD147] shrink-0">
-                <UserPlus className="w-4 h-4" />
+              <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                <UserPlus className="w-4 h-4" strokeWidth={2} />
               </div>
               <div className="min-w-0">
                 <h2 id="borrower-dialog-title" className="text-sm sm:text-base font-bold text-slate-900 dark:text-white font-cinzel leading-tight tracking-wide truncate">
                   {isEditMode ? 'Edit Library Borrower Profile' : 'Enroll Borrower (Add Person)'}
                 </h2>
-                <p className="text-[11px] text-slate-600 dark:text-[#B3AABD] font-sans mt-0.5 truncate">
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 font-sans mt-0.5 truncate">
                   Institutional Registration · Smart CR80 Member Identification System
                 </p>
               </div>
@@ -793,24 +853,27 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
 
             <div className="flex items-center gap-2 shrink-0">
               {/* Mobile Card Preview Toggle Button */}
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="xs"
                 onClick={() => setShowMobilePreview(!showMobilePreview)}
-                className="lg:hidden px-3 py-1.5 rounded-xl bg-amber-500/[0.14] border border-amber-500/35 text-amber-800 dark:text-[#FFD147] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="lg:hidden"
               >
-                <CreditCard className="w-3.5 h-3.5" />
+                <CreditCard className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Card Preview</span>
                 {showMobilePreview ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon-sm"
                 onClick={onClose}
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white bg-slate-100/80 hover:bg-slate-200/80 dark:bg-white/[0.05] dark:hover:bg-white/[0.12] border border-slate-200/80 dark:border-white/[0.10] transition-colors cursor-pointer"
                 aria-label="Close dialog"
               >
-                <X className="w-4 h-4 stroke-[2.5]" />
-              </button>
+                <X className="w-4 h-4" strokeWidth={2} />
+              </Button>
             </div>
           </div>
 
@@ -818,7 +881,10 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
           <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
 
             {/* LEFT FORM COLUMN (lg:col-span-7) */}
-            <div className="lg:col-span-7 overflow-y-auto p-5 sm:p-6 space-y-4 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-white/[0.10]">
+            <div
+              ref={modalBodyRef}
+              className="lg:col-span-7 overflow-y-auto p-5 sm:p-6 space-y-4 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-white/[0.10]"
+            >
 
               {/* Form Error Banner */}
               {formError && (
@@ -925,10 +991,15 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="ulm_member_uid_nofill"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     required
                     value={universityId}
                     onChange={(e) => handleUniversityIdChange(e.target.value)}
-                    placeholder="e.g. ULM-FA23-BCS-042"
+                    placeholder={`e.g. ${shortCode}-${defaultSession}-042`}
                     className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-[12.5px] font-['JetBrains_Mono'] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B] focus:ring-2 focus:ring-[#BC881B]/20 transition-all"
                   />
                 </div>
@@ -951,14 +1022,18 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                 </p>
               )}
 
-              {/* 2. Full Name (English) & Name in Urdu (اردو نام) Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-end">
+              {/* 2. Full Name & Optional Secondary RTL Script Name Row */}
+              <div className={`grid grid-cols-1 ${showRtlField ? 'sm:grid-cols-2' : ''} gap-3.5 items-end`}>
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap truncate mb-1.5 font-['Plus_Jakarta_Sans']">
-                    Full Name (English) <span className="text-amber-600 dark:text-[#FFD147]">*</span>
+                    Full Name {showRtlField ? '(English)' : ''} <span className="text-amber-600 dark:text-[#FFD147]">*</span>
                   </label>
                   <input
                     type="text"
+                    name="ulm_member_fullname_nofill"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-form-type="other"
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
@@ -967,20 +1042,22 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label className="block text-[11px] font-semibold text-amber-800 dark:text-[#FFD147] whitespace-nowrap truncate mb-1.5 font-['Plus_Jakarta_Sans']">
-                    Name in Urdu (اردو نام)
-                  </label>
-                  <input
-                    type="text"
-                    dir="rtl"
-                    value={nameUrdu}
-                    onChange={(e) => setNameUrdu(e.target.value)}
-                    placeholder="محمد بلال احمد"
-                    className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-sm text-amber-800 dark:text-[#FFD147] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B] focus:ring-2 focus:ring-[#BC881B]/20 font-urdu transition-all"
-                    style={{ fontFamily: 'var(--font-urdu)' }}
-                  />
-                </div>
+                {showRtlField && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-amber-800 dark:text-[#FFD147] whitespace-nowrap truncate mb-1.5 font-['Plus_Jakarta_Sans']">
+                      Name in {secondaryScriptLabel}
+                    </label>
+                    <input
+                      type="text"
+                      dir="rtl"
+                      value={nameUrdu}
+                      onChange={(e) => setNameUrdu(e.target.value)}
+                      placeholder={secondaryScriptLabel === 'Urdu' ? 'محمد بلال احمد' : `${secondaryScriptLabel} script name...`}
+                      className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-sm text-amber-800 dark:text-[#FFD147] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B] focus:ring-2 focus:ring-[#BC881B]/20 font-urdu transition-all"
+                      style={{ fontFamily: 'var(--font-urdu)' }}
+                    />
+                  </div>
+                )}
               </div>
 
               {/* 3. STUDENT ACADEMIC PROFILE (Only for students) */}
@@ -1014,7 +1091,10 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                       <CustomSelect
                         value={degreeLevel}
                         onChange={(val) => handleDegreeLevelChange(String(val))}
-                        options={DEGREE_LEVELS.map((d) => ({ value: d, label: d }))}
+                        options={Array.from(new Set([...degreeLevelOptions, ...(degreeLevel ? [degreeLevel] : [])])).map((d) => ({ value: d, label: d }))}
+                        allowAdd
+                        onAddNew={(newDeg) => handleDegreeLevelChange(newDeg)}
+                        addNewPlaceholder="Type custom degree..."
                         compact
                       />
                     </div>
@@ -1042,7 +1122,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                         type="text"
                         value={program}
                         onChange={(e) => setProgram(e.target.value)}
-                        placeholder="e.g. Computer Science"
+                        placeholder={`e.g. ${defaultDept}`}
                         className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-[12.5px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B]"
                       />
                     </div>
@@ -1053,11 +1133,17 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                       </label>
                       <input
                         type="text"
+                        list="universal-academic-sessions-list"
                         value={session}
                         onChange={(e) => handleSessionChange(e.target.value)}
-                        placeholder="e.g. FA23, SP24"
+                        placeholder={`e.g. ${sessionOptions.slice(-2).join(', ')}`}
                         className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-[12.5px] font-['JetBrains_Mono'] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B]"
                       />
+                      <datalist id="universal-academic-sessions-list">
+                        {sessionOptions.map((s) => (
+                          <option key={s} value={s} />
+                        ))}
+                      </datalist>
                     </div>
 
                     <div>
@@ -1119,7 +1205,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                         type="text"
                         value={employeeNo}
                         onChange={(e) => setEmployeeNo(e.target.value)}
-                        placeholder="e.g. EMP-1042 or ULM-FAC-05"
+                        placeholder={`e.g. EMP-1042 or ${shortCode}-FAC-05`}
                         className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-[12.5px] font-['JetBrains_Mono'] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B]"
                       />
                     </div>
@@ -1135,7 +1221,9 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                 <CustomSelect
                   value={department}
                   onChange={(val) => setDepartment(val)}
-                  options={Array.from(new Set([...DEFAULT_DEPARTMENTS, ...(customDept ? [customDept] : [])])).map((d) => ({ value: d, label: d }))}
+                  options={Array.from(
+                    new Set([...departmentOptions, ...(department ? [department] : []), ...(customDept ? [customDept] : [])])
+                  ).map((d) => ({ value: d, label: d }))}
                   searchable
                   allowAdd
                   onAddNew={(newDept) => {
@@ -1151,13 +1239,18 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-end">
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap truncate mb-1.5 font-['Plus_Jakarta_Sans']">
-                    Mobile Phone (03XX-XXXXXXX)
+                    Mobile Phone
                   </label>
                   <input
                     type="text"
+                    name="member_contact_phone_nofill"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
-                    placeholder="0300-1234567 or +92 300..."
+                    placeholder="Phone number (Optional)"
                     className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-[12.5px] font-['JetBrains_Mono'] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B]"
                   />
                 </div>
@@ -1168,9 +1261,14 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                   </label>
                   <input
                     type="email"
+                    name="member_university_email_nofill"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="member@ulm.edu.pk (Optional)"
+                    placeholder="member@university.edu (Optional)"
                     className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-[12.5px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B]"
                   />
                 </div>
@@ -1185,7 +1283,7 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                   type="text"
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  placeholder="e.g. Hostels / Lakki Marwat Campus Address"
+                  placeholder="e.g. Campus Hostel / Residential Address"
                   className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-[12.5px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#BC881B]"
                 />
               </div>
@@ -1252,32 +1350,34 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <button
+                  <Button
                     type="button"
+                    variant="light-white"
+                    size="sm"
                     onClick={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
                       photoInputRef.current?.click();
                     }}
-                    className="!inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-slate-800 dark:text-white border border-slate-300/90 dark:border-white/[0.14] text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
                   >
-                    <Upload className="w-3.5 h-3.5 text-amber-600 dark:text-[#FFD147]" />
+                    <Upload className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>{photoUrl ? 'Change' : 'Upload'}</span>
-                  </button>
+                  </Button>
                   {photoUrl && (
-                    <button
+                    <Button
                       type="button"
+                      variant="destructive-outline"
+                      size="icon-sm"
                       onClick={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
                         setPhotoUrl('');
                       }}
-                      className="p-2 rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-500/12 border border-rose-400/35 cursor-pointer transition-colors"
                       title="Remove photo"
                       aria-label="Remove portrait photo"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                      <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
+                    </Button>
                   )}
                 </div>
               </div>
@@ -1474,41 +1574,58 @@ export const AddEditBorrowerModal: React.FC<AddEditBorrowerModalProps> = ({
           </div>
 
           {/* Footer Actions */}
-          <div className="shrink-0 px-6 py-4 bg-white/80 dark:bg-white/[0.03] border-t border-slate-200/80 dark:border-white/[0.10] flex flex-wrap items-center justify-between gap-3">
-            <span className="text-[11px] font-mono text-slate-500 dark:text-[#B3AABD]">
+          <div className="shrink-0 px-6 py-4 border-t border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
               {isEditMode ? 'Editing Borrower Profile' : 'Tip: Press [Enter] for rapid "Save & Next"'}
             </span>
 
-            <div className="flex items-center gap-2.5">
-              <button
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Button
                 type="button"
+                variant="light-white"
+                size="default"
                 onClick={onClose}
-                className="h-9 px-4 rounded-xl bg-slate-200/85 hover:bg-slate-300/85 dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-slate-800 dark:text-slate-100 border border-slate-300/80 dark:border-white/[0.14] text-xs font-semibold transition-colors cursor-pointer"
               >
                 Cancel
-              </button>
+              </Button>
 
               {!isEditMode && (
-                <button
+                <Button
                   type="button"
-                  onClick={() => handleSave(true)}
+                  variant="secondary"
+                  size="default"
+                  onClick={() => handleSave('saveAndNext')}
                   disabled={Boolean(duplicateError)}
-                  className="h-9 px-4 rounded-xl bg-amber-500/[0.14] hover:bg-amber-500/25 text-amber-900 dark:text-[#FFD147] border border-amber-500/40 font-bold text-xs transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5"
                   title="Save this record and keep role, department and class context ready for the next person"
                 >
                   <span>Save &amp; Next</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
+                  <ArrowRight className="w-3.5 h-3.5" strokeWidth={2} />
+                </Button>
               )}
 
-              <button
+              {!isEditMode && onIssueCard && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="default"
+                  onClick={() => handleSave('saveAndCard')}
+                  disabled={Boolean(duplicateError)}
+                  title="Enroll this person and immediately open CR80 Member ID Card Print Studio"
+                >
+                  <CreditCard className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>Enroll &amp; ID Card</span>
+                </Button>
+              )}
+
+              <Button
                 type="button"
-                onClick={() => handleSave(false)}
+                variant="default"
+                size="default"
+                onClick={() => handleSave('save')}
                 disabled={Boolean(duplicateError)}
-                className="h-9 px-5 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:brightness-110 active:scale-[0.98] text-[#1A1A1A] font-bold text-xs shadow-md border border-[#FFD147]/50 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {isEditMode ? 'Save Changes' : 'Save & Close'}
-              </button>
+              </Button>
             </div>
           </div>
 

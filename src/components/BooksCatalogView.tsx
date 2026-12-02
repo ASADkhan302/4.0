@@ -39,6 +39,12 @@ import { AlmariService } from '../services/almariService';
 import { AccessionSeriesEngine } from '../services/accessionSeriesEngine';
 import { LibraryStorage, reconcileBooksWithLoans } from '../services/storage';
 import { parseSerialNumber, syncMasterExcelRegister } from '../services/libraryStorageAndMigration';
+import {
+  UnlimitedStorageDriver,
+  UNLIMITED_PAGE_SIZE,
+  MAX_IN_MEMORY_RECORDS_THRESHOLD,
+  type LibraryStatsCounters,
+} from '../services/unlimitedStorageDriver';
 import { sortBooksCatalog } from '../utils/almariSortUtils';
 import { isArabicOrUrduScript, matchesUrduSearch } from '../utils/urduUtils';
 import { LiquidGlassCard } from './ui/liquid-weather-glass';
@@ -46,6 +52,10 @@ import { LiquidPillOverlay, LiquidIconFx } from './ui/liquid-pill-physics';
 import { notifyGlassToast } from './ui/LiquidGlassToast';
 import { runHeavyLibraryTask } from '../utils/heavyTaskRunner';
 import { AnimatedCounter } from './ui/MotionPrimitives';
+import { getSanitizedShortCode } from '../utils/themeTransition';
+import { Button } from './ui/cnippet-button';
+import { TwinOrbit } from './ui/twin-orbit';
+import { LoadingGate } from './modals/SimpleLoadingOverlay';
 
 interface CatalogGlassOption {
   value: string;
@@ -65,6 +75,12 @@ const STATUS_OPTIONS: CatalogGlassOption[] = [
   { value: 'all', label: 'All Copies' },
   { value: 'AVAILABLE', label: 'Available Now' },
   { value: 'LOANED', label: 'Fully Loaned' },
+];
+
+const PAGE_SIZE_OPTIONS: CatalogGlassOption[] = [
+  { value: '24', label: '24' },
+  { value: '36', label: '36' },
+  { value: '48', label: '48' },
 ];
 
 interface IndexedCatalogBook {
@@ -110,6 +126,9 @@ interface CatalogGlassDropdownProps {
   minWidthClass?: string;
   maxWidthClass?: string;
   compact?: boolean;
+  size?: 'default' | 'compact' | 'xs';
+  placement?: 'down' | 'up';
+  menuMinWidth?: number;
   ariaLabel?: string;
 }
 
@@ -120,27 +139,47 @@ const CatalogGlassDropdown: React.FC<CatalogGlassDropdownProps> = React.memo(({
   minWidthClass = 'min-w-[136px]',
   maxWidthClass = 'max-w-[172px]',
   compact = false,
+  size,
+  placement = 'down',
+  menuMinWidth = 192,
   ariaLabel,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement | null>(null);
-  const [menuPos, setMenuPos] = useState<{ top: number; left: number; width: number }>({
+  const [menuPos, setMenuPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+  }>({
     top: 0,
     left: 0,
-    width: 188,
+    width: menuMinWidth,
   });
+
+  const resolvedSize = size || (compact ? 'compact' : 'default');
 
   const updatePos = useCallback(() => {
     if (!btnRef.current) return;
     const rect = btnRef.current.getBoundingClientRect();
-    const menuWidth = Math.max(rect.width, 192);
+    const menuWidth = Math.max(rect.width, menuMinWidth);
     const maxLeft = typeof window !== 'undefined' ? Math.max(8, window.innerWidth - menuWidth - 12) : rect.left;
-    setMenuPos({
-      top: rect.bottom + 6,
-      left: Math.min(rect.left, maxLeft),
-      width: menuWidth,
-    });
-  }, []);
+    const openUp =
+      placement === 'up' && typeof window !== 'undefined' && rect.top > 150;
+    setMenuPos(
+      openUp
+        ? {
+            bottom: window.innerHeight - rect.top + 6,
+            left: Math.min(rect.left, maxLeft),
+            width: menuWidth,
+          }
+        : {
+            top: rect.bottom + 6,
+            left: Math.min(rect.left, maxLeft),
+            width: menuWidth,
+          }
+    );
+  }, [menuMinWidth, placement]);
 
   const toggleOpen = useCallback(() => {
     setIsOpen((prev) => {
@@ -170,6 +209,13 @@ const CatalogGlassDropdown: React.FC<CatalogGlassDropdownProps> = React.memo(({
     [options, value]
   );
 
+  const sizeTriggerClass =
+    resolvedSize === 'xs'
+      ? 'h-7 px-2.5 rounded-lg text-[11px] font-bold tabular-nums gap-1.5'
+      : resolvedSize === 'compact'
+      ? 'h-8 px-2.5 rounded-lg text-xs font-semibold gap-2'
+      : 'h-[38px] px-3.5 rounded-xl text-xs font-semibold gap-2';
+
   return (
     <div className="relative shrink-0">
       <button
@@ -178,17 +224,17 @@ const CatalogGlassDropdown: React.FC<CatalogGlassDropdownProps> = React.memo(({
         onClick={toggleOpen}
         aria-label={ariaLabel || selectedOption?.label}
         aria-expanded={isOpen}
-        className={`${
-          compact ? 'h-8 px-2.5 rounded-lg' : 'h-[38px] px-3.5 rounded-xl'
-        } ${minWidthClass} ${maxWidthClass} inline-flex items-center justify-between gap-2 text-xs font-semibold bg-white/80 dark:bg-[#1B1130]/85 hover:bg-white/95 dark:hover:bg-[#24163E]/95 border ${
+        className={`${sizeTriggerClass} ${minWidthClass} ${maxWidthClass} inline-flex items-center justify-between bg-white/80 dark:bg-[#1B1130]/85 hover:bg-white/95 dark:hover:bg-[#24163E]/95 border ${
           isOpen
             ? 'border-[#C8963E] dark:border-[#FFD147]/80 ring-2 ring-[#C8963E]/20'
             : 'border-slate-200/90 dark:border-white/15 hover:border-[#C8963E]/60 dark:hover:border-[#FFD147]/50'
         } text-slate-800 dark:text-slate-100 shadow-2xs transition-colors duration-150 cursor-pointer shrink-0`}
       >
-        <span className="truncate">{selectedOption?.label || value}</span>
+        <span className="truncate leading-none">{selectedOption?.label || value}</span>
         <ChevronDown
-          className={`w-3.5 h-3.5 text-[#C8963E] dark:text-[#FFD147] shrink-0 transition-transform duration-150 ${
+          className={`${
+            resolvedSize === 'xs' ? 'w-3 h-3' : 'w-3.5 h-3.5'
+          } text-[#C8963E] dark:text-[#FFD147] shrink-0 transition-transform duration-150 ${
             isOpen ? 'rotate-180' : ''
           }`}
         />
@@ -201,11 +247,14 @@ const CatalogGlassDropdown: React.FC<CatalogGlassDropdownProps> = React.memo(({
             <div className="fixed inset-0 z-[99998]" onClick={() => setIsOpen(false)} />
             <div
               style={{
-                top: `${menuPos.top}px`,
+                ...(menuPos.top !== undefined ? { top: `${menuPos.top}px` } : {}),
+                ...(menuPos.bottom !== undefined ? { bottom: `${menuPos.bottom}px` } : {}),
                 left: `${menuPos.left}px`,
                 minWidth: `${menuPos.width}px`,
               }}
-              className="fixed z-[99999] rounded-2xl p-1.5 bg-white/[0.98] dark:bg-[#170E2C]/[0.98] backdrop-blur-2xl backdrop-saturate-[200%] border border-slate-300/90 dark:border-purple-400/35 shadow-[0_20px_50px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.85)] max-h-[300px] overflow-y-auto custom-scrollbar space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
+              className={`fixed z-[99999] ${
+                resolvedSize === 'xs' ? 'rounded-xl p-1' : 'rounded-2xl p-1.5'
+              } bg-white/[0.98] dark:bg-[#170E2C]/[0.98] backdrop-blur-2xl backdrop-saturate-[200%] border border-slate-300/90 dark:border-purple-400/35 shadow-[0_20px_50px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.85)] max-h-[300px] overflow-y-auto custom-scrollbar space-y-0.5 animate-in fade-in zoom-in-95 duration-150`}
             >
               {options.map((opt) => {
                 const active = opt.value === value;
@@ -219,14 +268,24 @@ const CatalogGlassDropdown: React.FC<CatalogGlassDropdownProps> = React.memo(({
                         onChange(opt.value);
                       }
                     }}
-                    className={`w-full px-3.5 py-2 rounded-xl text-left text-[12px] font-['Plus_Jakarta_Sans'] flex items-center justify-between gap-3 transition-colors duration-100 cursor-pointer ${
+                    className={`w-full ${
+                      resolvedSize === 'xs'
+                        ? 'px-2.5 py-1.5 rounded-lg text-[11.5px] tabular-nums gap-2'
+                        : 'px-3.5 py-2 rounded-xl text-[12px] gap-3'
+                    } text-left font-['Plus_Jakarta_Sans'] flex items-center justify-between transition-colors duration-100 cursor-pointer ${
                       active
                         ? 'bg-gradient-to-r from-[#581C87] to-[#7E22CE] !text-white font-semibold shadow-sm'
                         : 'text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/[0.10] font-medium'
                     }`}
                   >
                     <span className={`truncate ${active ? '!text-white' : ''}`}>{opt.label}</span>
-                    {active && <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />}
+                    {active && (
+                      <Check
+                        className={`${
+                          resolvedSize === 'xs' ? 'w-3 h-3' : 'w-3.5 h-3.5'
+                        } text-amber-300 shrink-0`}
+                      />
+                    )}
                   </button>
                 );
               })}
@@ -258,6 +317,7 @@ interface CatalogBookCardProps {
   onCopyBarcode: (barcode: string, bookKey: string) => void;
   onEditBook?: (book: Book) => void;
   onDeleteBook?: (book: Book) => void;
+  onLocateBookInAlmari?: (book: Book) => void;
 }
 
 const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
@@ -279,6 +339,7 @@ const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
   onCopyBarcode,
   onEditBook,
   onDeleteBook,
+  onLocateBookInAlmari,
 }) => {
   const { book, bookKey, isUrduTitle, almariCode, shelfLabel, isCheckedOut } = entry;
 
@@ -303,7 +364,7 @@ const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
           >
             <div className="absolute left-1 top-0 bottom-0 w-[1.5px] bg-black/40" />
             <span className="text-[6.5px] font-mono font-bold text-[#FFD147] tracking-widest uppercase">
-              ULM
+              {getSanitizedShortCode()}
             </span>
             <BookMarked className="w-3.5 h-3.5 text-[#FFD147]" />
             <span className="text-[5.5px] font-extrabold uppercase text-white/80 tracking-widest">
@@ -374,7 +435,7 @@ const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
         <div className="mt-2.5 pt-2 border-t border-slate-200/60 dark:border-white/10 flex items-center justify-between gap-2 text-[10px]">
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-800 dark:text-amber-300 font-mono font-bold text-[9px] shrink-0">
-              {book.accession_no || book.dewey_call_number || '000 ULM'}
+              {book.accession_no || book.dewey_call_number || `000 ${getSanitizedShortCode()}`}
             </span>
             <span className="font-mono text-slate-500 dark:text-slate-400 font-semibold truncate max-w-[110px] text-[9.5px]">
               #{book.barcode}
@@ -401,12 +462,31 @@ const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
           )}
         </div>
 
-        {/* Shelf Location */}
+        {/* Shelf Location — Clickable to Pinpoint on Library Floor Map */}
         <div className="mt-1.5 flex items-center gap-1 text-[10.5px] text-slate-600 dark:text-slate-300">
-          <MapPin className="w-3 h-3 text-[#C8963E] shrink-0" />
-          <span className="truncate font-medium">
-            {almariCode ? `${almariCode} • ${shelfLabel}` : 'Unassigned (No Almari)'}
-          </span>
+          {almariCode && onLocateBookInAlmari ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onLocateBookInAlmari(book);
+              }}
+              title="Pinpoint this volume on the Indoor Library Floor Map"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[#541A72]/12 dark:hover:bg-[#FFD147]/15 text-[#541A72] dark:text-[#FFD147] font-mono font-bold transition-colors cursor-pointer max-w-full"
+            >
+              <MapPin className="w-3 h-3 text-[#C8963E] dark:text-[#FFD147] shrink-0" />
+              <span className="truncate">
+                {almariCode} · {shelfLabel}
+              </span>
+            </button>
+          ) : (
+            <>
+              <MapPin className="w-3 h-3 text-[#C8963E] shrink-0" />
+              <span className="truncate font-medium">
+                {almariCode ? `${almariCode} • ${shelfLabel}` : 'Unassigned (No Almari)'}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
@@ -420,14 +500,15 @@ const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
                 Extend Copies in Series
               </span>
             </div>
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-xs"
               onClick={onCloseExtend}
-              className="!w-6 !h-6 !min-h-0 !p-0 !rounded-lg hover:bg-amber-500/20 text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white flex items-center justify-center text-xs transition-colors shrink-0 cursor-pointer"
               aria-label="Close extend copies panel"
             >
-              ✕
-            </button>
+              <X className="w-3.5 h-3.5" strokeWidth={2} />
+            </Button>
           </div>
 
           <div className="px-2.5 py-1.5 rounded-xl bg-white/75 dark:bg-[#0F081E]/85 border border-slate-200/80 dark:border-white/[0.08] font-['JetBrains_Mono'] ulm-kpi-label text-[10.5px] text-slate-700 dark:text-slate-200 leading-relaxed">
@@ -483,13 +564,16 @@ const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
               </button>
             </div>
 
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="sm"
+              className="flex-1 whitespace-nowrap"
               onClick={() => onConfirmExtend(book)}
-              className="ulm-btn-tactile ulm-kpi-label flex-1 h-8 px-3 !rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-[11.5px] font-['Plus_Jakarta_Sans'] whitespace-nowrap shadow-sm transition-colors cursor-pointer inline-flex items-center justify-center"
             >
-              + Add {extendCount} in Series
-            </button>
+              <Plus className="w-3 h-3" strokeWidth={2} />
+              <span>Add {extendCount} in Series</span>
+            </Button>
           </div>
         </div>
       )}
@@ -497,41 +581,46 @@ const CatalogBookCard: React.FC<CatalogBookCardProps> = React.memo(({
       {/* Footer Actions */}
       <div className="mt-3 pt-2 border-t border-slate-200/60 dark:border-white/10 flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={() => onSelectBook && onSelectBook(book)}
-            className="ulm-btn-tactile ulm-kpi-label h-8 px-3 !rounded-xl bg-slate-900/[0.06] dark:bg-white/[0.07] hover:bg-slate-900/[0.11] dark:hover:bg-white/[0.12] border border-slate-300/70 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[11.5px] font-semibold font-['Plus_Jakarta_Sans'] inline-flex items-center justify-center transition-colors cursor-pointer"
           >
             Details
-          </button>
+          </Button>
           {isCheckedOut ? (
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="sm"
+              className="border-emerald-500/45 text-emerald-700 dark:text-emerald-300"
               onClick={() => onReturn(book)}
-              className="ulm-btn-tactile ulm-kpi-label h-8 px-3.5 !rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11.5px] font-bold font-['Plus_Jakarta_Sans'] inline-flex items-center justify-center gap-1 shadow-sm transition-colors cursor-pointer"
               title={book.borrower_name ? `Checked out to ${book.borrower_name} — Click to Return` : 'Return this copy to shelf'}
             >
-              <RotateCcw className="w-3 h-3" />
+              <RotateCcw className="w-3 h-3" strokeWidth={2} />
               <span>Return</span>
-            </button>
+            </Button>
           ) : (
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="sm"
               onClick={() => onIssue(book)}
-              className="ulm-btn-tactile ulm-kpi-label h-8 px-3.5 !rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 text-[11.5px] font-bold font-['Plus_Jakarta_Sans'] inline-flex items-center justify-center shadow-sm transition-colors cursor-pointer"
             >
               Issue
-            </button>
+            </Button>
           )}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={() => onToggleExtend(bookKey)}
-            className="ulm-btn-tactile ulm-kpi-label h-8 px-3 !rounded-xl bg-amber-500/12 hover:bg-amber-500/22 border border-amber-400/40 text-amber-700 dark:text-amber-300 text-[11.5px] font-semibold font-['Plus_Jakarta_Sans'] inline-flex items-center justify-center gap-1 transition-colors cursor-pointer"
             title="Extend existing book with +N new copies in strict series order"
           >
-            <Plus className="w-3 h-3" />
+            <Plus className="w-3 h-3" strokeWidth={2} />
             <span>Copy</span>
-          </button>
+          </Button>
         </div>
 
         <div className="flex items-center gap-1 text-slate-400">
@@ -590,6 +679,7 @@ interface CatalogListRowProps {
   onConfirmExtend: (book: Book) => void;
   onEditBook?: (book: Book) => void;
   onDeleteBook?: (book: Book) => void;
+  onLocateBookInAlmari?: (book: Book) => void;
 }
 
 const CatalogListRow: React.FC<CatalogListRowProps> = React.memo(({
@@ -609,6 +699,7 @@ const CatalogListRow: React.FC<CatalogListRowProps> = React.memo(({
   onConfirmExtend,
   onEditBook,
   onDeleteBook,
+  onLocateBookInAlmari,
 }) => {
   const { book, bookKey, isUrduTitleOrAuthor, almariCode, shelfNo, isCheckedOut } = entry;
   const totalCopies = book.total_copies ?? book.total_quantity ?? 1;
@@ -625,49 +716,69 @@ const CatalogListRow: React.FC<CatalogListRowProps> = React.memo(({
       }`}
     >
       {/* 1. Checkbox */}
-      <td className="w-10 px-3 py-2.5 text-center">
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={isSelected}
-          aria-label={`Select ${book.book_name}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleSelect(bookKey, idx, e.shiftKey);
-          }}
-          className={`w-5 h-5 mx-auto rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
-            isSelected
-              ? 'bg-gradient-to-br from-[#FFD147] to-[#D4A02A] border-[#FFD147] text-slate-950 shadow-xs'
-              : 'bg-white/80 dark:bg-white/[0.06] border-slate-300 dark:border-white/25 hover:border-amber-400'
-          }`}
-          title="Select volume (hold Shift to select a range)"
-        >
-          {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-        </button>
+      <td className="ulm-checkbox-col w-12 text-center align-middle">
+        <div className="flex items-center justify-center">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={isSelected}
+            aria-label={`Select ${book.book_name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSelect(bookKey, idx, e.shiftKey);
+            }}
+            className={`w-[18px] h-[18px] shrink-0 rounded-[5px] border-[1.5px] inline-flex items-center justify-center transition-all duration-150 cursor-pointer ${
+              isSelected
+                ? 'bg-violet-700 dark:bg-gradient-to-br dark:from-[#FFD147] dark:to-[#D4A02A] border-violet-700 dark:border-[#FFD147] text-white dark:text-slate-950 shadow-xs'
+                : 'bg-white/90 dark:bg-white/[0.08] border-slate-300 dark:border-white/25 hover:border-violet-500 dark:hover:border-amber-400 shadow-2xs'
+            }`}
+            title="Select volume (hold Shift to select a range)"
+          >
+            {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+          </button>
+        </div>
       </td>
 
       {/* 2. Book Title & Author with Compact Spine */}
-      <td className="px-3.5 py-2.5 min-w-[180px] max-w-[260px]">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-7 h-9 rounded-md shrink-0 bg-gradient-to-b from-[#541A72] to-[#2A0845] border border-[#FFD147]/45 flex flex-col items-center justify-between py-1 shadow-sm">
-            <span className="text-[7px] font-mono text-[#FFD147]/90 font-bold leading-none">
-              ULM
-            </span>
-            <span className="text-[7px] font-mono text-white/80 leading-none">
-              #{book.accession_no || seqNo}
-            </span>
+      <td className="min-w-[220px] max-w-[300px] align-middle">
+        <div className="py-2 flex items-center gap-3 min-w-0">
+          <div
+            onClick={() => onSelectBook && onSelectBook(book)}
+            className="w-8 h-10 rounded-lg shrink-0 overflow-hidden ulm-dark-plaque bg-gradient-to-b from-[#541A72] to-[#2A0845] border border-[#FFD147]/45 flex items-center justify-center relative shadow-xs cursor-pointer"
+          >
+            {book.book_image_path ? (
+              <img
+                src={book.book_image_path}
+                alt=""
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+                onError={(e) => {
+                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                }}
+              />
+            ) : (
+              <>
+                <span className="absolute left-0 inset-y-0 w-[3px] bg-gradient-to-b from-[#FFD147]/85 via-[#C8963E]/65 to-[#FFD147]/40" />
+                <BookOpen className="w-3.5 h-3.5 text-[#FFD147] ml-0.5" strokeWidth={2} />
+              </>
+            )}
           </div>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 space-y-0.5">
             <div
               onClick={() => onSelectBook && onSelectBook(book)}
-              className={`font-bold text-slate-900 dark:text-white truncate cursor-pointer hover:text-[#541A72] dark:hover:text-[#FFD147] ${
+              title={book.book_name || 'Untitled Volume'}
+              className={`font-bold text-slate-900 dark:text-white truncate cursor-pointer hover:text-[#541A72] dark:hover:text-[#FFD147] transition-colors leading-snug ${
                 isUrduTitleOrAuthor ? 'urdu-text text-sm' : 'text-[13px]'
               }`}
             >
               {book.book_name || 'Untitled Volume'}
             </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              {book.author || 'Unknown Author'}
+            <div className="flex items-center gap-1.5 min-w-0 text-xs text-slate-500 dark:text-slate-400 leading-tight">
+              <span className="truncate">{book.author || 'Unknown Author'}</span>
+              <span className="shrink-0 opacity-45">·</span>
+              <span className="shrink-0 font-mono font-semibold text-violet-700 dark:text-amber-300/90 tabular-nums">
+                #{book.accession_no || seqNo}
+              </span>
             </div>
           </div>
         </div>
@@ -721,44 +832,65 @@ const CatalogListRow: React.FC<CatalogListRowProps> = React.memo(({
 
       {/* 8. Shelf / Row Location */}
       <td className="px-3.5 py-2.5 whitespace-nowrap">
-        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
-          <MapPin className="w-3 h-3 text-[#C8963E] shrink-0" />
-          {almariCode
-            ? `${almariCode} · Shelf ${shelfNo || book.shelf_no || 1}`
-            : book.shelf || 'Unassigned'}
-        </span>
+        {almariCode && onLocateBookInAlmari ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onLocateBookInAlmari(book);
+            }}
+            title="Pinpoint this volume on the Indoor Library Floor Map"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#541A72]/10 hover:bg-[#541A72]/20 dark:bg-[#FFD147]/12 dark:hover:bg-[#FFD147]/22 text-[11px] font-mono font-bold text-[#541A72] dark:text-[#FFD147] border border-[#541A72]/20 dark:border-[#FFD147]/35 transition-colors cursor-pointer"
+          >
+            <MapPin className="w-3 h-3 shrink-0" />
+            <span>
+              {almariCode} · Shelf {shelfNo || book.shelf_no || 1}
+            </span>
+          </button>
+        ) : (
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+            <MapPin className="w-3 h-3 text-[#C8963E] shrink-0" />
+            {almariCode
+              ? `${almariCode} · Shelf ${shelfNo || book.shelf_no || 1}`
+              : book.shelf || 'Unassigned'}
+          </span>
+        )}
       </td>
 
       {/* 9. Actions */}
       <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
         <div className="inline-flex items-center justify-end gap-1.5">
           {isCheckedOut ? (
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="xs"
+              className="border-emerald-500/45 text-emerald-700 dark:text-emerald-300"
               onClick={() => onReturn(book)}
-              className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 font-bold cursor-pointer inline-flex items-center gap-1"
             >
-              <RotateCcw className="w-2.5 h-2.5" />
+              <RotateCcw className="w-3 h-3" strokeWidth={2} />
               <span>Return</span>
-            </button>
+            </Button>
           ) : (
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="xs"
               onClick={() => onIssue(book)}
-              className="px-2 py-0.5 rounded bg-[#C8963E] text-slate-950 font-bold hover:brightness-110 cursor-pointer"
             >
               Issue
-            </button>
+            </Button>
           )}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="xs"
             onClick={() => onToggleExtend(`row-${bookKey}`)}
-            className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-[#FFD147] border border-amber-500/35 font-bold cursor-pointer flex items-center gap-0.5"
             title="Extend copies in series"
           >
-            <Plus className="w-2.5 h-2.5" />
+            <Plus className="w-3 h-3" strokeWidth={2} />
             <span>Copy</span>
-          </button>
+          </Button>
           <button
             type="button"
             onClick={() => onEditBook && onEditBook(book)}
@@ -811,13 +943,15 @@ const CatalogListRow: React.FC<CatalogListRowProps> = React.memo(({
                 +
               </button>
             </div>
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="xs"
               onClick={() => onConfirmExtend(book)}
-              className="ulm-btn-tactile h-6 px-2 rounded bg-[#C8963E] text-slate-950 font-extrabold font-mono text-[10.5px] cursor-pointer"
             >
-              + Add {extendCount}
-            </button>
+              <Plus className="w-3 h-3" strokeWidth={2} />
+              <span>Add {extendCount}</span>
+            </Button>
           </div>
         )}
       </td>
@@ -846,8 +980,10 @@ export interface BooksCatalogViewProps {
   onUpdateBooks?: (updatedBooks: Book[]) => void;
   onBooksUpdated?: (updatedBooks: Book[], message: string, batchId?: string) => void;
   onNavigateToAlmaris?: () => void;
+  onLocateBookInAlmari?: (book: Book) => void;
   onTabChange?: (tab: NavigationTab) => void;
   totalDbBooksCount?: number;
+  isSplashActive?: boolean;
 }
 
 export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
@@ -869,9 +1005,24 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
   onOpenBatchLabelPrint,
   onUpdateBooks,
   onBooksUpdated,
+  onLocateBookInAlmari,
   onTabChange,
   totalDbBooksCount,
+  isSplashActive = false,
 }) => {
+  const [inlineLocateBookId, setInlineLocateBookId] = useState<string | null>(null);
+
+  const handleLocateBookChipClick = useCallback(
+    (book: Book) => {
+      if (onLocateBookInAlmari) {
+        onLocateBookInAlmari(book);
+      } else {
+        setInlineLocateBookId(book.id || book.barcode);
+        setCatalogView('almaris');
+      }
+    },
+    [onLocateBookInAlmari]
+  );
   // Grid View is FIRST and DEFAULT
   const [catalogView, setCatalogView] = useState<'grid' | 'list' | 'almaris' | 'analytics'>(() => {
     if (initialViewMode === 'chart' || initialViewMode === 'analytics') return 'analytics';
@@ -924,7 +1075,7 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
         setDebouncedSearch(searchQuery);
         setCurrentPage(1);
       });
-    }, 150);
+    }, 250);
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
@@ -938,7 +1089,10 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
   const [isSecondaryFiltersOpen, setIsSecondaryFiltersOpen] = useState(false);
   const [sortBy, setSortBy] = useState<'newest' | 'title' | 'author' | 'accession' | 'almari_order' | 'dewey_decimal'>('newest');
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(24);
+  const [pageSize, setPageSize] = useState(UNLIMITED_PAGE_SIZE);
+  const [diskPagedRows, setDiskPagedRows] = useState<Book[] | null>(null);
+  const [diskPagedTotal, setDiskPagedTotal] = useState<number>(0);
+  const [diskStats, setDiskStats] = useState<LibraryStatsCounters | null>(null);
   const [selectedBookIds, setSelectedBookIds] = useState<Set<string>>(new Set());
   const lastSelectedIndexRef = useRef<number | null>(null);
   const [bulkModalMode, setBulkModalMode] = useState<'assign_group' | 'assign_almari' | null>(null);
@@ -1014,8 +1168,8 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
     });
   }, []);
 
-  const handlePageSizeChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
-    const nextSize = Number(e.target.value);
+  const handlePageSizeChange = useCallback((val: string) => {
+    const nextSize = Number(val);
     startTransition(() => {
       setPageSize(nextSize);
       setCurrentPage(1);
@@ -1041,30 +1195,157 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
     return () => window.removeEventListener('keydown', handleGlobalSearchKey);
   }, []);
 
-  // 1. Authoritative Master Placements Sync (decoupled from catalogView and all filters!)
+  // 1. Authoritative Master Placements Sync (IndexedDB-backed cache via AlmariService)
   const masterPlacements = useMemo<Record<string, any>>(() => {
-    try {
-      const raw = localStorage.getItem('ulm_almari_placements_master_v3');
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
+    return AlmariService.getMasterPlacements();
   }, [books, almariSyncTick]);
 
-  const manualShelfOverrides = useMemo<Record<string, any>>(() => {
-    try {
-      const raw = localStorage.getItem('ulm_manual_shelf_assignments_v2');
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
+  const activeAlmarisList = useMemo(
+    () => AlmariService.getAlmaris().filter((a) => a.is_active),
+    [books, almariSyncTick]
+  );
+  const activeGroupsList = useMemo(
+    () => AlmariService.getGroups().filter((g) => g.is_active),
+    [books, almariSyncTick]
+  );
+
+  const isDiskPagedMode =
+    (totalDbBooksCount || 0) > MAX_IN_MEMORY_RECORDS_THRESHOLD &&
+    books.length < (totalDbBooksCount || 0);
+
+  const [isPageLoading, setIsPageLoading] = useState(false);
+  const [showScopedPageOverlay, setShowScopedPageOverlay] = useState(false);
+  const [isGlobalLoadingGateVisible, setIsGlobalLoadingGateVisible] = useState<boolean>(
+    () => LoadingGate.getState().visible
+  );
+  const catalogTopRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return LoadingGate.subscribe((state) => {
+      setIsGlobalLoadingGateVisible(state.visible);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isPageLoading || isSplashActive || isGlobalLoadingGateVisible) {
+      setShowScopedPageOverlay(false);
+      return;
     }
-  }, [books, almariSyncTick]);
+    const timer = window.setTimeout(() => {
+      setShowScopedPageOverlay(true);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [isPageLoading, isSplashActive, isGlobalLoadingGateVisible]);
+
+  const handleNavigatePage = useCallback((nextPage: number) => {
+    startTransition(() => {
+      setCurrentPage(nextPage);
+    });
+    catalogTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  // Instant < 2ms pre-aggregated stats & strict 36-row disk-backed page window when catalog > 10,000
+  useEffect(() => {
+    if (!isDiskPagedMode) {
+      setDiskPagedRows(null);
+      setDiskPagedTotal(0);
+      setIsPageLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const limit = pageSize === 24 || pageSize === 48 ? pageSize : UNLIMITED_PAGE_SIZE;
+    const offset = Math.max(0, (currentPage - 1) * limit);
+
+    const selectedGroupObj =
+      selectedGroupFilter !== 'all' && selectedGroupFilter !== 'NO_GROUP'
+        ? activeGroupsList.find((g) => g.id === selectedGroupFilter)
+        : undefined;
+
+    const runPagedQuery = async () => {
+      setIsPageLoading(true);
+      try {
+        const [stats, pageRes] = await Promise.all([
+          UnlimitedStorageDriver.getStats().catch(() => null),
+          UnlimitedStorageDriver.queryPage<Book>(
+            'books',
+            {
+              search: deferredSearch || undefined,
+              discipline: selectedDiscipline !== 'all' ? selectedDiscipline : undefined,
+              language: selectedLanguage !== 'all' ? selectedLanguage : undefined,
+              almariId: selectedAlmari !== 'all' ? selectedAlmari : undefined,
+              status: selectedStatus !== 'all' ? selectedStatus : undefined,
+              group: selectedGroupFilter !== 'all' ? selectedGroupFilter : undefined,
+              groupName: selectedGroupObj?.name_en || undefined,
+              dateFrom: dateFrom || undefined,
+              dateTo: dateTo || undefined,
+              sortBy,
+            },
+            { offset, limit }
+          ).catch(() => null),
+        ]);
+
+        if (cancelled) return;
+        if (stats) setDiskStats(stats);
+
+        if (pageRes && (pageRes.rows.length > 0 || pageRes.total === 0)) {
+          setDiskPagedRows(pageRes.rows);
+          setDiskPagedTotal(pageRes.total);
+          return;
+        }
+
+        // Fallback to window.ulmLibraryApi paged cursor if records reside in legacy IDB
+        if (typeof window !== 'undefined' && window.ulmLibraryApi?.queryBooks) {
+          const legacyRes = await window.ulmLibraryApi.queryBooks({
+            page: currentPage,
+            pageSize: limit,
+            search: deferredSearch || undefined,
+            category: selectedDiscipline !== 'all' ? selectedDiscipline : undefined,
+            language: selectedLanguage !== 'all' ? selectedLanguage : undefined,
+            status: selectedStatus !== 'all' ? selectedStatus : undefined,
+          });
+          if (!cancelled && legacyRes) {
+            setDiskPagedRows((legacyRes.items || []) as unknown as Book[]);
+            setDiskPagedTotal(legacyRes.total || 0);
+          }
+        }
+      } catch {
+        // retain existing window on transient read error
+      } finally {
+        if (!cancelled) {
+          setIsPageLoading(false);
+        }
+      }
+    };
+
+    void runPagedQuery();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isDiskPagedMode,
+    currentPage,
+    pageSize,
+    deferredSearch,
+    selectedDiscipline,
+    selectedLanguage,
+    selectedAlmari,
+    selectedStatus,
+    selectedGroupFilter,
+    dateFrom,
+    dateTo,
+    sortBy,
+    almariSyncTick,
+    activeGroupsList,
+  ]);
+
+  const effectiveSourceBooks = isDiskPagedMode && diskPagedRows !== null ? diskPagedRows : books;
 
   // 2. Resolved Books with Placements Applied + Reconciled Against Active Loans (skip cloning if already reconciled)
   const booksWithPlacements = useMemo(() => {
     const hasPlacements = masterPlacements && Object.keys(masterPlacements).length > 0;
     const placed = hasPlacements
-      ? books.map((b) => {
+      ? effectiveSourceBooks.map((b) => {
           const idKey = b.id ? String(b.id).trim() : '';
           const barcodeKey = b.barcode ? String(b.barcode).trim() : '';
           const override = (idKey && masterPlacements[idKey]) || (barcodeKey && masterPlacements[barcodeKey]);
@@ -1079,13 +1360,13 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
           }
           return b;
         })
-      : books;
+      : effectiveSourceBooks;
 
     if (transactions.length === 0 && placed.length > 0 && placed[0].sibling_total_copies !== undefined) {
       return placed;
     }
     return reconcileBooksWithLoans(placed, transactions);
-  }, [books, masterPlacements, transactions]);
+  }, [effectiveSourceBooks, masterPlacements, transactions]);
 
   // Active books
   const activeBooks = useMemo(() => {
@@ -1097,15 +1378,6 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
         (b.is_active as unknown) !== '0'
     );
   }, [booksWithPlacements]);
-
-  const activeAlmarisList = useMemo(
-    () => AlmariService.getAlmaris().filter((a) => a.is_active),
-    [books, almariSyncTick]
-  );
-  const activeGroupsList = useMemo(
-    () => AlmariService.getGroups().filter((g) => g.is_active),
-    [books, almariSyncTick]
-  );
 
   // Single O(N) useMemo Pass for ALL 4 KPIs, Disciplines, Languages, and Next Series Accession (decoupled from filters)
   const catalogAggregates = useMemo(() => {
@@ -1141,19 +1413,33 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
       if (!Number.isNaN(rawAcc) && rawAcc > maxAcc) maxAcc = rawAcc;
     }
 
+    if (isDiskPagedMode && diskStats && diskStats.totalBooks > 0) {
+      Object.keys(diskStats.byDiscipline || {}).forEach((d) => disciplineSet.add(d));
+      Object.keys(diskStats.byLanguage || {}).forEach((l) => languageSet.add(l));
+    }
+
     return {
-      totalCataloged: distinctTitles.size,
+      totalCataloged:
+        isDiskPagedMode && diskStats && diskStats.totalBooks > 0
+          ? diskStats.totalBooks
+          : distinctTitles.size,
       totalPhysicalVolumes:
         totalDbBooksCount && totalDbBooksCount > activeBooks.length
           ? totalDbBooksCount
           : activeBooks.length,
-      totalAvailable: availableCount,
-      activeLoans: loanedCount,
+      totalAvailable:
+        isDiskPagedMode && diskStats && diskStats.totalBooks > 0
+          ? diskStats.availableBooks
+          : availableCount,
+      activeLoans:
+        isDiskPagedMode && diskStats && diskStats.totalBooks > 0
+          ? diskStats.issuedBooks
+          : loanedCount,
       disciplines: Array.from(disciplineSet).sort(),
       languages: Array.from(languageSet).sort(),
       nextSeriesAccession: maxAcc + 1,
     };
-  }, [activeBooks, totalDbBooksCount]);
+  }, [activeBooks, totalDbBooksCount, isDiskPagedMode, diskStats]);
 
   const {
     totalCataloged,
@@ -1235,7 +1521,6 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
       if (firstWord) groupFirstWordEntries.push({ firstWord, group: g });
     }
 
-    const hasManualV2 = manualShelfOverrides && Object.keys(manualShelfOverrides).length > 0;
     const len = activeBooks.length;
     const result = new Array<IndexedCatalogBook>(len);
 
@@ -1243,12 +1528,7 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
       const b = activeBooks[i];
       const bookRec = b as Record<string, any>;
       const bookKey = b.id || b.barcode;
-
-      const manualOverride =
-        hasManualV2 && b.id && !b.almari_id && !b.almari_code
-          ? manualShelfOverrides[String(b.id)]
-          : undefined;
-      const eff = manualOverride ? { ...bookRec, ...manualOverride } : bookRec;
+      const eff = bookRec;
 
       const rawTitle = String(b.book_name || b.title || '');
       const rawAuthor = String(b.author || '');
@@ -1412,85 +1692,90 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
     }
 
     return result;
-  }, [activeBooks, activeAlmarisList, activeGroupsList, manualShelfOverrides]);
+  }, [activeBooks, activeAlmarisList, activeGroupsList]);
 
-  // Ultra-fast O(N) filtering against pre-indexed primitives (< 5ms on 50,000 books!)
+  // Ultra-fast O(N) filtering against pre-indexed primitives (skipped in disk-paged mode where queryPage already filtered on disk)
   const filteredEntries = useMemo<IndexedCatalogBook[]>(() => {
-    const q = deferredSearch.trim();
-    const qLower = q.toLowerCase();
-    const hasUrduQuery = q.length > 0 && /[\u0600-\u06FF]/.test(q);
-    const hasSearch = qLower.length > 0;
-    const hasDisc = selectedDiscipline !== 'all';
-    const hasLang = selectedLanguage !== 'all';
-    const isUrduFilter = selectedLanguage === 'Urdu';
-    const hasStatus = selectedStatus !== 'all';
-    const wantAvailable = selectedStatus === 'AVAILABLE';
-    const hasAlmari = selectedAlmari !== 'all';
-    const wantUnassignedAlmari = selectedAlmari === 'unassigned';
-    const hasGroup = selectedGroupFilter !== 'all';
-    const wantNoGroup = selectedGroupFilter === 'NO_GROUP';
-    const hasDate = Boolean(dateFrom) || Boolean(dateTo);
-
-    const hasAnyFilter =
-      hasSearch || hasDisc || hasLang || hasStatus || hasAlmari || hasGroup || hasDate;
-
     let matched: IndexedCatalogBook[];
-    if (!hasAnyFilter) {
+
+    if (isDiskPagedMode) {
       matched = indexedBooks;
     } else {
-      matched = [];
-      for (let i = 0; i < indexedBooks.length; i++) {
-        const item = indexedBooks[i];
+      const q = deferredSearch.trim();
+      const qLower = q.toLowerCase();
+      const hasUrduQuery = q.length > 0 && /[\u0600-\u06FF]/.test(q);
+      const hasSearch = qLower.length > 0;
+      const hasDisc = selectedDiscipline !== 'all';
+      const hasLang = selectedLanguage !== 'all';
+      const isUrduFilter = selectedLanguage === 'Urdu';
+      const hasStatus = selectedStatus !== 'all';
+      const wantAvailable = selectedStatus === 'AVAILABLE';
+      const hasAlmari = selectedAlmari !== 'all';
+      const wantUnassignedAlmari = selectedAlmari === 'unassigned';
+      const hasGroup = selectedGroupFilter !== 'all';
+      const wantNoGroup = selectedGroupFilter === 'NO_GROUP';
+      const hasDate = Boolean(dateFrom) || Boolean(dateTo);
 
-        if (hasDisc && item.category !== selectedDiscipline) continue;
+      const hasAnyFilter =
+        hasSearch || hasDisc || hasLang || hasStatus || hasAlmari || hasGroup || hasDate;
 
-        if (hasLang) {
-          if (isUrduFilter) {
-            if (item.languageLower !== 'urdu' && !item.isUrduTitle) continue;
-          } else if (item.language !== selectedLanguage) {
-            continue;
+      if (!hasAnyFilter) {
+        matched = indexedBooks;
+      } else {
+        matched = [];
+        for (let i = 0; i < indexedBooks.length; i++) {
+          const item = indexedBooks[i];
+
+          if (hasDisc && item.category !== selectedDiscipline) continue;
+
+          if (hasLang) {
+            if (isUrduFilter) {
+              if (item.languageLower !== 'urdu' && !item.isUrduTitle) continue;
+            } else if (item.language !== selectedLanguage) {
+              continue;
+            }
           }
-        }
 
-        if (hasStatus) {
-          if (wantAvailable ? !item.isAvailable : item.isAvailable) continue;
-        }
-
-        if (hasAlmari) {
-          if (wantUnassignedAlmari) {
-            if (item.almariCode || item.almariId) continue;
-          } else if (item.almariCode !== selectedAlmari && item.almariId !== selectedAlmari) {
-            continue;
+          if (hasStatus) {
+            if (wantAvailable ? !item.isAvailable : item.isAvailable) continue;
           }
-        }
 
-        if (hasGroup) {
-          if (wantNoGroup) {
-            if (item.groupId) continue;
-          } else if (item.groupId !== selectedGroupFilter) {
-            continue;
+          if (hasAlmari) {
+            if (wantUnassignedAlmari) {
+              if (item.almariCode || item.almariId) continue;
+            } else if (item.almariCode !== selectedAlmari && item.almariId !== selectedAlmari) {
+              continue;
+            }
           }
-        }
 
-        if (hasDate) {
-          if (dateFrom && (!item.bookDate || item.bookDate < dateFrom)) continue;
-          if (dateTo && (!item.bookDate || item.bookDate > dateTo)) continue;
-        }
-
-        if (hasSearch) {
-          if (
-            !item.searchBlob.includes(qLower) &&
-            !(hasUrduQuery && matchesUrduSearch(q, item.searchBlob))
-          ) {
-            continue;
+          if (hasGroup) {
+            if (wantNoGroup) {
+              if (item.groupId) continue;
+            } else if (item.groupId !== selectedGroupFilter) {
+              continue;
+            }
           }
-        }
 
-        matched.push(item);
+          if (hasDate) {
+            if (dateFrom && (!item.bookDate || item.bookDate < dateFrom)) continue;
+            if (dateTo && (!item.bookDate || item.bookDate > dateTo)) continue;
+          }
+
+          if (hasSearch) {
+            if (
+              !item.searchBlob.includes(qLower) &&
+              !(hasUrduQuery && matchesUrduSearch(q, item.searchBlob))
+            ) {
+              continue;
+            }
+          }
+
+          matched.push(item);
+        }
       }
     }
 
-    if (sortBy === 'newest') {
+    if (sortBy === 'newest' || (isDiskPagedMode && sortBy === 'accession')) {
       return matched;
     }
 
@@ -1518,6 +1803,7 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
       return 0;
     });
   }, [
+    isDiskPagedMode,
     indexedBooks,
     deferredSearch,
     selectedDiscipline,
@@ -1532,15 +1818,26 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
     activeGroupsList,
   ]);
 
-  // Strict Pagination Cap (24, 36, 48 per page — keeps DOM lightweight & instant in WebView2/Chromium)
-  const safePageSize = pageSize === 36 || pageSize === 48 ? pageSize : 24;
-  const totalPages = Math.max(1, Math.ceil(filteredEntries.length / safePageSize));
+  // Strict Pagination Cap (36 default, 24/36/48 per page — keeps DOM lightweight & instant in WebView2/Chromium)
+  const safePageSize = pageSize === 24 || pageSize === 48 ? pageSize : UNLIMITED_PAGE_SIZE;
+  const effectiveTotalMatched = isDiskPagedMode
+    ? diskPagedRows === null
+      ? totalDbBooksCount || 0
+      : diskPagedTotal
+    : filteredEntries.length;
+  const totalPages = Math.max(1, Math.ceil(effectiveTotalMatched / safePageSize));
   const safeCurrentPage = Math.min(currentPage, totalPages);
+  const showingStart =
+    effectiveTotalMatched === 0 ? 0 : (safeCurrentPage - 1) * safePageSize + 1;
+  const showingEnd = Math.min(safeCurrentPage * safePageSize, effectiveTotalMatched);
 
   const paginatedEntries = useMemo(() => {
+    if (isDiskPagedMode) {
+      return filteredEntries.slice(0, safePageSize);
+    }
     const start = (safeCurrentPage - 1) * safePageSize;
     return filteredEntries.slice(start, start + safePageSize);
-  }, [filteredEntries, safeCurrentPage, safePageSize]);
+  }, [filteredEntries, safeCurrentPage, safePageSize, isDiskPagedMode]);
 
   const paginatedEntriesRef = useRef(paginatedEntries);
   paginatedEntriesRef.current = paginatedEntries;
@@ -1563,10 +1860,61 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
   // Listen to explicit library sync events (deletions & almari/placement mutations)
   useEffect(() => {
     const handleLibrarySync = (e: Event) => {
-      const custom = e as CustomEvent<{ reason?: string; deletedCount?: number }>;
+      const custom = e as CustomEvent<{
+        reason?: string;
+        deletedCount?: number;
+        deletedIds?: string[];
+        updatedBooks?: Book[];
+        totalBooksInDb?: number;
+      }>;
+      if (Array.isArray(custom.detail?.updatedBooks) && custom.detail.updatedBooks.length > 0) {
+        const patchMap = new Map<string, Book>();
+        for (const ub of custom.detail.updatedBooks) {
+          if (ub && ub.id) patchMap.set(String(ub.id), ub);
+        }
+        if (patchMap.size > 0) {
+          setDiskPagedRows((prev) =>
+            prev
+              ? prev.map((row) => {
+                  const patched = patchMap.get(String(row.id));
+                  return patched ? { ...row, ...patched } : row;
+                })
+              : prev
+          );
+        }
+        setAlmariSyncTick((v) => v + 1);
+        return;
+      }
       if (custom.detail?.reason === 'delete' || (custom.detail?.deletedCount ?? 0) > 0) {
         setSelectedBookIds(new Set());
         lastSelectedIndexRef.current = null;
+
+        const delIds = Array.isArray(custom.detail?.deletedIds)
+          ? new Set(custom.detail.deletedIds.map((id) => String(id || '').trim()).filter(Boolean))
+          : null;
+
+        if (delIds && delIds.size > 0) {
+          setDiskPagedRows((prev) =>
+            prev ? prev.filter((b) => !delIds.has(String(b.id || '').trim())) : prev
+          );
+        }
+
+        if (typeof custom.detail?.totalBooksInDb === 'number') {
+          setDiskPagedTotal(custom.detail.totalBooksInDb);
+        }
+
+        void UnlimitedStorageDriver.getStats()
+          .then((freshStats) => {
+            if (freshStats) {
+              setDiskStats(freshStats);
+              setDiskPagedTotal(freshStats.totalBooks);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            setAlmariSyncTick((v) => v + 1);
+          });
+        return;
       }
       setAlmariSyncTick((v) => v + 1);
     };
@@ -1673,21 +2021,24 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
       onExportCatalog();
       return;
     }
+    const sc = getSanitizedShortCode();
+    const templateFilename = `${sc}_Books_Catalog_Import_Template.csv`;
     const templateCsv =
-      'AccessionNo,Barcode,ISBN,BookTitle,Author,Category,TotalCopies,Shelf,DeweyCallNumber,Publisher,Edition,Year,Language,DateAdded\r\nULM-00001,0092000000001,978-0131103627,The C Programming Language,Brian W. Kernighan,Computer Science,1,ALM-01 - Shelf 1,005.133 ULM,Prentice Hall,2nd Edition,1988,English,2024-01-15\r\n';
-    const blob = new Blob([templateCsv], { type: 'text/csv;charset=utf-8;' });
+      `AccessionNo,Barcode,ISBN,BookTitle,Author,Category,TotalCopies,Shelf,DeweyCallNumber,Publisher,Edition,Year,Language,DateAdded\r\n${sc}-00001,0092000000001,978-0131103627,The C Programming Language,Brian W. Kernighan,Computer Science,1,ALM-01 - Shelf 1,005.133 ${sc},Prentice Hall,2nd Edition,1988,English,2026-01-15\r\n`;
+    const blob = new Blob(['\uFEFF' + templateCsv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', 'ULM_Books_Catalog_Import_Template.csv');
+    link.setAttribute('download', templateFilename);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
     notifyGlassToast({
       type: 'info',
       title: 'Export Saved',
       message: 'Catalog CSV import template downloaded.',
-      meta: 'ULM_Books_Catalog_Import_Template.csv',
+      meta: templateFilename,
     });
   };
 
@@ -1862,7 +2213,12 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
               <Search className="w-4 h-4 text-[#C8963E] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
               <input
                 ref={searchInputRef}
-                type="text"
+                type="search"
+                name="library_catalog_filter_nofill"
+                autoComplete="new-password"
+                data-lpignore="true"
+                data-form-type="other"
+                spellCheck={false}
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
@@ -2126,17 +2482,20 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
 
             {/* Action Pills */}
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="sm"
                 onClick={handleImportExcelAction}
-                className="ulm-btn-tactile h-8 px-2.5 rounded-lg text-xs font-semibold bg-white/70 dark:bg-white/10 border border-slate-200 dark:border-white/15 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-white/15 cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <Upload className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                <Upload className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
                 <span>Import</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="sm"
                 onClick={() => {
                   if (onOpenBatchLabelPrint) {
                     onOpenBatchLabelPrint();
@@ -2144,29 +2503,30 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
                     onPrintBarcode(paginatedEntries[0].book);
                   }
                 }}
-                className="ulm-btn-tactile h-8 px-2.5 rounded-lg text-xs font-semibold bg-white/70 dark:bg-white/10 border border-slate-200 dark:border-white/15 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-white/15 cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <Printer className="w-3 h-3 text-slate-500" />
+                <Printer className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Print Barcodes</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="sm"
                 onClick={handleDownloadCsvTemplate}
-                className="ulm-btn-tactile h-8 px-2.5 rounded-lg text-xs font-semibold bg-white/70 dark:bg-white/10 border border-slate-200 dark:border-white/15 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-white/15 cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <FileSpreadsheet className="w-3 h-3 text-[#C8963E]" />
+                <FileSpreadsheet className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" strokeWidth={2} />
                 <span>CSV Template</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="default"
+                size="sm"
                 onClick={onOpenAddBook}
-                className="ulm-btn-tactile h-8 px-3.5 rounded-lg text-xs font-extrabold bg-gradient-to-r from-[#541A72] to-[#B4690E] !text-white border border-[#FFD147]/50 shadow-xs hover:brightness-110 cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
               >
-                <Plus className="w-3.5 h-3.5 !text-white" />
-                <span className="!text-white">Add Book</span>
-              </button>
+                <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+                <span>Add Book</span>
+              </Button>
             </div>
           </div>
         </LiquidGlassCard>
@@ -2184,61 +2544,71 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
                 <span>{selectedBookIds.size} selected</span>
               </span>
 
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="sm"
                 onClick={handleToggleSelectAll}
-                className="ulm-btn-tactile h-8 px-2.5 rounded-xl bg-slate-900/[0.05] hover:bg-slate-900/[0.10] dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-300/70 dark:border-white/[0.12] text-slate-700 dark:text-slate-200 text-[11px] font-semibold transition-colors cursor-pointer"
               >
                 Select Page
-              </button>
+              </Button>
 
               {selectedBookIds.size < filteredEntries.length && (
-                <button
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="sm"
+                  className="tabular-nums"
                   onClick={handleSelectAllFiltered}
-                  className="ulm-btn-tactile h-8 px-2.5 rounded-xl bg-slate-900/[0.05] hover:bg-slate-900/[0.10] dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-300/70 dark:border-white/[0.12] text-slate-700 dark:text-slate-200 text-[11px] font-semibold transition-colors cursor-pointer tabular-nums"
                 >
                   Select All ({filteredEntries.length.toLocaleString()})
-                </button>
+                </Button>
               )}
             </div>
 
             {/* Right: Bulk Actions */}
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
+              <Button
                 type="button"
+                variant="default"
+                size="sm"
                 onClick={() => setBulkModalMode('assign_almari')}
-                className="ulm-btn-tactile h-8 px-3 rounded-xl bg-amber-500/18 hover:bg-amber-500/28 border border-amber-500/45 text-amber-900 dark:text-[#FFD147] font-bold text-[11px] inline-flex items-center gap-1.5 transition-all cursor-pointer"
               >
-                <Building2 className="w-3.5 h-3.5 shrink-0" />
+                <Building2 className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Place in Almari</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="sm"
                 onClick={() => setBulkModalMode('assign_group')}
-                className="ulm-btn-tactile h-8 px-3 rounded-xl bg-purple-600/18 hover:bg-purple-600/28 border border-purple-500/40 text-purple-900 dark:text-purple-200 font-bold text-[11px] inline-flex items-center gap-1.5 transition-all cursor-pointer"
               >
-                <Layers className="w-3.5 h-3.5 shrink-0" />
+                <Layers className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Assign Group</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="sm"
+                className="tabular-nums"
                 onClick={() => {
                   const ids = selectedBooksList.map((b) => b.id);
                   if (onOpenBatchLabelPrint) {
                     onOpenBatchLabelPrint(ids);
                   }
                 }}
-                className="ulm-btn-tactile h-8 px-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-sky-800 dark:text-sky-300 font-bold text-[11px] inline-flex items-center gap-1.5 transition-all cursor-pointer tabular-nums"
               >
-                <Printer className="w-3.5 h-3.5 shrink-0" />
+                <Printer className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Print Barcodes ({selectedBookIds.size})</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="destructive-outline"
+                size="sm"
+                className="tabular-nums"
                 onClick={(e) => {
                   e.stopPropagation();
                   if (selectedBooksList.length === 0) return;
@@ -2248,22 +2618,22 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
                     onDeleteBook(selectedBooksList[0]);
                   }
                 }}
-                className="ulm-btn-tactile h-8 px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-700 dark:text-rose-400 font-bold text-[11px] inline-flex items-center gap-1.5 transition-all cursor-pointer tabular-nums"
               >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <Trash2 className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Delete Selected ({selectedBookIds.size})</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="sm"
                 onClick={() => {
                   setSelectedBookIds(new Set());
                   lastSelectedIndexRef.current = null;
                 }}
-                className="ulm-btn-tactile h-8 px-2.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.06] dark:hover:bg-white/[0.08] text-[11px] font-semibold transition-colors cursor-pointer"
               >
                 Clear
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -2271,9 +2641,32 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
         {/* =========================================================================
             3. CONDITIONAL VIEWS (GRID VIEW FIRST)
             ========================================================================= */}
+        <div ref={catalogTopRef} className="scroll-mt-4" />
+        <div className="relative">
+          {showScopedPageOverlay && !isSplashActive && !isGlobalLoadingGateVisible && (
+            <div
+              role="status"
+              aria-live="polite"
+              aria-busy="true"
+              className="absolute inset-x-0 top-12 z-[40] flex justify-center pointer-events-none px-4"
+            >
+              <div className="ulm-glass-modal-65 inline-flex items-center gap-3 rounded-2xl px-5 py-3 shadow-lg border border-slate-200/85 dark:border-white/15 animate-in fade-in zoom-in-95 duration-150">
+                <TwinOrbit size="md" aria-hidden="true" />
+                <span className="text-xs font-semibold tracking-tight text-slate-900 dark:text-white font-['Plus_Jakarta_Sans']">
+                  Loading Page {currentPage.toLocaleString()}…
+                </span>
+              </div>
+            </div>
+          )}
         <div
           key={catalogView}
-          className={`ulm-page-enter transition-opacity duration-150 ${isPending ? 'opacity-75' : 'opacity-100'}`}
+          className={`ulm-page-enter transition-opacity duration-200 ${
+            isPageLoading && !isSplashActive
+              ? 'opacity-50 pointer-events-none'
+              : isPending
+              ? 'opacity-75'
+              : 'opacity-100'
+          }`}
         >
         {/* VIEW A: IPHONE LIQUID-GLASS GRID VIEW (DEFAULT) */}
         {catalogView === 'grid' && (
@@ -2299,6 +2692,7 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
                 onCopyBarcode={handleCopyBarcode}
                 onEditBook={onEditBook}
                 onDeleteBook={onDeleteBook}
+                onLocateBookInAlmari={handleLocateBookChipClick}
               />
             ))}
           </div>
@@ -2315,23 +2709,25 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
               <table className="w-full table-auto border-collapse text-left">
                 <thead>
                   <tr className="border-b border-slate-200/80 dark:border-white/10 bg-slate-900/[0.03] dark:bg-white/[0.03] text-[10px] font-bold uppercase tracking-[0.12em] text-slate-600 dark:text-slate-300 divide-x divide-slate-200/40 dark:divide-white/[0.05]">
-                    <th className="w-10 px-3 py-3 text-center">
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked={allPageSelected}
-                        aria-label="Select all volumes on current page"
-                        onClick={handleToggleSelectAll}
-                        className={`w-5 h-5 mx-auto rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
-                          allPageSelected
-                            ? 'bg-gradient-to-br from-[#FFD147] to-[#D4A02A] border-[#FFD147] text-slate-950 shadow-xs'
-                            : 'bg-white/80 dark:bg-white/[0.06] border-slate-300 dark:border-white/25 hover:border-amber-400'
-                        }`}
-                      >
-                        {allPageSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-                      </button>
+                    <th className="ulm-checkbox-col w-12 text-center align-middle">
+                      <div className="flex items-center justify-center">
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={allPageSelected}
+                          aria-label="Select all volumes on current page"
+                          onClick={handleToggleSelectAll}
+                          className={`w-[18px] h-[18px] shrink-0 rounded-[5px] border-[1.5px] inline-flex items-center justify-center transition-all duration-150 cursor-pointer ${
+                            allPageSelected
+                              ? 'bg-violet-700 dark:bg-gradient-to-br dark:from-[#FFD147] dark:to-[#D4A02A] border-violet-700 dark:border-[#FFD147] text-white dark:text-slate-950 shadow-xs'
+                              : 'bg-white/90 dark:bg-white/[0.08] border-slate-300 dark:border-white/25 hover:border-violet-500 dark:hover:border-amber-400 shadow-2xs'
+                          }`}
+                        >
+                          {allPageSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                        </button>
+                      </div>
                     </th>
-                    <th className="px-3.5 py-3 min-w-[180px] max-w-[260px]">Book Title & Author</th>
+                    <th className="px-3.5 py-3 min-w-[220px] max-w-[300px]">Book Title &amp; Author</th>
                     <th className="px-3.5 py-3 whitespace-nowrap">Category</th>
                     <th className="px-3.5 py-3 whitespace-nowrap">Language</th>
                     <th className="px-3.5 py-3 whitespace-nowrap">Barcode / Call No</th>
@@ -2361,6 +2757,7 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
                       onConfirmExtend={handleConfirmExtendBookCopies}
                       onEditBook={onEditBook}
                       onDeleteBook={onDeleteBook}
+                      onLocateBookInAlmari={handleLocateBookChipClick}
                     />
                   ))}
                 </tbody>
@@ -2373,6 +2770,9 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
         {catalogView === 'almaris' && (
           <AlmariView
             books={books}
+            transactions={transactions}
+            initialLocateBookId={inlineLocateBookId}
+            onConsumeLocateBookId={() => setInlineLocateBookId(null)}
             onSelectBook={onSelectBook}
             onOpenBook={onSelectBook}
             onEditBook={onEditBook}
@@ -2398,6 +2798,7 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
           />
         )}
         </div>
+        </div>
 
         {/* =========================================================================
             4. COMPACT PAGINATION FOOTER (44px HEIGHT)
@@ -2406,65 +2807,63 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
           <div className="h-11 rounded-xl bg-white/60 dark:bg-[#140D22]/60 backdrop-blur-xl border border-[#C8963E]/30 dark:border-white/10 px-4 flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 shadow-xs">
             <div className="flex items-center gap-3">
               <span>
-                Showing{' '}
-                <strong>
-                  {filteredEntries.length === 0
-                    ? 0
-                    : ((safeCurrentPage - 1) * safePageSize + 1).toLocaleString()}
-                </strong>{' '}
-                to{' '}
-                <strong>
-                  {Math.min(safeCurrentPage * safePageSize, filteredEntries.length).toLocaleString()}
-                </strong>{' '}
-                of <strong>{filteredEntries.length.toLocaleString()}</strong> books
+                Showing <strong>{showingStart.toLocaleString()}</strong> to{' '}
+                <strong>{showingEnd.toLocaleString()}</strong> of{' '}
+                <strong>{effectiveTotalMatched.toLocaleString()}</strong> books
               </span>
               <div className="flex items-center gap-1.5">
                 <span>Per page:</span>
-                <select
-                  value={safePageSize}
+                <CatalogGlassDropdown
+                  value={String(safePageSize)}
                   onChange={handlePageSizeChange}
-                  style={{ width: 'auto', height: '28px' }}
-                  className="ulm-compact-control w-auto h-7 px-1.5 rounded-lg bg-white/80 dark:bg-black/35 border border-slate-300 dark:border-white/15 text-slate-900 dark:text-white text-[11px] cursor-pointer"
-                >
-                  <option value={24}>24</option>
-                  <option value={36}>36</option>
-                  <option value={48}>48</option>
-                </select>
+                  options={PAGE_SIZE_OPTIONS}
+                  size="xs"
+                  placement="up"
+                  minWidthClass="min-w-[62px]"
+                  maxWidthClass="max-w-[76px]"
+                  menuMinWidth={88}
+                  ariaLabel="Books per page"
+                />
               </div>
             </div>
 
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                disabled={safeCurrentPage <= 1}
-                onClick={() => startTransition(() => setCurrentPage(1))}
+                disabled={isPageLoading || safeCurrentPage <= 1}
+                onClick={() => handleNavigatePage(1)}
                 className="p-1 rounded-md border border-slate-200 dark:border-white/10 disabled:opacity-30 hover:bg-black/5 cursor-pointer"
               >
                 <ChevronsLeft className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
-                disabled={safeCurrentPage <= 1}
-                onClick={() => startTransition(() => setCurrentPage((p) => Math.max(1, p - 1)))}
+                disabled={isPageLoading || safeCurrentPage <= 1}
+                onClick={() => handleNavigatePage(Math.max(1, safeCurrentPage - 1))}
                 className="p-1 rounded-md border border-slate-200 dark:border-white/10 disabled:opacity-30 hover:bg-black/5 cursor-pointer"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
-              <span className="px-2.5 py-0.5 font-mono font-bold text-slate-900 dark:text-white text-[11px]">
-                Page {safeCurrentPage} of {totalPages}
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 font-mono font-bold text-slate-900 dark:text-white text-[11px] tabular-nums">
+                {isPageLoading && (
+                  <TwinOrbit size="xs" aria-hidden="true" />
+                )}
+                <span>
+                  Page {safeCurrentPage.toLocaleString()} of {totalPages.toLocaleString()}
+                </span>
               </span>
               <button
                 type="button"
-                disabled={safeCurrentPage >= totalPages}
-                onClick={() => startTransition(() => setCurrentPage((p) => Math.min(totalPages, p + 1)))}
+                disabled={isPageLoading || safeCurrentPage >= totalPages}
+                onClick={() => handleNavigatePage(Math.min(totalPages, safeCurrentPage + 1))}
                 className="p-1 rounded-md border border-slate-200 dark:border-white/10 disabled:opacity-30 hover:bg-black/5 cursor-pointer"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
-                disabled={safeCurrentPage >= totalPages}
-                onClick={() => startTransition(() => setCurrentPage(totalPages))}
+                disabled={isPageLoading || safeCurrentPage >= totalPages}
+                onClick={() => handleNavigatePage(totalPages)}
                 className="p-1 rounded-md border border-slate-200 dark:border-white/10 disabled:opacity-30 hover:bg-black/5 cursor-pointer"
               >
                 <ChevronsRight className="w-3.5 h-3.5" />
@@ -2479,14 +2878,22 @@ export const BooksCatalogView: React.FC<BooksCatalogViewProps> = ({
             isOpen={!!bulkModalMode}
             onClose={() => setBulkModalMode(null)}
             selectedBooks={selectedBooksList}
-            allBooks={books}
+            allBooks={effectiveSourceBooks}
+            isDiskPagedMode={isDiskPagedMode}
             mode={bulkModalMode}
             onComplete={(updatedBooks, msg, batchId) => {
               setBulkModalMode(null);
               setSelectedBookIds(new Set());
               const updatedById = new Map(updatedBooks.map((b) => [b.id, b]));
-              const mergedCatalog = books.map((b) => updatedById.get(b.id) || b);
-              if (onBooksUpdated) onBooksUpdated(mergedCatalog, msg, batchId);
+              if (isDiskPagedMode) {
+                setDiskPagedRows((prev) =>
+                  prev ? prev.map((b) => updatedById.get(b.id) || b) : prev
+                );
+                setAlmariSyncTick((v) => v + 1);
+              } else {
+                const mergedCatalog = books.map((b) => updatedById.get(b.id) || b);
+                if (onBooksUpdated) onBooksUpdated(mergedCatalog, msg, batchId);
+              }
             }}
           />
         )}

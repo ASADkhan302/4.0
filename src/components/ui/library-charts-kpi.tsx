@@ -40,13 +40,13 @@ export function ChartCard({ title, subtitle, actions, className, children, ...re
   return (
     <figure
       className={cn(
-        "m-0 grid gap-4 rounded-[22px] bg-gradient-to-br from-white/50 via-white/30 to-white/15 dark:from-white/[0.075] dark:via-white/[0.03] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[175%] p-5 text-slate-900 dark:text-white border border-white/60 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.45),inset_-1px_-1px_1px_rgba(255,255,255,0.12),0_8px_24px_rgba(0,0,0,0.16)]",
+        "m-0 min-w-0 grid gap-4 rounded-[22px] bg-gradient-to-br from-white/50 via-white/30 to-white/15 dark:from-white/[0.075] dark:via-white/[0.03] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[175%] p-5 text-slate-900 dark:text-white border border-white/60 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.45),inset_-1px_-1px_1px_rgba(255,255,255,0.12),0_8px_24px_rgba(0,0,0,0.16)]",
         className
       )}
       {...rest}
     >
-      <figcaption className="flex items-start justify-between gap-3">
-        <div className="grid gap-0.5">
+      <figcaption className="flex flex-wrap items-start justify-between gap-3 min-w-0">
+        <div className="grid gap-0.5 min-w-0">
           <span className="text-[14px] font-bold tracking-[-0.01em] text-slate-900 dark:text-white">{title}</span>
           {subtitle && <span className="text-[12px] text-slate-500 dark:text-slate-400 font-medium">{subtitle}</span>}
         </div>

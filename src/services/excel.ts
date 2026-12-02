@@ -10,6 +10,7 @@
 
 import { Book } from '../types/library';
 import { getTrueDatabaseBookCount } from './libraryStorageAndMigration';
+import { getInstitutionalIdentity, getSanitizedShortCode } from '../utils/themeTransition';
 
 export const MAX_IMPORT_ROWS = Number.MAX_SAFE_INTEGER; // Unlimited books
 
@@ -62,17 +63,20 @@ export function processRawExcelRows(
       continue;
     }
     seenAccessions.add(accessionNo.toLowerCase());
+    const identity = getInstitutionalIdentity();
+    const shortCode = getSanitizedShortCode(identity);
+    const defaultPublisher = identity.universityName ? `${identity.universityName} Press` : 'University Press';
     const category = pick('category', 'discipline', 'subject', 'department') || 'General';
     const language = pick('language', 'lang') || 'English';
-    const publisher = pick('publisher', 'publisher_name') || 'University of Lakki Marwat Press';
-    const callNumber = pick('call_number', 'call_no', 'dewey_call_no') || '000 ULM';
+    const publisher = pick('publisher', 'publisher_name') || defaultPublisher;
+    const callNumber = pick('call_number', 'call_no', 'dewey_call_no') || `000 ${shortCode}`;
     const shelf = pick('shelf', 'shelf_label', 'almari_shelf') || 'Stack-01';
 
     let barcode = pick('barcode', 'barcode_no');
     if (!barcode || seenBarcodes.has(barcode.toLowerCase())) {
-      barcode = `ULM-${accessionNo}`;
+      barcode = `${shortCode}-${accessionNo}`;
       if (seenBarcodes.has(barcode.toLowerCase())) {
-        barcode = `ULM-${accessionNo}-${i + 1}`;
+        barcode = `${shortCode}-${accessionNo}-${i + 1}`;
       }
     }
     seenBarcodes.add(barcode.toLowerCase());
@@ -121,9 +125,11 @@ export async function generateAndInsert25000TestBooks(
   const chunkSize = 500;
   let insertedSoFar = 0;
 
+  const identity = getInstitutionalIdentity();
+  const shortCode = getSanitizedShortCode(identity);
   const categories = ['Computer Science', 'Islamic Studies', 'Urdu Literature', 'Mathematics', 'Physics', 'Chemistry', 'English Literature', 'Education', 'Political Science', 'Economics'];
   const authors = ['Dr. Tariq Khan', 'Prof. Mohammad Usman', 'Dr. Asma Bibi', 'Prof. Ahmad Shah', 'Allama Iqbal', 'Mirza Ghalib', 'Al-Khwarizmi', 'Ibn Sina', 'Dr. Farooq Marwat', 'Prof. Gul Zaman'];
-  const publishers = ['ULM Academic Press', 'Oxford University Press', 'Sang-e-Meel Publications', 'Ferozsons Lahore', 'Caravan Book House', 'National Language Authority'];
+  const publishers = [`${shortCode} Academic Press`, 'Oxford University Press', 'Sang-e-Meel Publications', 'Ferozsons Lahore', 'Caravan Book House', 'National Language Authority'];
 
   const bridge = typeof window !== 'undefined' ? (window.ulmLibraryApi || (window as any).ulmElectronSqlite) : null;
 
@@ -143,14 +149,14 @@ export async function generateAndInsert25000TestBooks(
         id: `test_book_${acc}`,
         accession_number: acc,
         accessionNumber: acc,
-        barcode: `ULM-${acc}`,
-        title: `ULM Academic Treatise Vol. ${globalIndex} (${cat})`,
+        barcode: `${shortCode}-${acc}`,
+        title: `${shortCode} Academic Treatise Vol. ${globalIndex} (${cat})`,
         author,
         publisher: pub,
         publication_year: String(year),
         category: cat,
         language: globalIndex % 4 === 0 ? 'Urdu' : globalIndex % 7 === 0 ? 'Pashto' : 'English',
-        call_number: `${100 + (globalIndex % 800)} ULM.${acc.slice(-3)}`,
+        call_number: `${100 + (globalIndex % 800)} ${shortCode}.${acc.slice(-3)}`,
         shelf_label: `ALM-${String(1 + (globalIndex % 30)).padStart(2, '0')}-S${1 + (globalIndex % 5)}`,
         status: 'AVAILABLE',
         price_rs: 450 + (globalIndex % 1500),
@@ -168,9 +174,20 @@ export async function generateAndInsert25000TestBooks(
       });
     } else if (typeof indexedDB !== 'undefined') {
       await new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open('ulm_library_idb_v1', 1);
+        const req = indexedDB.open('ulm_library_idb_v1');
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('books')) {
+            db.createObjectStore('books', { keyPath: 'id' });
+          }
+        };
         req.onsuccess = () => {
           const db = req.result;
+          if (!db.objectStoreNames.contains('books')) {
+            db.close();
+            resolve();
+            return;
+          }
           const tx = db.transaction('books', 'readwrite');
           const store = tx.objectStore('books');
           for (const item of chunk) {

@@ -1,6 +1,7 @@
 import { Book, BookGroup, Almari, AlmariGroup, AlmariShelf, AlmariPlanEntry, BookLocationHistory } from '../types/library';
 import { INITIAL_BOOK_GROUPS, INITIAL_ALMARIS, INITIAL_ALMARI_GROUPS, DEFAULT_ALMARI_PLAN, toUrduDigits } from './initialAlmariData';
 import { LibraryStorage } from './storage';
+import { idbGet, idbSet } from './indexedDbStorage';
 
 const STORAGE_KEYS = {
   GROUPS: 'ulm_lms_book_groups_v1',
@@ -333,27 +334,23 @@ export class AlmariService {
 
     if (typeof window !== 'undefined') {
       try {
-        // Purge deleted cupboard entries from master placements map
-        const rawPlacements = localStorage.getItem(this.MASTER_PLACEMENTS_KEY);
-        if (rawPlacements) {
-          const parsed = JSON.parse(rawPlacements);
-          if (parsed && typeof parsed === 'object') {
-            let changed = false;
-            for (const key of Object.keys(parsed)) {
-              const entry = parsed[key];
-              if (
-                entry &&
-                (entry.almari_id === id ||
-                  (targetCodeUpper && String(entry.almari_code || '').toUpperCase() === targetCodeUpper))
-              ) {
-                delete parsed[key];
-                changed = true;
-              }
-            }
-            if (changed) {
-              localStorage.setItem(this.MASTER_PLACEMENTS_KEY, JSON.stringify(parsed));
-            }
+        // Purge deleted cupboard entries from master placements map via
+        // saveMasterPlacements so both IndexedDB and in-memory cache stay synchronized.
+        const placements = this.getMasterPlacements();
+        let changed = false;
+        for (const key of Object.keys(placements)) {
+          const entry = placements[key];
+          if (
+            entry &&
+            (entry.almari_id === id ||
+              (targetCodeUpper && String(entry.almari_code || '').toUpperCase() === targetCodeUpper))
+          ) {
+            delete placements[key];
+            changed = true;
           }
+        }
+        if (changed) {
+          this.saveMasterPlacements(placements);
         }
       } catch {}
 
@@ -1518,14 +1515,25 @@ export class AlmariService {
   }
 
   static recordMove(entry: Omit<BookLocationHistory, 'id' | 'moved_at'>): void {
+    this.recordMovesBatch([entry]);
+  }
+
+  /**
+   * Batched move history persistence — avoids O(N) JSON.stringify + localStorage.setItem
+   * inside bulk assignment loops.
+   */
+  static recordMovesBatch(entries: Array<Omit<BookLocationHistory, 'id' | 'moved_at'>>): void {
+    if (!entries || entries.length === 0) return;
     const list = this.getLocationHistory();
-    const newEntry: BookLocationHistory = {
+    const nowIso = new Date().toISOString();
+    const baseTs = Date.now();
+    const newEntries: BookLocationHistory[] = entries.map((entry, idx) => ({
       ...entry,
-      id: `lh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      moved_at: new Date().toISOString(),
-    };
-    list.unshift(newEntry);
-    this.historyCache = list;
+      id: `lh-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      moved_at: nowIso,
+    }));
+    const merged = [...newEntries.reverse(), ...list].slice(0, 5000);
+    this.historyCache = merged;
     try {
       localStorage.setItem(STORAGE_KEYS.LOCATION_HISTORY, JSON.stringify(this.historyCache));
     } catch (_) {}
@@ -1654,6 +1662,53 @@ export class AlmariService {
   static readonly MASTER_PLACEMENTS_KEY = 'ulm_almari_placements_master_v3';
   static readonly SHELF_CAPACITIES_KEY = 'ulm_shelf_capacities_v3';
 
+  private static masterPlacementsCache: Record<
+    string,
+    {
+      almari_id: string;
+      almari_code: string;
+      almari_name?: string;
+      shelf_no: number;
+      placement_locked?: boolean;
+      updated_at?: string;
+    }
+  > | null = null;
+
+  static async hydratePlacementsFromIndexedDb(): Promise<
+    Record<
+      string,
+      {
+        almari_id: string;
+        almari_code: string;
+        almari_name?: string;
+        shelf_no: number;
+        placement_locked?: boolean;
+        updated_at?: string;
+      }
+    >
+  > {
+    if (typeof window === 'undefined') return {};
+    try {
+      const idbMap = await idbGet<Record<string, any>>('almari_placements_master_v3');
+      if (idbMap && typeof idbMap === 'object' && Object.keys(idbMap).length > 0) {
+        this.masterPlacementsCache = idbMap;
+        return idbMap;
+      }
+    } catch {
+      // fallback to localStorage below
+    }
+    const localMap = this.getMasterPlacements();
+    if (Object.keys(localMap).length > 0) {
+      void idbSet('almari_placements_master_v3', localMap).catch(() => {});
+    }
+    return localMap;
+  }
+
+  static clearMasterPlacementsCache(): void {
+    this.masterPlacementsCache = {};
+    void idbSet('almari_placements_master_v3', {}).catch(() => {});
+  }
+
   static getMasterPlacements(): Record<
     string,
     {
@@ -1666,11 +1721,19 @@ export class AlmariService {
     }
   > {
     if (typeof window === 'undefined') return {};
+    if (this.masterPlacementsCache !== null) {
+      return this.masterPlacementsCache;
+    }
     try {
       const raw = localStorage.getItem(this.MASTER_PLACEMENTS_KEY);
-      if (!raw) return {};
+      if (!raw) {
+        this.masterPlacementsCache = {};
+        return {};
+      }
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      const valid = parsed && typeof parsed === 'object' ? parsed : {};
+      this.masterPlacementsCache = valid;
+      return valid;
     } catch {
       return {};
     }
@@ -1690,10 +1753,23 @@ export class AlmariService {
     >
   ): void {
     if (typeof window === 'undefined') return;
-    try {
-      localStorage.setItem(this.MASTER_PLACEMENTS_KEY, JSON.stringify(map));
-    } catch (err) {
-      console.warn('[AlmariService] Failed to persist master placements:', err);
+    this.masterPlacementsCache = map;
+    void idbSet('almari_placements_master_v3', map).catch((err) => {
+      console.warn('[AlmariService] Failed to persist master placements to IndexedDB:', err);
+    });
+    const entryCount = Object.keys(map).length;
+    if (entryCount <= 2000) {
+      try {
+        localStorage.setItem(this.MASTER_PLACEMENTS_KEY, JSON.stringify(map));
+      } catch (err) {
+        console.warn('[AlmariService] LocalStorage quota reached for placements (stored safely in IndexedDB):', err);
+      }
+    } else {
+      try {
+        localStorage.removeItem(this.MASTER_PLACEMENTS_KEY);
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -1838,6 +1914,7 @@ export class AlmariService {
     const masterPlacements = this.getMasterPlacements();
     const byAlmari = new Map<string, number>();
     const byAlmariShelf = new Map<string, number>();
+    const seenBookIds = new Set<string>();
 
     for (let i = 0; i < allBooks.length; i++) {
       const b = allBooks[i];
@@ -1845,6 +1922,12 @@ export class AlmariService {
 
       const idKey = b.id ? String(b.id).trim() : '';
       const bcKey = b.barcode ? String(b.barcode).trim() : '';
+      const dedupeKey = idKey || (bcKey ? `bc::${bcKey}` : '');
+      if (dedupeKey) {
+        if (seenBookIds.has(dedupeKey)) continue;
+        seenBookIds.add(dedupeKey);
+      }
+
       if (excludeBookIds && ((idKey && excludeBookIds.has(idKey)) || (bcKey && excludeBookIds.has(bcKey)))) {
         continue;
       }
@@ -1880,19 +1963,81 @@ export class AlmariService {
   }
 
   /**
+   * Resolve a single book copy's canonical active placement (checking masterPlacements first,
+   * then book fields). Returns null if the book is currently unassigned or points to an invalid shelf.
+   */
+  static resolveExistingBookPlacement(
+    book: Book,
+    almarisInput?: Almari[],
+    masterPlacementsInput?: Record<string, any>
+  ): {
+    almari: Almari;
+    shelfNo: number;
+  } | null {
+    if (!book) return null;
+    const almaris = almarisInput || this.getAlmaris();
+    const placements = masterPlacementsInput || this.getMasterPlacements();
+
+    const bookId = book.id ? String(book.id).trim() : '';
+    const bookBarcode = book.barcode ? String(book.barcode).trim() : '';
+    const override =
+      (bookId && placements[bookId]) ||
+      (bookBarcode && placements[bookBarcode]) ||
+      null;
+
+    const rawAlmariId = override?.almari_id ?? (book.almari_id ? String(book.almari_id).trim() : '');
+    const rawAlmariCode =
+      override?.almari_code ??
+      (book.almari_code ? String(book.almari_code).trim() : '') ??
+      (book.cupboard ? String(book.cupboard).trim() : '');
+    const rawShelfNo = override ? Number(override.shelf_no) || 0 : Number(book.shelf_no) || 0;
+
+    if (rawShelfNo < 1) return null;
+
+    const matchedAlmari =
+      (rawAlmariId && almaris.find((a) => a.id === rawAlmariId)) ||
+      (rawAlmariCode &&
+        almaris.find((a) => a.code.toUpperCase() === rawAlmariCode.toUpperCase())) ||
+      (book.cupboard &&
+        almaris.find((a) => a.code.toUpperCase() === String(book.cupboard).toUpperCase())) ||
+      null;
+
+    if (!matchedAlmari) return null;
+    const maxShelves = Math.max(1, Number(matchedAlmari.shelf_count) || 5);
+    if (rawShelfNo > maxShelves) return null;
+
+    return { almari: matchedAlmari, shelfNo: rawShelfNo };
+  }
+
+  /**
    * Single Source of Truth for assigning ONE physical book copy to an Almari & Shelf.
-   * Strictly isolated per-copy by `book.id` (fallback only to exact unique `book.barcode`).
-   * Persists to `ulm_almari_placements_master_v3`, updates master `books` via async IndexedDB
-   * (`LibraryStorage.saveBooks` -> `idbSet('books_catalog')`), and broadcasts `'ulm-library-sync'`.
+   * Enforces Strict Single-Cupboard Uniqueness:
+   * - If already on the exact same (almariId, shelfNo), returns ALREADY_IN_SAME_SHELF.
+   * - If already placed in another cupboard/shelf and `options?.allowMove !== true`,
+   *   blocks duplicate placement and returns ALREADY_IN_ANOTHER_CUPBOARD with existing coordinates.
+   * - When `options?.allowMove === true`, atomically clears the old placement keys before writing the new one.
    */
   static assignBookPlacement(
     book: Book,
     almariId: string,
     shelfNo: number,
-    allBooks?: Book[]
+    allBooks?: Book[],
+    options?: { allowMove?: boolean }
   ): {
+    ok: boolean;
     success: boolean;
+    code: 'OK' | 'ALREADY_IN_SAME_SHELF' | 'ALREADY_IN_ANOTHER_CUPBOARD' | 'NOT_FOUND';
     message: string;
+    existingAlmariId?: string;
+    existingAlmariCode?: string;
+    existingAlmariName?: string;
+    existingShelfNo?: number;
+    movedFrom?: {
+      almariId: string;
+      almariCode: string;
+      almariName: string;
+      shelfNo: number;
+    };
     updatedBook?: Book;
     updatedBooks: Book[];
     targetAlmari?: Almari;
@@ -1909,14 +2054,17 @@ export class AlmariService {
 
     const sourceBooks =
       Array.isArray(allBooks) && allBooks.length > 0 ? allBooks : LibraryStorage.getBooks();
+    const currentPlacements = this.getMasterPlacements();
 
     if (!targetAlmari) {
       return {
+        ok: false,
         success: false,
+        code: 'NOT_FOUND',
         message: 'Target Almari cupboard not found.',
         updatedBooks: sourceBooks,
         shelfNo: 0,
-        masterPlacements: this.getMasterPlacements(),
+        masterPlacements: currentPlacements,
       };
     }
 
@@ -1927,8 +2075,56 @@ export class AlmariService {
     const bookId = book.id ? String(book.id).trim() : '';
     const bookBarcode = book.barcode ? String(book.barcode).trim() : '';
 
-    // 1. Update ulm_almari_placements_master_v3 strictly keyed by this individual copy's id & barcode
-    const nextPlacements = { ...this.getMasterPlacements() };
+    // Resolve canonical existing placement across masterPlacements + canonical book array
+    const canonicalBook =
+      sourceBooks.find(
+        (b) =>
+          (bookId && b.id && String(b.id).trim() === bookId) ||
+          (!bookId && bookBarcode && b.barcode && String(b.barcode).trim() === bookBarcode)
+      ) || book;
+    const existing = this.resolveExistingBookPlacement(canonicalBook, almaris, currentPlacements);
+
+    if (existing) {
+      if (existing.almari.id === targetAlmari.id && existing.shelfNo === clampedShelfNo) {
+        return {
+          ok: false,
+          success: false,
+          code: 'ALREADY_IN_SAME_SHELF',
+          existingAlmariId: existing.almari.id,
+          existingAlmariCode: existing.almari.code,
+          existingAlmariName: existing.almari.name_en,
+          existingShelfNo: existing.shelfNo,
+          message: `"${book.book_name}" is already placed in ${existing.almari.code} · Shelf ${existing.shelfNo}.`,
+          updatedBooks: sourceBooks,
+          targetAlmari,
+          shelfNo: clampedShelfNo,
+          masterPlacements: currentPlacements,
+        };
+      }
+
+      if (!options?.allowMove) {
+        return {
+          ok: false,
+          success: false,
+          code: 'ALREADY_IN_ANOTHER_CUPBOARD',
+          existingAlmariId: existing.almari.id,
+          existingAlmariCode: existing.almari.code,
+          existingAlmariName: existing.almari.name_en,
+          existingShelfNo: existing.shelfNo,
+          message: `"${book.book_name}" is already placed in ${existing.almari.code} (${existing.almari.name_en}) · Shelf ${existing.shelfNo}. Confirm a move to relocate it.`,
+          updatedBooks: sourceBooks,
+          targetAlmari,
+          shelfNo: clampedShelfNo,
+          masterPlacements: currentPlacements,
+        };
+      }
+    }
+
+    // 1. Atomically detach any old placement entries for this exact copy, then write the new placement
+    const nextPlacements = { ...currentPlacements };
+    if (bookId && bookId in nextPlacements) delete nextPlacements[bookId];
+    if (bookBarcode && bookBarcode in nextPlacements) delete nextPlacements[bookBarcode];
+
     const entry = {
       almari_id: targetAlmari.id,
       almari_code: targetAlmari.code,
@@ -1943,7 +2139,7 @@ export class AlmariService {
 
     // 2. Build updated single-copy record
     const updatedBook: Book = {
-      ...book,
+      ...canonicalBook,
       almari_id: targetAlmari.id,
       almari_code: targetAlmari.code,
       almari_name: targetAlmari.name_en,
@@ -1987,22 +2183,256 @@ export class AlmariService {
     });
 
     // 4. Record location history
-    const prevAlm = book.almari_id ? almaris.find((a) => a.id === book.almari_id) : null;
     this.recordMove({
       book_id: bookId || bookBarcode,
-      from: prevAlm && book.shelf_no ? `${prevAlm.code}, Shelf ${book.shelf_no}` : 'Unassigned',
+      from: existing ? `${existing.almari.code}, Shelf ${existing.shelfNo}` : 'Unassigned',
       to: `${targetAlmari.code}, Shelf ${clampedShelfNo}`,
-      reason: 'Manual shelf placement',
+      reason: existing ? 'Relocated between shelves/cupboards' : 'Manual shelf placement',
     });
 
-    // 5. Persist asynchronously to IndexedDB (mirroring localStorage only when <= 1500) & dispatch 'ulm-library-sync'
+    // 5. Persist asynchronously to IndexedDB & dispatch 'ulm-library-sync'
     LibraryStorage.saveBooks(updatedBooks);
     LibraryStorage.syncBookWithStorageEngine(updatedBook);
 
+    const movedFrom = existing
+      ? {
+          almariId: existing.almari.id,
+          almariCode: existing.almari.code,
+          almariName: existing.almari.name_en,
+          shelfNo: existing.shelfNo,
+        }
+      : undefined;
+
     return {
+      ok: true,
       success: true,
-      message: `Placed "${book.book_name}" in ${targetAlmari.code} (${targetAlmari.name_en}) • Shelf ${clampedShelfNo}`,
+      code: 'OK',
+      movedFrom,
+      message: movedFrom
+        ? `Moved "${book.book_name}" from ${movedFrom.almariCode} · Shelf ${movedFrom.shelfNo} → ${targetAlmari.code} · Shelf ${clampedShelfNo} (removed from previous cupboard)`
+        : `Placed "${book.book_name}" in ${targetAlmari.code} (${targetAlmari.name_en}) • Shelf ${clampedShelfNo}`,
       updatedBook,
+      updatedBooks,
+      targetAlmari,
+      shelfNo: clampedShelfNo,
+      masterPlacements: nextPlacements,
+    };
+  }
+
+  /**
+   * Batch placement for multiple copies in a single O(N) pass and ONE storage write.
+   * Enforces Strict Single-Cupboard Uniqueness when `options?.allowMove !== true`.
+   */
+  static assignBooksPlacementBatch(
+    booksToAssign: Book[],
+    almariId: string,
+    shelfNo: number,
+    allBooks?: Book[],
+    options?: { allowMove?: boolean }
+  ): {
+    ok: boolean;
+    success: boolean;
+    code: 'OK' | 'ALREADY_IN_SAME_SHELF' | 'ALREADY_IN_ANOTHER_CUPBOARD' | 'NOT_FOUND';
+    message: string;
+    placedCount: number;
+    movedCount: number;
+    conflicts?: Array<{
+      bookId: string;
+      bookName: string;
+      existingAlmariId: string;
+      existingAlmariCode: string;
+      existingAlmariName: string;
+      existingShelfNo: number;
+    }>;
+    updatedBooks: Book[];
+    targetAlmari?: Almari;
+    shelfNo: number;
+    masterPlacements: Record<string, any>;
+  } {
+    const sourceBooks =
+      Array.isArray(allBooks) && allBooks.length > 0 ? allBooks : LibraryStorage.getBooks();
+    const currentPlacements = this.getMasterPlacements();
+
+    if (!Array.isArray(booksToAssign) || booksToAssign.length === 0) {
+      return {
+        ok: false,
+        success: false,
+        code: 'NOT_FOUND',
+        message: 'No book copies selected for placement.',
+        placedCount: 0,
+        movedCount: 0,
+        updatedBooks: sourceBooks,
+        shelfNo: 0,
+        masterPlacements: currentPlacements,
+      };
+    }
+
+    const almaris = this.getAlmaris();
+    const cleanTargetId = String(almariId || '').trim();
+    const targetAlmari = almaris.find(
+      (a) =>
+        a.id === cleanTargetId ||
+        a.code.toUpperCase() === cleanTargetId.toUpperCase()
+    );
+    if (!targetAlmari) {
+      return {
+        ok: false,
+        success: false,
+        code: 'NOT_FOUND',
+        message: 'Target Almari cupboard not found.',
+        placedCount: 0,
+        movedCount: 0,
+        updatedBooks: sourceBooks,
+        shelfNo: 0,
+        masterPlacements: currentPlacements,
+      };
+    }
+
+    const maxShelves = Math.max(1, targetAlmari.shelf_count || 5);
+    const clampedShelfNo = Math.max(1, Math.min(maxShelves, Math.round(Number(shelfNo) || 1)));
+    const nowIso = new Date().toISOString();
+
+    // Check conflicts before mutating anything
+    const conflicts: Array<{
+      bookId: string;
+      bookName: string;
+      existingAlmariId: string;
+      existingAlmariCode: string;
+      existingAlmariName: string;
+      existingShelfNo: number;
+    }> = [];
+    let sameShelfCount = 0;
+    let movedCount = 0;
+
+    const validCopies: Book[] = [];
+    const seenCopyIds = new Set<string>();
+    for (const copy of booksToAssign) {
+      const id = copy.id ? String(copy.id).trim() : '';
+      const bc = copy.barcode ? String(copy.barcode).trim() : '';
+      const dedupeKey = id || (bc ? `bc::${bc}` : '');
+      if (dedupeKey) {
+        if (seenCopyIds.has(dedupeKey)) continue;
+        seenCopyIds.add(dedupeKey);
+      }
+
+      const existing = this.resolveExistingBookPlacement(copy, almaris, currentPlacements);
+      if (existing) {
+        if (existing.almari.id === targetAlmari.id && existing.shelfNo === clampedShelfNo) {
+          sameShelfCount++;
+          continue;
+        }
+        if (!options?.allowMove) {
+          conflicts.push({
+            bookId: id || bc,
+            bookName: copy.book_name,
+            existingAlmariId: existing.almari.id,
+            existingAlmariCode: existing.almari.code,
+            existingAlmariName: existing.almari.name_en,
+            existingShelfNo: existing.shelfNo,
+          });
+          continue;
+        }
+        movedCount++;
+      }
+      validCopies.push(copy);
+    }
+
+    if (conflicts.length > 0 && !options?.allowMove) {
+      const first = conflicts[0];
+      return {
+        ok: false,
+        success: false,
+        code: 'ALREADY_IN_ANOTHER_CUPBOARD',
+        message: `${conflicts.length} selected volume(s) are already placed in another cupboard (e.g. "${first.bookName}" in ${first.existingAlmariCode} · Shelf ${first.existingShelfNo}). Confirm move to relocate.`,
+        placedCount: 0,
+        movedCount: 0,
+        conflicts,
+        updatedBooks: sourceBooks,
+        targetAlmari,
+        shelfNo: clampedShelfNo,
+        masterPlacements: currentPlacements,
+      };
+    }
+
+    if (validCopies.length === 0 && sameShelfCount > 0) {
+      return {
+        ok: false,
+        success: false,
+        code: 'ALREADY_IN_SAME_SHELF',
+        message: `Selected volume(s) are already on ${targetAlmari.code} · Shelf ${clampedShelfNo}.`,
+        placedCount: 0,
+        movedCount: 0,
+        updatedBooks: sourceBooks,
+        targetAlmari,
+        shelfNo: clampedShelfNo,
+        masterPlacements: currentPlacements,
+      };
+    }
+
+    const targetIds = new Set<string>();
+    const targetBarcodes = new Set<string>();
+    const nextPlacements = { ...currentPlacements };
+    const entry = {
+      almari_id: targetAlmari.id,
+      almari_code: targetAlmari.code,
+      almari_name: targetAlmari.name_en,
+      shelf_no: clampedShelfNo,
+      placement_locked: true,
+      updated_at: nowIso,
+    };
+
+    for (const copy of validCopies) {
+      const id = copy.id ? String(copy.id).trim() : '';
+      const bc = copy.barcode ? String(copy.barcode).trim() : '';
+      if (id) {
+        delete nextPlacements[id];
+        targetIds.add(id);
+        nextPlacements[id] = entry;
+      }
+      if (bc) {
+        delete nextPlacements[bc];
+        targetBarcodes.add(bc);
+        nextPlacements[bc] = entry;
+      }
+    }
+
+    this.saveMasterPlacements(nextPlacements);
+
+    let placedCount = 0;
+    const updatedBooks = sourceBooks.map((b) => {
+      const bId = b.id ? String(b.id).trim() : '';
+      const bBc = b.barcode ? String(b.barcode).trim() : '';
+      const isMatch = (bId && targetIds.has(bId)) || (!bId && bBc && targetBarcodes.has(bBc));
+      if (!isMatch) return b;
+      placedCount += 1;
+      return {
+        ...b,
+        almari_id: targetAlmari.id,
+        almari_code: targetAlmari.code,
+        almari_name: targetAlmari.name_en,
+        cupboard: targetAlmari.code,
+        shelf_no: clampedShelfNo,
+        shelf: `${targetAlmari.code} · Shelf ${clampedShelfNo}`,
+        row: `Shelf ${clampedShelfNo}`,
+        section: targetAlmari.name_en,
+        placement_locked: true,
+        location_source: 'manual' as const,
+        updated_at: nowIso,
+      };
+    });
+
+    LibraryStorage.saveBooks(updatedBooks);
+
+    return {
+      ok: true,
+      success: true,
+      code: 'OK',
+      message:
+        movedCount > 0
+          ? `Moved ${movedCount} and placed ${placedCount} cop${placedCount === 1 ? 'y' : 'ies'} in ${targetAlmari.code} (${targetAlmari.name_en}) • Shelf ${clampedShelfNo}`
+          : `Placed ${placedCount} cop${placedCount === 1 ? 'y' : 'ies'} in ${targetAlmari.code} (${targetAlmari.name_en}) • Shelf ${clampedShelfNo}`,
+      placedCount,
+      movedCount,
       updatedBooks,
       targetAlmari,
       shelfNo: clampedShelfNo,
@@ -2095,6 +2525,7 @@ export class AlmariService {
    * Deterministic O(N) reconciler run on load and after every Cupboard Edit or Delete.
    * - Unassigns any book pointing to a non-existent Almari (`almari_id = ''`, `shelf_no = 0`)
    * - Clamps or unassigns any book whose `shelf_no > almari.shelf_count` so zero books become orphaned/invisible
+   * - Enforces zero-duplicate book.id placement invariant via seenBookIds
    * - Syncs `ulm_almari_placements_master_v3` strictly by `book.id` / `book.barcode`
    */
   static reconcileAlmariPlacements(
@@ -2170,12 +2601,34 @@ export class AlmariService {
       }
     }
 
-    // 2. Reconcile every book copy in O(N)
+    // 2. Reconcile every book copy in O(N) with strict seenBookIds deduplication invariant
     const reconciledBooks: Book[] = new Array(books.length);
+    const seenBookIds = new Set<string>();
+
     for (let i = 0; i < books.length; i++) {
       const b = books[i];
       const idKey = b.id ? String(b.id).trim() : '';
       const bcKey = b.barcode ? String(b.barcode).trim() : '';
+      const dedupeKey = idKey || (bcKey ? `bc::${bcKey}` : '');
+
+      // If an exact duplicate book.id appears twice in the catalog array, never place it in a second cupboard
+      if (dedupeKey && seenBookIds.has(dedupeKey)) {
+        reconciledBooks[i] =
+          b.almari_id || Number(b.shelf_no) >= 1
+            ? {
+                ...b,
+                almari_id: '',
+                almari_code: '',
+                almari_name: '',
+                cupboard: '',
+                shelf_no: 0,
+                shelf: '',
+                placement_locked: false,
+              }
+            : b;
+        continue;
+      }
+      if (dedupeKey) seenBookIds.add(dedupeKey);
 
       const override =
         (idKey && nextPlacements[idKey]) ||
@@ -2229,7 +2682,6 @@ export class AlmariService {
       // Case B: Valid Almari, check shelf_no bounds
       const maxShelves = Math.max(1, matchedAlmari.shelf_count || 5);
       if (rawShelfNo < 1) {
-        // Book has almari reference but no shelf -> treat as unassigned
         if (b.almari_id || b.almari_code || b.shelf_no) {
           changedCount++;
           reconciledBooks[i] = {

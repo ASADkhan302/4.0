@@ -92,7 +92,12 @@ contextBridge.exposeInMainWorld('ulmElectronSqlite', {
     }),
   batchUpsertBooks: (books, batchSize = 250) =>
     ipcRenderer.invoke('ulm-db:import-books-chunked', { books, onDuplicate: 'upsert', chunkSize: batchSize }),
-  importBooksChunked: (books, options = {}) => ipcRenderer.invoke('ulm-db:import-books-chunked', { books, options }),
+  importBooksChunked: (books, options = {}) =>
+    ipcRenderer.invoke('ulm-db:import-books-chunked', {
+      books,
+      onDuplicate: options.onDuplicate || 'skip',
+      chunkSize: options.chunkSize || 250,
+    }),
   bulkUpdateByFilter: (filterParams, patch) => ipcRenderer.invoke('ulm-db:bulk-update-by-filter', { filterParams, patch }),
   cancelImport: () => ipcRenderer.invoke('ulm-db:cancel-import'),
   onImportProgress: (callback) => {

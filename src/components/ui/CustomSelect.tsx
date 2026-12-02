@@ -63,7 +63,8 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
   const listboxRef = useRef<HTMLUListElement>(null);
 
   const [coords, setCoords] = useState<{
-    top: number;
+    top?: number;
+    bottom?: number;
     left: number;
     width: number;
     placement: 'bottom' | 'top';
@@ -111,12 +112,12 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     const rect = triggerRef.current.getBoundingClientRect();
     const viewportHeight = window.innerHeight;
     const viewportWidth = window.innerWidth;
-    const spaceBelow = viewportHeight - rect.bottom - 10;
-    const spaceAbove = rect.top - 10;
+    const spaceBelow = viewportHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
 
     const flipTop = spaceBelow < 220 && spaceAbove > spaceBelow;
     const availableSpace = flipTop ? spaceAbove : spaceBelow;
-    const maxHeight = Math.min(320, Math.max(140, availableSpace));
+    const maxHeight = Math.min(300, Math.max(140, availableSpace));
 
     const panelWidth = Math.max(rect.width, 210);
     let left = rect.left;
@@ -125,7 +126,8 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     }
 
     setCoords({
-      top: flipTop ? Math.max(8, rect.top - maxHeight - 4) : rect.bottom + 4,
+      top: flipTop ? undefined : rect.bottom + 6,
+      bottom: flipTop ? viewportHeight - rect.top + 6 : undefined,
       left: Math.max(8, left),
       width: panelWidth,
       placement: flipTop ? 'top' : 'bottom',
@@ -245,6 +247,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
 
       case 'Enter':
         e.preventDefault();
+        e.stopPropagation();
         if (activeIndex >= 0 && activeIndex < filteredOptions.length) {
           const item = filteredOptions[activeIndex];
           if (!item.disabled) {
@@ -259,6 +262,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
 
       case 'Escape':
         e.preventDefault();
+        e.stopPropagation();
         setIsOpen(false);
         triggerRef.current?.focus();
         break;
@@ -315,34 +319,37 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         disabled={disabled}
         onClick={() => !disabled && setIsOpen((prev) => !prev)}
         style={{ minWidth: 0 }}
-        className={`ulm-compact-control w-full max-w-full min-w-0 overflow-hidden flex items-center justify-between gap-1.5 !rounded-xl border text-left transition-all cursor-pointer ${
-          compact ? 'h-10 px-3 text-[12.5px]' : 'h-10 px-3.5 text-[12.5px]'
+        className={`ulm-compact-control w-full max-w-full min-w-0 overflow-hidden flex items-center justify-between gap-2 rounded-xl! border text-left transition-all cursor-pointer ${
+          compact ? 'h-9 px-3 text-xs' : 'h-10 px-3.5 text-[13px]'
         } ${
           disabled
-            ? 'bg-slate-100/80 dark:bg-white/[0.04] border-slate-200 dark:border-white/[0.08] text-slate-400 dark:text-[#B3AABD] cursor-not-allowed pointer-events-none'
+            ? 'bg-slate-100/80 dark:bg-white/[0.04] border-slate-200 dark:border-white/[0.08] text-slate-400 dark:text-slate-400 cursor-not-allowed pointer-events-none'
             : isOpen
-            ? 'bg-white dark:bg-[#140D26] border-[#BC881B] ring-2 ring-[#BC881B]/25 text-slate-900 dark:text-white'
-            : 'bg-white/90 dark:bg-[#110A20]/85 hover:bg-white dark:hover:bg-[#19102E] border-slate-300/90 dark:border-white/[0.14] hover:border-[#BC881B]/60 text-slate-900 dark:text-white'
+            ? 'bg-white border-violet-600 ring-4 ring-violet-500/15 text-slate-900 dark:bg-violet-950/75 dark:border-amber-400/80 dark:ring-4 dark:ring-amber-400/15 dark:text-white'
+            : 'bg-white/88 hover:bg-white border-slate-300/90 hover:border-violet-500/55 text-slate-900 dark:bg-violet-950/45 dark:hover:bg-violet-950/65 dark:border-white/15 dark:hover:border-amber-400/50 dark:text-white'
         } ${triggerClassName}`}
       >
-        <span className="truncate block font-semibold min-w-0 flex-1">
+        <span className="truncate block font-medium min-w-0 flex-1">
           {selectedOption ? (
             <span className="flex items-center gap-1.5 min-w-0">
               <span className="truncate">{selectedOption.label}</span>
               {selectedOption.badge && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/[0.14] dark:bg-[#BC881B]/20 text-amber-800 dark:text-[#E0B450] font-mono border border-amber-500/30 dark:border-[#BC881B]/30 shrink-0">
+                <span className="text-[11px] px-1.5 py-0.5 rounded-md bg-violet-600/12 dark:bg-amber-400/15 text-violet-800 dark:text-amber-300 font-mono border border-violet-600/20 dark:border-amber-400/30 shrink-0">
                   {selectedOption.badge}
                 </span>
               )}
             </span>
           ) : (
-            <span className="text-slate-400 dark:text-[#B3AABD] truncate">{placeholder}</span>
+            <span className="text-slate-400 dark:text-slate-400 truncate">{placeholder}</span>
           )}
         </span>
         <ChevronDown
-          className={`w-3.5 h-3.5 text-slate-500 dark:text-[#B3AABD] shrink-0 transition-transform duration-150 ${
-            isOpen ? 'rotate-180 text-amber-700 dark:text-[#E0B450]' : ''
+          className={`w-4 h-4 shrink-0 transition-transform duration-150 ${
+            isOpen
+              ? 'rotate-180 text-violet-700 dark:text-amber-300'
+              : 'text-slate-500 dark:text-slate-400'
           }`}
+          strokeWidth={2}
         />
       </button>
 
@@ -355,18 +362,20 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
           tabIndex={-1}
           style={{
             position: 'fixed',
-            top: `${coords.top}px`,
+            ...(coords.placement === 'top'
+              ? { bottom: `${coords.bottom ?? 8}px` }
+              : { top: `${coords.top ?? 8}px` }),
             left: `${coords.left}px`,
             width: `${coords.width}px`,
             maxHeight: `${coords.maxHeight}px`,
             zIndex: 10050,
           }}
-          className={`ulm-preserve-glass rounded-2xl border border-slate-200/90 dark:border-white/[0.16] bg-white/95 dark:bg-[#171127]/95 backdrop-blur-2xl text-slate-900 dark:text-white shadow-[0_20px_50px_rgba(15,23,42,0.22)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col animate-in fade-in-0 zoom-in-95 duration-100 ${panelClassName}`}
+          className={`ulm-preserve-glass rounded-2xl border border-slate-300/85 dark:border-white/15 bg-white/95 dark:bg-[#171127]/95 backdrop-blur-2xl text-slate-900 dark:text-white shadow-[0_20px_50px_rgba(15,23,42,0.18)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.82)] overflow-hidden flex flex-col animate-in fade-in-0 zoom-in-95 duration-100 ${panelClassName}`}
         >
           {/* Optional Search Input */}
           {isSearchable && (
-            <div className="p-2 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-white/[0.03] flex items-center gap-1.5">
-              <Search className="w-3.5 h-3.5 text-slate-400 dark:text-[#B3AABD] shrink-0" />
+            <div className="p-2 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/85 dark:bg-white/[0.03] flex items-center gap-1.5 shrink-0">
+              <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-400 shrink-0 ml-1" />
               <input
                 ref={searchInputRef}
                 type="text"
@@ -376,13 +385,14 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                   setActiveIndex(0);
                 }}
                 placeholder="Search..."
-                className="ulm-compact-control w-full h-8 text-xs px-2.5 rounded-lg border border-slate-300/90 dark:border-white/[0.14] bg-white dark:bg-[#110A20]/90 text-slate-900 dark:text-white outline-none placeholder:text-slate-400 dark:placeholder:text-[#B3AABD] focus:ring-1 focus:ring-[#BC881B] focus:border-[#BC881B]"
+                className="ulm-compact-control w-full h-8! text-xs! px-2.5 rounded-lg border border-slate-300/90 dark:border-white/15 bg-white dark:bg-violet-950/60 text-slate-900 dark:text-white outline-none placeholder:text-slate-400 focus:border-violet-600 focus:ring-2 focus:ring-violet-500/20 dark:focus:border-amber-400/80 dark:focus:ring-amber-400/20"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
-                  className="p-0.5 text-slate-400 hover:text-slate-700 dark:text-[#B3AABD] dark:hover:text-white text-xs cursor-pointer"
+                  aria-label="Clear search"
+                  className="w-6 h-6 min-h-0! rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 dark:text-slate-400 dark:hover:text-white cursor-pointer shrink-0"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -393,10 +403,10 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
           {/* List Options */}
           <ul
             ref={listboxRef}
-            className="max-h-60 overflow-y-auto p-1.5 space-y-0.5 custom-scrollbar"
+            className="flex-1 overflow-y-auto p-1.5 space-y-0.5 custom-scrollbar"
           >
             {filteredOptions.length === 0 ? (
-              <li className="px-3 py-3 text-xs text-center text-slate-500 dark:text-[#B3AABD] italic">
+              <li className="px-3 py-3 text-xs text-center text-slate-500 dark:text-slate-400 italic">
                 No matching options found
               </li>
             ) : (
@@ -412,18 +422,18 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                     aria-disabled={opt.disabled}
                     onClick={() => handleSelect(opt)}
                     onMouseEnter={() => !opt.disabled && setActiveIndex(idx)}
-                    className={`relative flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] font-semibold cursor-pointer transition-colors ${
+                    className={`relative flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[13px] cursor-pointer transition-colors ${
                       isSelected
-                        ? 'bg-[#BC881B] text-[#1A1A1A]'
+                        ? 'bg-violet-600/12 text-violet-900 font-bold dark:bg-amber-400/18 dark:text-amber-200'
                         : isActive
-                        ? 'bg-slate-100 dark:bg-white/[0.08] text-slate-900 dark:text-white'
-                        : 'text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-white/[0.08]'
+                        ? 'bg-slate-100/90 dark:bg-white/[0.08] text-slate-900 dark:text-white font-medium'
+                        : 'text-slate-800 dark:text-slate-200 hover:bg-slate-100/90 dark:hover:bg-white/[0.08] font-medium'
                     } ${opt.disabled ? 'opacity-40 cursor-not-allowed pointer-events-none' : ''}`}
                   >
-                    <div className="flex flex-col truncate">
+                    <div className="flex flex-col min-w-0">
                       <span className="truncate">{opt.label}</span>
                       {opt.sublabel && (
-                        <span className={`text-[11px] truncate font-normal ${isSelected ? 'opacity-90' : 'opacity-65'}`}>
+                        <span className="text-xs truncate font-normal text-slate-500 dark:text-slate-400">
                           {opt.sublabel}
                         </span>
                       )}
@@ -432,17 +442,17 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                     <div className="flex items-center gap-1.5 shrink-0">
                       {opt.badge && (
                         <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold ${
+                          className={`text-xs px-1.5 py-0.5 rounded-md font-mono font-bold ${
                             isSelected
-                              ? 'bg-black/20 text-[#1A1A1A]'
-                              : 'bg-amber-500/[0.14] dark:bg-[#BC881B]/20 text-amber-800 dark:text-[#E0B450]'
+                              ? 'bg-violet-600/15 text-violet-900 dark:bg-amber-400/20 dark:text-amber-200'
+                              : 'bg-slate-200/70 text-slate-700 dark:bg-white/10 dark:text-slate-300'
                           }`}
                         >
                           {opt.badge}
                         </span>
                       )}
                       {isSelected && (
-                        <Check className="w-4 h-4 text-[#1A1A1A] stroke-[3]" />
+                        <Check className="w-4 h-4 text-violet-700 dark:text-amber-300 shrink-0" strokeWidth={2.5} />
                       )}
                     </div>
                   </li>
@@ -453,7 +463,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
 
           {/* Optional "Add New" footer */}
           {allowAdd && (
-            <div className="p-2 border-t border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-white/[0.03]">
+            <div className="p-2 border-t border-slate-200/80 dark:border-white/10 bg-slate-50/85 dark:bg-white/[0.03] shrink-0">
               {!isAddingNew ? (
                 <button
                   type="button"
@@ -461,7 +471,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                     setIsAddingNew(true);
                     setTimeout(() => addInputRef.current?.focus(), 50);
                   }}
-                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg hover:bg-slate-200/60 dark:hover:bg-white/[0.06] text-amber-800 dark:text-[#E0B450] text-xs font-bold transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg hover:bg-slate-200/60 dark:hover:bg-white/[0.06] text-violet-800 dark:text-amber-300 text-xs font-bold transition-colors cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>+ Add custom entry...</span>
@@ -474,11 +484,11 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                     value={newInputValue}
                     onChange={(e) => setNewInputValue(e.target.value)}
                     placeholder={addNewPlaceholder}
-                    className="ulm-compact-control flex-1 h-8 text-xs px-2.5 rounded-lg border border-slate-300 dark:border-white/15 bg-white dark:bg-[#110A20]/90 text-slate-900 dark:text-white outline-none placeholder:text-slate-400 focus:ring-1 focus:ring-[#BC881B]"
+                    className="ulm-compact-control flex-1 h-8! text-xs! px-2.5 rounded-lg border border-slate-300 dark:border-white/15 bg-white dark:bg-violet-950/60 text-slate-900 dark:text-white outline-none placeholder:text-slate-400 focus:border-violet-600 dark:focus:border-amber-400"
                   />
                   <button
                     type="submit"
-                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#BC881B] to-[#D4A02A] text-[#1A1A1A] font-bold text-xs shadow-xs cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-[#4c1d95] text-white dark:bg-amber-400 dark:text-slate-950 font-bold text-xs shadow-xs cursor-pointer"
                   >
                     Add
                   </button>
@@ -488,7 +498,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                       setIsAddingNew(false);
                       setNewInputValue('');
                     }}
-                    className="p-1 text-slate-500 hover:text-slate-900 dark:text-[#B3AABD] dark:hover:text-white cursor-pointer"
+                    className="w-7 h-7 min-h-0! rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>

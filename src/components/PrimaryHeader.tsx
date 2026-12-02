@@ -11,7 +11,6 @@ import {
   Database
 } from 'lucide-react';
 import { NavigationTab } from '../types/library';
-import { ULM_OFFICIAL_CREST_SRC } from '../constants/ulmOfficialAssets';
 import { handleCrestFallback } from '../constants/ulmOfficialCrest';
 import { syncMasterExcelRegister, downloadMasterExcelRegister } from '../services/libraryStorageAndMigration';
 import { StorageEngine } from '../services/storageEngine';
@@ -24,7 +23,13 @@ import {
   subscribeResolutionConfig,
   calculateAutoFitScale
 } from '../services/displayResolutionManager';
-import { triggerCircularThemeTransition, useInstitutionalIdentity } from '../utils/themeTransition';
+import {
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  triggerCircularThemeTransition,
+  useInstitutionalIdentity,
+} from '../utils/themeTransition';
+import { Button } from './ui/cnippet-button';
 
 export interface PrimaryHeaderProps {
   activeTab: NavigationTab;
@@ -131,12 +136,15 @@ export const PrimaryHeader: React.FC<PrimaryHeaderProps> = ({
     await StorageEngine.triggerOneClickBackupDownload();
   };
 
-  const resolvedCrest = identity.customCrestUrl || customLogoDataUri || ULM_OFFICIAL_CREST_SRC;
-  const resolvedUniversityName = identity.universityName || universityName || 'University of Lakki Marwat';
-  const resolvedDepartmentName = identity.libraryDepartmentName || libraryName || 'Central Campus Library';
-
-  const secondaryButtonClass =
-    'inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 h-8 px-2.5 rounded-lg text-xs font-semibold bg-white/80 hover:bg-white dark:bg-white/10 dark:hover:bg-white/20 backdrop-blur-xl text-slate-800 dark:text-slate-100 border border-slate-200/80 dark:border-white/15 ring-1 ring-[#C8963E]/25 shadow-xs transition-all duration-150 cursor-pointer';
+  const resolvedCrest =
+    customLogoDataUri && customLogoDataUri.trim()
+      ? customLogoDataUri
+      : getActiveUniversityLogo(identity);
+  const resolvedUniversityName =
+    identity.universityName || universityName || 'University Library Management System';
+  const resolvedDepartmentName =
+    identity.libraryDepartmentName || libraryName || 'Central Campus Library';
+  const resolvedShortCode = getSanitizedShortCode(identity);
 
   return (
     <header className="ulm-preserve-glass shrink-0 rounded-[26px] mx-2.5 mt-2.5 sm:mx-3.5 sm:mt-3.5 px-4 sm:px-6 py-2.5 bg-gradient-to-br from-white/55 via-white/35 to-white/20 dark:from-white/[0.08] dark:via-[#18102B]/55 dark:to-[#120B22]/40 backdrop-blur-2xl backdrop-saturate-[180%] border border-white/65 dark:border-white/[0.16] shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.52),inset_-1px_-1px_1px_rgba(255,255,255,0.16),0_12px_32px_rgba(0,0,0,0.22)] transition-all z-30 select-none no-print">
@@ -173,11 +181,12 @@ export const PrimaryHeader: React.FC<PrimaryHeaderProps> = ({
         {/* FAR-RIGHT SIDE: Compact Single-Row Action Toolbar */}
         <div className="flex items-center justify-end gap-1.5 ml-auto shrink-0 flex-wrap">
           {/* 1. White Glass / Dark Glass Theme Toggle */}
-          <button
+          <Button
             ref={themeBtnRef}
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleToggleTheme}
-            className={secondaryButtonClass}
             title={themeConfig.themeMode === 'light' ? 'Switch to Dark Obsidian Mode' : 'Switch to Soft Eye-Comfort White Glass Mode'}
           >
             <AnimatePresence mode="wait" initial={false}>
@@ -190,7 +199,7 @@ export const PrimaryHeader: React.FC<PrimaryHeaderProps> = ({
                   transition={{ duration: 0.33 }}
                   className="inline-flex items-center justify-center shrink-0"
                 >
-                  <Sun className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  <Sun className="w-3.5 h-3.5 text-amber-500 shrink-0" strokeWidth={2} />
                 </motion.span>
               ) : (
                 <motion.span
@@ -201,94 +210,101 @@ export const PrimaryHeader: React.FC<PrimaryHeaderProps> = ({
                   transition={{ duration: 0.33 }}
                   className="inline-flex items-center justify-center shrink-0"
                 >
-                  <Moon className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                  <Moon className="w-3.5 h-3.5 text-blue-400 shrink-0" strokeWidth={2} />
                 </motion.span>
               )}
             </AnimatePresence>
             <span className="hidden sm:inline">
               {!isDarkMode ? 'White Glass' : 'Dark Glass'}
             </span>
-          </button>
+          </Button>
 
           {/* 2. Resolution & Workspace Zoom Selector */}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleCycleResolution}
-            className={secondaryButtonClass}
             title={`Current Resolution Scale: ${Math.round(resolutionConfig.scale * 100)}% (${resolutionConfig.mode === 'auto' ? 'Auto-Fit' : 'Manual'}). Click to cycle.`}
           >
-            <Monitor className="w-3.5 h-3.5 text-[#B8731B] dark:text-[#FFD147] shrink-0" />
+            <Monitor className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" strokeWidth={2} />
             <span className="font-mono tabular-nums">
               {resolutionConfig.mode === 'auto' ? 'Auto' : `${Math.round(resolutionConfig.scale * 100)}%`}
             </span>
-          </button>
+          </Button>
 
           {/* 3. Print ID Card Studio Shortcut */}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={() => onTabChange('borrowers')}
-            className={secondaryButtonClass}
             title="Open CR80 Smart Library ID Card Studio"
           >
-            <IdCard className="w-3.5 h-3.5 text-[#541A72] dark:text-[#FFD147] shrink-0" />
+            <IdCard className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300 shrink-0" strokeWidth={2} />
             <span className="hidden md:inline">ID Card</span>
-          </button>
+          </Button>
 
           {/* 4. Database Backup */}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleDatabaseBackup}
-            className={secondaryButtonClass}
             title="One-Click JSON Database Backup"
           >
-            <Database className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <Database className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
             <span className="hidden lg:inline">Backup</span>
-          </button>
+          </Button>
 
           {/* 5. Sync Sheet / Reload Catalog */}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleRefreshClick}
-            className={secondaryButtonClass}
             title="Synchronize Sheet & Refresh Catalog"
           >
-            <RotateCw className={`w-3.5 h-3.5 text-[#B8731B] dark:text-[#FFD147] shrink-0 ${isRotating ? 'animate-spin' : ''}`} />
+            <RotateCw className={`w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 ${isRotating ? 'animate-spin' : ''}`} strokeWidth={2} />
             <span className="hidden lg:inline">Sync</span>
-          </button>
+          </Button>
 
           {/* 6. Export Action */}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={onQuickExport}
-            className={secondaryButtonClass}
             title="Export Catalog & Transactions"
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-300 shrink-0" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300 shrink-0" strokeWidth={2} />
             <span className="hidden md:inline">Export</span>
-          </button>
+          </Button>
 
           {/* 7. Master Excel Auto-Sync & Download */}
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleSyncMasterExcel}
             disabled={isSyncingMasterExcel}
-            className={`${secondaryButtonClass} disabled:opacity-50`}
-            title="Auto-Sync & Download Live Master Excel Register (ULM_Master_Books_Register.xlsx)"
+            title={`Auto-Sync & Download Live Master Excel Register (${resolvedShortCode}_Master_Books_Register.xlsx)`}
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
             <span className="hidden xl:inline">{isSyncingMasterExcel ? 'Syncing...' : 'Master Excel'}</span>
-          </button>
+          </Button>
 
           {/* 8. Primary CTA Button: Add Book */}
-          <button
+          <Button
             type="button"
+            variant="default"
+            size="sm"
             onClick={onOpenAddBook}
-            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 h-8 px-3.5 rounded-lg text-xs font-extrabold bg-gradient-to-r from-[#541A72] via-[#6B21A8] to-[#B4690E] hover:brightness-110 !text-white border border-[#FFD147]/45 shadow-xs transition-all duration-150 cursor-pointer"
             title="Catalog a New Book Volume"
           >
-            <Plus className="w-3.5 h-3.5 stroke-[2.5] !text-white shrink-0" />
-            <span className="!text-white">Add Book</span>
-          </button>
+            <Plus className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+            <span>Add Book</span>
+          </Button>
         </div>
 
       </div>

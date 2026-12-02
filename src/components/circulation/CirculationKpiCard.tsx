@@ -69,7 +69,7 @@ export const CirculationKpiCard: React.FC<CirculationKpiCardProps> = ({
       {/* Selected Indicator Top Specular Accent Hairline */}
       {isSelected && (
         <div
-          className="absolute top-0 left-0 right-0 h-[2.5px] bg-gradient-to-r from-[#541A72] via-[#FFD147] to-[#B4690E]"
+          className="absolute top-0 left-0 right-0 h-[2.5px] bg-gradient-to-r from-violet-600 via-purple-500 to-amber-400 dark:from-amber-400 dark:via-amber-300 dark:to-purple-400"
         />
       )}
 

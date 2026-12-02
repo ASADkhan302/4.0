@@ -8,10 +8,13 @@ import {
   AlertCircle, 
   CheckCircle2, 
   Check, 
-  Loader2, 
   AlertTriangle 
 } from 'lucide-react';
 import { Borrower, BorrowerRole } from '../../types/library';
+import { getLocalTodayIso } from '../../utils/circulationRules';
+import { getSanitizedShortCode } from '../../utils/themeTransition';
+import { Button } from '../ui/cnippet-button';
+import { TwinOrbit } from '../ui/twin-orbit';
 
 interface BorrowerCsvImportModalProps {
   isOpen: boolean;
@@ -20,10 +23,14 @@ interface BorrowerCsvImportModalProps {
   onBatchImport: (borrowers: Omit<Borrower, 'id' | 'created_at' | 'updated_at' | 'is_active'>[]) => { success: boolean; imported: number; errors: string[] };
 }
 
-const CSV_TEMPLATE_CONTENT = `University_ID,Name,Role,Department,Father_Name,Program,Session,Semester,Designation,Phone,Email,Address,Borrow_Limit,Valid_Until,Status,Notes
-ULM-FA23-BCS-050,Shahid Afridi,Student,Computer Science,Fazal Afridi,BCS,FA23,4,,0300-1122334,shahid.cs@ulm.edu.pk,Lakki Marwat,3,2027-06-30,active,Class FA23
-ULM-FAC-PHY-011,Dr. Rehmat Ullah,Faculty,Physics,,,,,Assistant Professor,0345-2233445,rehmat.phy@ulm.edu.pk,Bannu Road Campus,10,,active,Faculty
-ULM-STF-ADM-004,Muhammad Irfan,Staff,Management Sciences,,,,,Senior Clerk,0312-5566778,irfan.adm@ulm.edu.pk,Admin Block ULM,5,,active,Admin staff`;
+function buildBorrowerCsvTemplate(): string {
+  const sc = getSanitizedShortCode();
+  const domain = `${sc.toLowerCase()}.edu`;
+  return `University_ID,Name,Role,Department,Father_Name,Program,Session,Semester,Designation,Phone,Email,Address,Borrow_Limit,Valid_Until,Status,Notes
+${sc}-FA26-BCS-050,Shahid Afridi,Student,Computer Science,Fazal Afridi,BCS,FA26,4,,0300-1122334,shahid.cs@${domain},Main Campus,3,2030-06-30,active,Class FA26
+${sc}-FAC-PHY-011,Dr. Rehmat Ullah,Faculty,Physics,,,,,Assistant Professor,0345-2233445,rehmat.phy@${domain},Science Block,10,,active,Faculty
+${sc}-STF-ADM-004,Muhammad Irfan,Staff,Management Sciences,,,,,Senior Clerk,0312-5566778,irfan.adm@${domain},Admin Block,5,,active,Admin staff`;
+}
 
 export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
   isOpen,
@@ -54,11 +61,12 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
   if (!isOpen) return null;
 
   const handleDownloadTemplate = () => {
-    const blob = new Blob([CSV_TEMPLATE_CONTENT], { type: 'text/csv;charset=utf-8;' });
+    const sc = getSanitizedShortCode();
+    const blob = new Blob(['\uFEFF' + buildBorrowerCsvTemplate()], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', 'ULM_Borrowers_Class_Import_Template.csv');
+    link.setAttribute('download', `${sc}_Borrowers_Class_Import_Template.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -273,7 +281,7 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
         email: emailVal,
         address: addrVal,
         borrow_limit: limitVal,
-        joined_date: new Date().toISOString().split('T')[0],
+        joined_date: getLocalTodayIso(),
         valid_until: validVal,
         status: statusVal || 'active',
         notes: notesVal,
@@ -299,45 +307,48 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
 
   return createPortal(
     <div 
-      className="ulm-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-md"
+      className="ulm-glass-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md"
       onClick={() => !isImporting && onClose()}
     >
       <div 
-        className="ulm-modal-dialog w-full max-w-3xl bg-[#0B1220] border border-[#334155] rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] text-slate-200"
+        className="ulm-glass-modal-65 w-full max-w-3xl rounded-[26px] overflow-hidden flex flex-col max-h-[90vh] text-slate-900 dark:text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-6 py-4 bg-[#020617] border-b border-[#334155] flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-              <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <FileSpreadsheet className="w-4 h-4" strokeWidth={2} />
             </div>
             <div>
-              <h3 className="text-base font-bold text-[#F1F5F9] font-cinzel leading-tight">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white font-cinzel leading-tight">
                 Bulk Import Class Students &amp; Faculty (CSV)
               </h3>
-              <p className="text-[11px] font-mono text-slate-400">
+              <p className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
                 Atomic Batch Ingestion · Automatic Column Mapping · Validation Report
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="sm"
               onClick={handleDownloadTemplate}
-              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-amber-500/30 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download CSV Template</span>
-            </button>
-            <button
+              <Download className="w-3.5 h-3.5" strokeWidth={2} />
+              <span className="hidden sm:inline">Download CSV Template</span>
+            </Button>
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-sm"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-[#F1F5F9] hover:bg-slate-800 transition-colors cursor-pointer"
+              aria-label="Close"
             >
-              <X className="w-4 h-4" />
-            </button>
+              <X className="w-4 h-4" strokeWidth={2} />
+            </Button>
           </div>
         </div>
 
@@ -348,14 +359,14 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
           {!csvFile ? (
             <div 
               onClick={() => fileInputRef.current?.click()}
-              className="border-2 border-dashed border-[#334155] hover:border-amber-500/50 rounded-xl p-8 flex flex-col items-center justify-center text-center bg-[#020617]/50 hover:bg-[#020617] transition-all cursor-pointer space-y-3"
+              className="border-2 border-dashed border-slate-300/90 hover:border-violet-600/60 dark:border-white/15 dark:hover:border-amber-400/50 rounded-2xl p-8 flex flex-col items-center justify-center text-center bg-white/60 hover:bg-white/80 dark:bg-white/[0.04] dark:hover:bg-white/[0.07] transition-all cursor-pointer space-y-3"
             >
-              <div className="w-12 h-12 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-                <Upload className="w-6 h-6 text-amber-500" />
+              <div className="w-12 h-12 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-700 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center">
+                <Upload className="w-6 h-6" strokeWidth={1.8} />
               </div>
               <div>
-                <h4 className="text-sm font-bold text-[#F1F5F9]">Select Whole-Class CSV File</h4>
-                <p className="text-xs text-slate-400 mt-1 max-w-md">
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">Select Whole-Class CSV File</h4>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 max-w-md">
                   Upload an institutional CSV export containing enrolled students or department staff rosters.
                 </p>
               </div>
@@ -366,27 +377,31 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
                 onChange={handleFileChange}
                 className="hidden"
               />
-              <button
+              <Button
                 type="button"
-                className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs shadow-md pointer-events-none"
+                variant="default"
+                size="sm"
+                className="pointer-events-none"
               >
                 Browse CSV File...
-              </button>
+              </Button>
             </div>
           ) : (
-            <div className="flex items-center justify-between p-3.5 rounded-xl bg-[#020617] border border-[#334155]">
+            <div className="flex items-center justify-between p-3.5 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10">
               <div className="flex items-center gap-3">
-                <FileSpreadsheet className="w-6 h-6 text-emerald-400 shrink-0" />
+                <FileSpreadsheet className="w-6 h-6 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
                 <div>
-                  <span className="text-xs font-bold text-[#F1F5F9] block">{csvFile.name}</span>
-                  <span className="text-[11px] font-mono text-slate-400">
+                  <span className="text-xs font-bold text-slate-900 dark:text-white block">{csvFile.name}</span>
+                  <span className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
                     {rows.length} rows parsed · {headers.length} columns detected
                   </span>
                 </div>
               </div>
 
-              <button
+              <Button
                 type="button"
+                variant="destructive-outline"
+                size="sm"
                 onClick={() => {
                   setCsvFile(null);
                   setRows([]);
@@ -394,26 +409,25 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
                   setValidationReports([]);
                   setImportResult(null);
                 }}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-400 hover:bg-rose-950/40 border border-rose-900/40 cursor-pointer"
               >
                 Choose Different File
-              </button>
+              </Button>
             </div>
           )}
 
           {/* Validation & Import Progress */}
           {isImporting && (
-            <div className="p-4 rounded-xl bg-[#020617] border border-amber-500/30 space-y-2">
-              <div className="flex items-center justify-between text-xs font-mono text-amber-400 font-bold">
+            <div className="p-4 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 space-y-2">
+              <div className="flex items-center justify-between text-xs font-mono text-violet-700 dark:text-amber-400 font-bold">
                 <span className="flex items-center gap-2">
-                  <Loader2 className="w-4 h-4 animate-spin text-amber-500" />
+                  <TwinOrbit size="xs" aria-hidden="true" />
                   Executing Atomic Batch Import Transaction...
                 </span>
                 <span>{progress}%</span>
               </div>
-              <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+              <div className="w-full h-2 rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
                 <div 
-                  className="h-full bg-amber-500 transition-all duration-300"
+                  className="h-full bg-violet-700 dark:bg-amber-400 transition-all duration-300"
                   style={{ width: `${progress}%` }}
                 />
               </div>
@@ -422,16 +436,16 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
 
           {/* Import Result Feedback */}
           {importResult && (
-            <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/40 space-y-2">
-              <div className="flex items-center gap-2 text-emerald-300 font-bold text-sm">
-                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+            <div className="p-4 rounded-xl bg-emerald-500/12 border border-emerald-500/35 space-y-2">
+              <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold text-sm">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
                 <span>Batch Transaction Committed Successfully!</span>
               </div>
-              <p className="text-xs text-emerald-200/90 font-mono">
-                Imported {importResult.imported} borrower profiles into ULM library SQLite database.
+              <p className="text-xs text-emerald-900 dark:text-emerald-200/90 font-mono">
+                Imported {importResult.imported} borrower profiles into the library database.
               </p>
               {importResult.errors.length > 0 && (
-                <div className="mt-2 text-xs text-amber-300 space-y-1">
+                <div className="mt-2 text-xs text-amber-800 dark:text-amber-300 space-y-1">
                   <span className="font-semibold block">Notes / Skipped items:</span>
                   <ul className="list-disc pl-5 font-mono text-[11px] space-y-0.5 max-h-32 overflow-y-auto">
                     {importResult.errors.map((err, i) => (
@@ -445,18 +459,18 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
 
           {/* Validation Report with Line Numbers */}
           {validationReports.length > 0 && (
-            <div className="p-4 rounded-xl bg-[#020617] border border-[#334155] space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#F1F5F9] flex items-center gap-2 font-mono uppercase tracking-wide">
-                  <AlertTriangle className="w-4 h-4 text-amber-400" />
+            <div className="p-4 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 space-y-2">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2 font-mono uppercase tracking-wide">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" strokeWidth={2} />
                   <span>Batch Pre-validation Report ({validationReports.length})</span>
                 </span>
                 {hasFatalErrors ? (
-                  <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold">
+                  <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/35 font-bold">
                     Errors detected (Must fix before import)
                   </span>
                 ) : (
-                  <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold">
+                  <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35 font-bold">
                     Validation Passed with Warnings
                   </span>
                 )}
@@ -468,8 +482,8 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
                     key={i}
                     className={`text-xs px-3 py-1.5 rounded-lg flex items-center gap-2 font-mono ${
                       vr.type === 'error'
-                        ? 'bg-rose-950/40 text-rose-300 border border-rose-900/40'
-                        : 'bg-amber-950/40 text-amber-300 border border-amber-900/40'
+                        ? 'bg-rose-500/12 text-rose-800 dark:text-rose-300 border border-rose-500/30'
+                        : 'bg-amber-500/12 text-amber-900 dark:text-amber-300 border border-amber-500/30'
                     }`}
                   >
                     <span className="font-bold underline">Line {vr.line}:</span>
@@ -484,15 +498,15 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
           {rows.length > 0 && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-mono uppercase tracking-wider text-slate-400 font-semibold">
+                <span className="text-xs font-mono uppercase tracking-wider text-slate-600 dark:text-slate-300 font-semibold">
                   Dataset Preview (First 20 of {rows.length} Rows)
                 </span>
               </div>
 
-              <div className="rounded-xl border border-[#334155] overflow-hidden bg-[#020617]">
+              <div className="rounded-xl border border-slate-200/80 dark:border-white/10 overflow-hidden bg-white/70 dark:bg-black/25">
                 <div className="overflow-x-auto max-h-64">
-                  <table className="w-full text-left text-[11px] text-slate-300">
-                    <thead className="bg-slate-900 text-slate-400 font-mono text-[10px] uppercase border-b border-[#334155] sticky top-0">
+                  <table className="w-full text-left text-[11px] text-slate-800 dark:text-slate-200">
+                    <thead className="bg-slate-100/90 dark:bg-white/[0.06] text-slate-700 dark:text-slate-300 font-mono text-[10px] uppercase border-b border-slate-200/80 dark:border-white/10 sticky top-0">
                       <tr>
                         <th className="py-2 px-3">#</th>
                         {headers.map((h, i) => (
@@ -502,10 +516,10 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
                         ))}
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#1E293B]">
+                    <tbody className="divide-y divide-slate-200/60 dark:divide-white/5">
                       {rows.slice(0, 20).map((row, rIdx) => (
-                        <tr key={rIdx} className="hover:bg-slate-800/40 font-mono">
-                          <td className="py-1.5 px-3 text-slate-500">{rIdx + 1}</td>
+                        <tr key={rIdx} className="hover:bg-slate-100/60 dark:hover:bg-white/[0.03] font-mono">
+                          <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400">{rIdx + 1}</td>
                           {row.map((cell, cIdx) => (
                             <td key={cIdx} className="py-1.5 px-3 whitespace-nowrap truncate max-w-[160px]">
                               {cell || '-'}
@@ -523,29 +537,32 @@ export const BorrowerCsvImportModal: React.FC<BorrowerCsvImportModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-4 bg-[#020617] border-t border-[#334155] flex items-center justify-between">
-          <span className="text-xs font-mono text-slate-400">
+        <div className="px-6 py-4 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-3 shrink-0">
+          <span className="text-xs font-mono text-slate-600 dark:text-slate-300">
             {rows.length > 0 ? `${rows.length} total rows queued for import` : 'Ready to parse CSV'}
           </span>
 
           <div className="flex items-center gap-2.5">
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="default"
               onClick={onClose}
-              className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
             >
               Cancel
-            </button>
+            </Button>
 
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="default"
               onClick={handleStartImport}
               disabled={rows.length === 0 || hasFatalErrors || isImporting}
-              className="px-5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 active:bg-emerald-700 text-slate-950 font-bold text-xs shadow-md transition-colors cursor-pointer disabled:cursor-not-allowed flex items-center gap-2"
+              loading={isImporting}
             >
-              <Check className="w-4 h-4 stroke-[3]" />
+              <Check className="w-4 h-4" strokeWidth={2.2} />
               <span>Import {rows.length} Members</span>
-            </button>
+            </Button>
           </div>
         </div>
 

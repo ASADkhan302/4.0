@@ -85,19 +85,24 @@ export const AppearanceSettingsTab: React.FC = () => {
     saveResolutionConfig(updated);
   };
 
+  const activeCardClass =
+    'border-violet-600/60 bg-violet-600/[0.07] ring-1 ring-violet-600/25 dark:border-amber-400/70 dark:bg-amber-400/[0.12] dark:ring-amber-400/35 shadow-2xs';
+  const idleCardClass =
+    'border-slate-200/85 dark:border-white/[0.10] bg-white/65 dark:bg-white/[0.035] hover:bg-white/95 dark:hover:bg-white/[0.06] hover:border-slate-300/90 dark:hover:border-white/20';
+
   return (
     <div className="space-y-5">
       {/* Section Header */}
       <div className="flex items-center gap-3 pb-4 border-b border-slate-200/70 dark:border-white/[0.09]">
-        <div className="w-9 h-9 rounded-xl bg-amber-500/12 border border-amber-400/30 flex items-center justify-center text-amber-600 dark:text-amber-300 shrink-0">
-          <Palette className="w-4 h-4 stroke-[2]" />
+        <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+          <Palette className="w-[18px] h-[18px] stroke-[1.9]" />
         </div>
         <div>
           <h3 className="text-[15px] font-bold text-slate-900 dark:text-white leading-tight tracking-tight font-['Plus_Jakarta_Sans']">
-            Appearance, Display Scaling &amp; Official Crest
+            Appearance, Display Scaling &amp; University Branding
           </h3>
           <p className="text-[12px] text-slate-500 dark:text-slate-300/80 mt-0.5">
-            Workstation visual style, low-glare surface tone, fluid resolution scaling, and institutional crest.
+            Workstation visual style, low-glare surface tone, fluid resolution scaling, and custom university logo.
           </p>
         </div>
       </div>
@@ -114,14 +119,18 @@ export const AppearanceSettingsTab: React.FC = () => {
             <button
               type="button"
               onClick={(e) => handleToggleTheme('light', e.currentTarget)}
-              className={`p-3 !rounded-2xl border text-left transition-all cursor-pointer flex items-center gap-2.5 ${
-                themeConfig.themeMode === 'light'
-                  ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] shadow-xs ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+              className={`p-3 !rounded-xl border text-left transition-all cursor-pointer flex items-center gap-2.5 ${
+                themeConfig.themeMode === 'light' ? activeCardClass : idleCardClass
               }`}
             >
-              <div className="w-8 h-8 rounded-xl bg-amber-500/12 border border-amber-400/30 flex items-center justify-center text-amber-600 dark:text-amber-300 shrink-0">
-                <Sun className="w-4 h-4" />
+              <div
+                className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
+                  themeConfig.themeMode === 'light'
+                    ? 'bg-violet-600/12 border-violet-600/25 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/35 dark:text-amber-300'
+                    : 'bg-slate-100 border-slate-200/80 text-slate-600 dark:bg-white/[0.06] dark:border-white/10 dark:text-slate-300'
+                }`}
+              >
+                <Sun className="w-4 h-4 stroke-[1.9]" />
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-bold text-slate-900 dark:text-white truncate">White Mode</div>
@@ -132,14 +141,18 @@ export const AppearanceSettingsTab: React.FC = () => {
             <button
               type="button"
               onClick={(e) => handleToggleTheme('dark', e.currentTarget)}
-              className={`p-3 !rounded-2xl border text-left transition-all cursor-pointer flex items-center gap-2.5 ${
-                themeConfig.themeMode === 'dark'
-                  ? 'border-amber-500/60 bg-purple-950/50 dark:bg-amber-500/[0.14] shadow-xs ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+              className={`p-3 !rounded-xl border text-left transition-all cursor-pointer flex items-center gap-2.5 ${
+                themeConfig.themeMode === 'dark' ? activeCardClass : idleCardClass
               }`}
             >
-              <div className="w-8 h-8 rounded-xl bg-purple-500/15 border border-purple-400/30 flex items-center justify-center text-purple-600 dark:text-purple-300 shrink-0">
-                <Moon className="w-4 h-4" />
+              <div
+                className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
+                  themeConfig.themeMode === 'dark'
+                    ? 'bg-violet-600/12 border-violet-600/25 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/35 dark:text-amber-300'
+                    : 'bg-slate-100 border-slate-200/80 text-slate-600 dark:bg-white/[0.06] dark:border-white/10 dark:text-slate-300'
+                }`}
+              >
+                <Moon className="w-4 h-4 stroke-[1.9]" />
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-bold text-slate-900 dark:text-white truncate">Dark Mode</div>
@@ -169,9 +182,7 @@ export const AppearanceSettingsTab: React.FC = () => {
                     type="button"
                     onClick={() => handleSelectWhiteTone(tKey)}
                     className={`p-2.5 !rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-1 ${
-                      isSelected
-                        ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] ring-1 ring-amber-500/40'
-                        : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+                      isSelected ? activeCardClass : idleCardClass
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1 w-full">
@@ -194,7 +205,7 @@ export const AppearanceSettingsTab: React.FC = () => {
             <span className="text-[10.5px] font-bold uppercase tracking-[0.12em] text-slate-600 dark:text-slate-300 block">
               Display Scaling Presets (اسکرین زوم)
             </span>
-            <span className="font-['JetBrains_Mono'] ulm-kpi-label text-[11px] font-semibold px-2 py-0.5 rounded-md bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+            <span className="font-['JetBrains_Mono'] ulm-kpi-label text-[11px] font-semibold px-2.5 py-0.5 rounded-md bg-violet-600/10 text-violet-800 border border-violet-600/20 dark:bg-amber-400/12 dark:text-amber-300 dark:border-amber-400/25">
               {Math.round(resolutionConfig.scale * 100)}% ({resolutionConfig.mode === 'auto' ? 'Auto-Fit' : 'Manual'})
             </span>
           </div>
@@ -204,13 +215,11 @@ export const AppearanceSettingsTab: React.FC = () => {
               type="button"
               onClick={() => handleSelectResolutionPreset('auto')}
               className={`p-2.5 !rounded-xl border text-left transition-all cursor-pointer ${
-                resolutionConfig.mode === 'auto'
-                  ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+                resolutionConfig.mode === 'auto' ? activeCardClass : idleCardClass
               }`}
             >
               <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                <Maximize2 className="w-3.5 h-3.5 text-amber-600 dark:text-amber-300" />
+                <Maximize2 className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300" />
                 <span>Auto-Fit</span>
               </div>
               <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">Auto calculate</div>
@@ -221,8 +230,8 @@ export const AppearanceSettingsTab: React.FC = () => {
               onClick={() => handleManualScaleChange(0.30)}
               className={`p-2.5 !rounded-xl border text-left transition-all cursor-pointer ${
                 resolutionConfig.mode === 'manual' && Math.round(resolutionConfig.scale * 100) === 30
-                  ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+                  ? activeCardClass
+                  : idleCardClass
               }`}
             >
               <div className="text-xs font-bold text-slate-900 dark:text-white">Micro 30%</div>
@@ -234,8 +243,8 @@ export const AppearanceSettingsTab: React.FC = () => {
               onClick={() => handleManualScaleChange(0.45)}
               className={`p-2.5 !rounded-xl border text-left transition-all cursor-pointer ${
                 resolutionConfig.mode === 'manual' && Math.round(resolutionConfig.scale * 100) === 45
-                  ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+                  ? activeCardClass
+                  : idleCardClass
               }`}
             >
               <div className="text-xs font-bold text-slate-900 dark:text-white">Compact 45%</div>
@@ -247,8 +256,8 @@ export const AppearanceSettingsTab: React.FC = () => {
               onClick={() => handleManualScaleChange(0.75)}
               className={`p-2.5 !rounded-xl border text-left transition-all cursor-pointer ${
                 resolutionConfig.mode === 'manual' && Math.round(resolutionConfig.scale * 100) === 75
-                  ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+                  ? activeCardClass
+                  : idleCardClass
               }`}
             >
               <div className="text-xs font-bold text-slate-900 dark:text-white">Laptop 75%</div>
@@ -260,8 +269,8 @@ export const AppearanceSettingsTab: React.FC = () => {
               onClick={() => handleManualScaleChange(1.00)}
               className={`p-2.5 !rounded-xl border text-left transition-all cursor-pointer ${
                 resolutionConfig.mode === 'manual' && Math.round(resolutionConfig.scale * 100) === 100
-                  ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+                  ? activeCardClass
+                  : idleCardClass
               }`}
             >
               <div className="text-xs font-bold text-slate-900 dark:text-white">Standard 100%</div>
@@ -273,8 +282,8 @@ export const AppearanceSettingsTab: React.FC = () => {
               onClick={() => handleManualScaleChange(1.25)}
               className={`p-2.5 !rounded-xl border text-left transition-all cursor-pointer ${
                 resolutionConfig.mode === 'manual' && Math.round(resolutionConfig.scale * 100) === 125
-                  ? 'border-amber-500/60 bg-amber-500/12 dark:bg-amber-500/[0.14] ring-1 ring-amber-500/40'
-                  : 'border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.06]'
+                  ? activeCardClass
+                  : idleCardClass
               }`}
             >
               <div className="text-xs font-bold text-slate-900 dark:text-white">Large 125%</div>
@@ -297,7 +306,7 @@ export const AppearanceSettingsTab: React.FC = () => {
               step="0.05"
               value={resolutionConfig.scale}
               onChange={(e) => handleManualScaleChange(Number(e.target.value))}
-              className="w-full h-2 bg-slate-200 dark:bg-white/[0.12] rounded-lg appearance-none cursor-pointer accent-amber-500"
+              className="w-full h-2 bg-slate-200 dark:bg-white/[0.12] rounded-lg appearance-none cursor-pointer accent-violet-700 dark:accent-amber-400"
             />
             <div className="flex justify-between text-[10px] text-slate-400 font-['JetBrains_Mono']">
               <span>30%</span>

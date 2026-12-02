@@ -20,6 +20,9 @@ import { formatDisplayDate } from '../../utils/dateUtils';
 import { isArabicOrUrduScript } from '../../utils/urduUtils';
 import { AlmariService } from '../../services/almariService';
 import { resolveBookAlmariAndShelf } from '../../services/libraryStorageAndMigration';
+import { getCopyStatusMeta, isCopyLoanable } from '../../utils/circulationRules';
+import { getSanitizedShortCode } from '../../utils/themeTransition';
+import { Button } from '../ui/cnippet-button';
 
 interface BookDetailsModalProps {
   book: Book | null;
@@ -31,6 +34,7 @@ interface BookDetailsModalProps {
   onPrintBarcode: (book: Book) => void;
   onReturnLoan: (transactionId: string) => void;
   onDelete?: (book: Book) => void;
+  onLocateInAlmari?: (book: Book) => void;
 }
 
 export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
@@ -43,6 +47,7 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
   onPrintBarcode,
   onReturnLoan,
   onDelete,
+  onLocateInAlmari,
 }) => {
   useEffect(() => {
     if (!isOpen) return;
@@ -57,7 +62,9 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
 
   if (!isOpen || !book) return null;
 
-  const isAvailable = book.available_quantity > 0;
+  const copyStatusMeta = getCopyStatusMeta(book.copy_status);
+  const loanability = isCopyLoanable(book);
+  const isAvailable = loanability.ok;
   const activeLoans = transactions.filter(t => t.book_id === book.id && t.status !== 'RETURNED');
   const almaris = AlmariService.getAlmaris();
   const groups = AlmariService.getGroups();
@@ -88,29 +95,37 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
 
   return createPortal(
     <div 
-      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 modal-backdrop ulm-modal-backdrop bg-slate-900/20 dark:bg-slate-950/70 backdrop-blur-[10px] backdrop-saturate-150 transition-all overflow-y-auto"
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 ulm-glass-backdrop bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md transition-all overflow-y-auto"
       onClick={onClose}
     >
       <div 
         onClick={(e) => e.stopPropagation()}
-        className="ulm-modal-dialog ulm-preserve-glass relative w-full max-w-2xl rounded-[26px] bg-gradient-to-br from-white/80 via-white/65 to-white/50 dark:from-[#1A102E]/88 dark:via-[#140C24]/82 dark:to-[#0F081C]/78 backdrop-blur-2xl backdrop-saturate-[180%] border border-white/85 dark:border-white/[0.16] shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.9),inset_-1px_-1px_1px_rgba(200,150,62,0.18),0_24px_60px_rgba(15,23,42,0.22)] dark:shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.25),0_24px_60px_rgba(0,0,0,0.55)] overflow-hidden flex flex-col max-h-[90vh] text-slate-900 dark:text-white"
+        className="ulm-glass-modal-65 relative w-full max-w-2xl rounded-[26px] overflow-hidden flex flex-col max-h-[90vh] text-slate-900 dark:text-white"
       >
-        {/* Top Gold Accent Rim */}
-        <div className="absolute top-0 inset-x-0 h-1 bg-gradient-to-r from-[#541A72] via-[#FFD147] to-[#C8963E] z-20" />
-
         {/* Header */}
-        <div className="px-5 py-3.5 pt-4 bg-white/45 dark:bg-white/[0.03] backdrop-blur-md border-b border-white/75 dark:border-white/10 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-mono text-[#8A4B00] dark:text-[#FFD147] font-extrabold uppercase tracking-wider">
-            <BookOpen className="w-4 h-4" />
-            <span>Book Record Details · Accession #{book.accession_no || '1'}</span>
+        <div className="px-5 py-3.5 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <BookOpen className="w-4 h-4" strokeWidth={2} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white leading-tight truncate">
+                Book Record Details
+              </h3>
+              <p className="text-[11px] font-mono text-slate-600 dark:text-slate-300 truncate">
+                Accession #{book.accession_no || '1'}
+              </p>
+            </div>
           </div>
-          <button
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
-            className="p-1.5 rounded-lg bg-white/60 hover:bg-white/85 dark:bg-white/10 dark:hover:bg-white/20 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white border border-white/80 dark:border-white/15 transition-colors cursor-pointer"
             aria-label="Close dialog"
           >
-            <X className="w-4 h-4" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
         {/* Content */}
@@ -131,7 +146,7 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
               ) : null}
               <div className="absolute left-0 top-0 bottom-0 w-2.5 bg-gradient-to-r from-amber-700/80 via-amber-400 to-amber-700/40 z-10 shadow" />
               <div className="relative z-0 text-[10px] space-y-1 pl-1.5">
-                <span className="text-[9px] font-mono-code text-amber-300 font-bold uppercase">ULM PRESS</span>
+                <span className="text-[9px] font-mono-code text-amber-300 font-bold uppercase">{getSanitizedShortCode()} PRESS</span>
                 <p data-preserve-white="true" className="font-header font-bold text-[#F1F5F9] text-xs leading-snug line-clamp-4">{book.book_name}</p>
               </div>
               <span className="relative z-0 text-[9px] font-mono-code text-slate-300 pl-1.5">{book.dewey_call_number}</span>
@@ -154,6 +169,9 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
                 )}
                 <span className="text-xs font-mono font-semibold text-slate-500 dark:text-slate-400">
                   {book.edition} · {book.publication_year}
+                </span>
+                <span className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold border ${copyStatusMeta.toneClass}`}>
+                  {copyStatusMeta.shortLabel}
                 </span>
               </div>
 
@@ -198,12 +216,28 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
               )}
 
               {/* Physical Almari & Shelf Location */}
-              <div className="flex items-center gap-2 p-2.5 rounded-xl bg-white/55 dark:bg-white/[0.04] backdrop-blur-md text-amber-950 dark:text-amber-200 border border-white/75 dark:border-amber-500/35 text-xs">
-                <MapPin className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
-                <span className="font-bold">Almari Placement:</span>
-                <span className="font-mono font-extrabold">
-                  {resolvedPlacement.almariCode ? `${resolvedPlacement.almariCode} (${resolvedPlacement.almariName}) · Shelf ${resolvedPlacement.shelfNo}` : resolvedPlacement.shelfLabel}
-                </span>
+              <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white/55 dark:bg-white/[0.04] backdrop-blur-md text-amber-950 dark:text-amber-200 border border-white/75 dark:border-amber-500/35 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <MapPin className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                  <span className="font-bold shrink-0">Almari Placement:</span>
+                  <span className="font-mono font-extrabold truncate">
+                    {resolvedPlacement.almariCode
+                      ? `${resolvedPlacement.almariCode} (${resolvedPlacement.almariName}) · Shelf ${resolvedPlacement.shelfNo}`
+                      : resolvedPlacement.shelfLabel}
+                  </span>
+                </div>
+                {resolvedPlacement.almariCode && onLocateInAlmari && (
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="xs"
+                    onClick={() => onLocateInAlmari(book)}
+                    title="Locate this book on the 2D Library Floor Map"
+                  >
+                    <MapPin className="w-3 h-3" strokeWidth={2} />
+                    <span>Locate on Map</span>
+                  </Button>
+                )}
               </div>
 
               {/* Dewey Call Number, ISBN & Date Added */}
@@ -290,12 +324,14 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
                     </div>
                     <div className="flex items-center gap-2.5">
                       <span className="font-mono text-slate-600 dark:text-slate-400">Due: {loan.due_date}</span>
-                      <button
+                      <Button
+                        type="button"
+                        variant="light-white"
+                        size="xs"
                         onClick={() => onReturnLoan(loan.id)}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-500/20 hover:bg-emerald-100 dark:hover:bg-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-bold text-[11px] border border-emerald-300 dark:border-emerald-500/30 transition-colors cursor-pointer"
                       >
                         Return Copy
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 ))}
@@ -305,46 +341,51 @@ export const BookDetailsModal: React.FC<BookDetailsModalProps> = ({
         </div>
 
         {/* Action Footer */}
-        <div className="px-5 py-3.5 bg-white/45 dark:bg-white/[0.03] backdrop-blur-md border-t border-white/75 dark:border-white/10 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <button
+        <div className="px-5 py-3.5 border-t border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="light-white"
+              size="sm"
               onClick={() => onEdit(book)}
-              className="px-3.5 py-2 rounded-xl bg-white/70 hover:bg-white dark:bg-white/10 dark:hover:bg-white/15 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 border border-white/85 dark:border-white/15 shadow-2xs transition-colors cursor-pointer"
             >
-              <Edit3 className="w-3.5 h-3.5" />
+              <Edit3 className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Edit Title</span>
-            </button>
-            <button
+            </Button>
+            <Button
+              type="button"
+              variant="light-white"
+              size="sm"
               onClick={() => onPrintBarcode(book)}
-              className="px-3.5 py-2 rounded-xl bg-white/70 hover:bg-white dark:bg-white/10 dark:hover:bg-white/15 text-amber-800 dark:text-amber-300 text-xs font-bold flex items-center gap-1.5 border border-white/85 dark:border-white/15 shadow-2xs transition-colors cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5" />
+              <Printer className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Print Barcode</span>
-            </button>
+            </Button>
             {onDelete && (
-              <button
+              <Button
+                type="button"
+                variant="destructive-outline"
+                size="sm"
                 onClick={() => onDelete(book)}
-                className="px-3.5 py-2 rounded-xl bg-rose-50/80 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 border border-rose-200 dark:border-rose-500/30 transition-colors cursor-pointer"
                 title="Delete or archive this book"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Delete Book</span>
-              </button>
+              </Button>
             )}
           </div>
 
-          <button
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
             onClick={() => onLoan(book)}
             disabled={!isAvailable}
-            className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer ${
-              isAvailable
-                ? 'bg-gradient-to-r from-[#541A72] to-[#3B1054] hover:from-[#65208A] hover:to-[#4A1568] text-white border border-[#FFD147]/45'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-not-allowed border border-slate-200 dark:border-slate-700'
-            }`}
+            title={!isAvailable ? (loanability.reason || 'Copy is not available for loan') : 'Issue this copy to a member'}
           >
-            <ArrowRightLeft className="w-3.5 h-3.5 text-[#FFD147]" />
-            <span>Issue Copy</span>
-          </button>
+            <ArrowRightLeft className="w-3.5 h-3.5" strokeWidth={2} />
+            <span>{!copyStatusMeta.loanable ? copyStatusMeta.shortLabel : 'Issue Copy'}</span>
+          </Button>
         </div>
       </div>
     </div>,

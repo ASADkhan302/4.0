@@ -1,7 +1,8 @@
 import * as React from "react"
 import { Slot } from "@radix-ui/react-slot"
 import { cva, type VariantProps } from "class-variance-authority"
-import { Loader2, Check } from "lucide-react"
+import { Check } from "lucide-react"
+import { TwinOrbit } from "./twin-orbit"
 
 import { cn } from "@/lib/utils"
 import { playClickSound } from "@/services/audio"
@@ -147,7 +148,7 @@ const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         {loading ? (
           <span className="btn-label relative z-[1] inline-flex items-center justify-center gap-1.5">
             <BookSpinesLoader />
-            <Loader2 className="w-4 h-4 animate-spin text-current" />
+            <TwinOrbit size="xs" variant="inherit" aria-hidden="true" />
             <span className="text-[12px] font-medium">Processing...</span>
           </span>
         ) : success ? (

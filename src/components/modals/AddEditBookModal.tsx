@@ -30,7 +30,7 @@ import {
   Copy,
   Search
 } from 'lucide-react';
-import { Book, BookGroup, Almari } from '../../types/library';
+import { Book, BookGroup, Almari, CopyLifecycleStatus } from '../../types/library';
 import { LibraryStorage, generateUniqueBarcodeCopies } from '../../services/storage';
 import { AccessionSeriesEngine } from '../../services/accessionSeriesEngine';
 import { BarcodeService } from '../../services/barcodeService';
@@ -40,7 +40,8 @@ import { computeNextSerial, parseSerialNumber, syncMasterExcelRegister, resolveB
 import CustomSelect from '../ui/CustomSelect';
 import { getTodayIso, formatDisplayDate, normalizeDateAdded } from '../../utils/dateUtils';
 import { isArabicOrUrduScript, sanitizeBidiOverrides } from '../../utils/urduUtils';
-import { useInstitutionalIdentity } from '../../utils/themeTransition';
+import { getSanitizedShortCode, useInstitutionalIdentity } from '../../utils/themeTransition';
+import { Button } from '../ui/cnippet-button';
 
 export { generateUniqueBarcodeCopies, AccessionSeriesEngine };
 
@@ -50,7 +51,12 @@ interface AddEditBookModalProps {
   initialBarcode?: string;
   onClose: () => void;
   onSave: (bookData: Omit<Book, 'id' | 'created_at' | 'updated_at' | 'is_active'>) => { success: boolean; message: string };
-  onUpdate: (id: string, updates: Partial<Book>) => { success: boolean; message: string };
+  onUpdate: (
+    id: string,
+    updates: Partial<Book>
+  ) =>
+    | { success: boolean; message: string; book?: Book }
+    | Promise<{ success: boolean; message: string; book?: Book }>;
   onDelete?: (book: Book) => void;
 }
 
@@ -101,16 +107,21 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   onDelete,
 }) => {
   const identity = useInstitutionalIdentity();
+  const shortCode = getSanitizedShortCode(identity) || 'LIB';
+  const sysSettings = LibraryStorage.getSettings();
+  const currencyCode = (sysSettings.currency_code || 'PKR').trim();
+  const currencySymbol = (sysSettings.currency_symbol || 'Rs.').trim();
+  const defaultPlace = (sysSettings.campus_address || '').trim();
   // Official Accession Register Fields in Paper Sequence
   const [accessionNo, setAccessionNo] = useState<string>('1');
   const [accessionNotice, setAccessionNotice] = useState<string | null>(null);
   const [accessionError, setAccessionError] = useState<string | null>(null);
-  const [barcode, setBarcode] = useState<string>('ULM-00001');
+  const [barcode, setBarcode] = useState<string>(`${shortCode}-00001`);
   const [author, setAuthor] = useState<string>('');
   const [bookName, setBookName] = useState<string>('');
   const [edition, setEdition] = useState<string>('1st Edition');
-  const [place, setPlace] = useState<string>('Lakki Marwat');
-  const [publisher, setPublisher] = useState<string>('ULM Press');
+  const [place, setPlace] = useState<string>(defaultPlace);
+  const [publisher, setPublisher] = useState<string>('Academic Press');
   const [publicationYear, setPublicationYear] = useState<number>(2024);
   const [pages, setPages] = useState<string>('480');
   const [priceRs, setPriceRs] = useState<string>('850');
@@ -125,7 +136,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
   // Classification & Archival Coordinates
   const [category, setCategory] = useState<string>('Computer Science');
-  const [deweyCallNumber, setDeweyCallNumber] = useState<string>('005.133 ULM');
+  const [deweyCallNumber, setDeweyCallNumber] = useState<string>(`005.133 ${shortCode}`);
   const [shelf, setShelf] = useState<string>('CS-Rack-01');
   const [row, setRow] = useState<string>('A-1');
   const [section, setSection] = useState<string>('Main Stacks');
@@ -142,6 +153,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   // Media & Inventory
   const [totalQuantity, setTotalQuantity] = useState<number>(1);
   const [availableQuantity, setAvailableQuantity] = useState<number>(1);
+  const [copyStatus, setCopyStatus] = useState<CopyLifecycleStatus>('AVAILABLE');
   const [bookImagePath, setBookImagePath] = useState<string>('');
 
   // Form UI states
@@ -217,8 +229,8 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     setTitleRoman(match.title_roman || '');
     setAuthorRoman(match.author_roman || '');
     setEdition(match.edition || '1st Edition');
-    setPlace(match.place || match.place_of_pub || 'Lakki Marwat');
-    setPublisher(match.publisher || 'ULM Press');
+    setPlace(match.place || match.place_of_pub || defaultPlace);
+    setPublisher(match.publisher || 'Academic Press');
     setPublicationYear(Number(match.publication_year) || new Date().getFullYear());
     setPages(String(match.pages || match.total_pages || '320'));
     setPriceRs(String(Math.floor(Number(match.price || match.price_pkr || 850))));
@@ -227,7 +239,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     setAlmariId(match.almari_id || '');
     setShelfNo(Number(match.shelf_no) || 1);
     setGroupId(match.group_id || '');
-    setDeweyCallNumber(match.dewey_call_number || match.dewey_call_no || '005.133 ULM');
+    setDeweyCallNumber(match.dewey_call_number || match.dewey_call_no || `005.133 ${shortCode}`);
     setSection(match.section || 'Main Stacks');
     setSourceRemarks(match.source_remarks || 'University Purchase');
     setBookImagePath(match.book_image_path || '');
@@ -293,7 +305,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     // Extract distinct suggestions
     const authors = Array.from(new Set(allBooks.map(b => b.author).filter(Boolean))).slice(0, 8);
     const publishers = Array.from(new Set(allBooks.map(b => b.publisher).filter(Boolean))).slice(0, 8);
-    const places = Array.from(new Set(['Lakki Marwat', 'Peshawar', 'Islamabad', 'Lahore', 'Karachi', 'Cambridge, MA', 'Oxford', 'New York']));
+    const places = Array.from(new Set([defaultPlace, 'Islamabad', 'Lahore', 'Karachi', 'Peshawar', 'Cambridge, MA', 'Oxford', 'New York'].filter(Boolean)));
 
     setAuthorSuggestions(authors);
     setPublisherSuggestions(publishers);
@@ -313,7 +325,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       setIsbn(bookToEdit.isbn || '');
       setBookName(bookToEdit.book_name || '');
       setAuthor(bookToEdit.author || '');
-      setPublisher(bookToEdit.publisher || 'ULM Press');
+      setPublisher(bookToEdit.publisher || 'Academic Press');
       setCategory(bookToEdit.category || 'Computer Science');
       setEdition(bookToEdit.edition || '1st Edition');
       setPublicationYear(bookToEdit.publication_year || 2024);
@@ -324,6 +336,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       setBookImagePath(bookToEdit.book_image_path || '');
       setTotalQuantity(bookToEdit.total_quantity || 1);
       setAvailableQuantity(bookToEdit.available_quantity || 1);
+      setCopyStatus((bookToEdit.copy_status as CopyLifecycleStatus) || 'AVAILABLE');
       setShelf(
         bookToEdit.shelf ||
           (resolvedPlacement.almariCode
@@ -332,7 +345,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       );
       setRow(bookToEdit.row || (resolvedPlacement.shelfNo ? String(resolvedPlacement.shelfNo) : ''));
       setSection(bookToEdit.section || 'Main Stacks');
-      setDeweyCallNumber(bookToEdit.dewey_call_number || '005.133 ULM');
+      setDeweyCallNumber(
+        (bookToEdit.dewey_call_number || bookToEdit.dewey_call_no || bookToEdit.call_number || '').trim() ||
+          `005.133 ${shortCode}`
+      );
       setGroupId(bookToEdit.group_id || resolvedPlacement.groupId || '');
       setAlmariId(bookToEdit.almari_id || resolvedPlacement.almariId || '');
       setShelfNo(bookToEdit.shelf_no || resolvedPlacement.shelfNo || 1);
@@ -378,8 +394,8 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       setBookName('');
       setAuthor('');
       setEdition('1st Edition');
-      setPlace(cachedValues.place || 'Lakki Marwat');
-      setPublisher(cachedValues.publisher || 'ULM Press');
+      setPlace(cachedValues.place || defaultPlace);
+      setPublisher(cachedValues.publisher || 'Academic Press');
       setPublicationYear(cachedValues.year || 2024);
       setPages('350');
       setPriceRs('750');
@@ -393,7 +409,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       setDateAddedRaw(formatDisplayDate(initialDate));
       const initialCat = cachedValues.category || 'Computer Science';
       setCategory(initialCat);
-      setDeweyCallNumber('005.133 ULM');
+      setDeweyCallNumber(`005.133 ${shortCode}`);
       setShelf('Unassigned (No Almari)');
       setRow('');
       setSection('Main Stacks');
@@ -415,6 +431,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       setBookImagePath('');
       setTotalQuantity(1);
       setAvailableQuantity(1);
+      setCopyStatus('AVAILABLE');
     }
 
     setErrorMessage(null);
@@ -453,12 +470,12 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     // Pre-fill bibliographic details from existing book
     setBookName(match.book_name);
     setAuthor(match.author || '');
-    setPublisher(match.publisher || 'ULM Press');
+    setPublisher(match.publisher || 'Academic Press');
     setCategory(match.category || 'Computer Science');
     setEdition(match.edition || '1st Edition');
     setPublicationYear(match.publication_year || 2024);
     setLanguage(match.language || 'English');
-    setDeweyCallNumber(match.dewey_call_number || '005.133 ULM');
+    setDeweyCallNumber(match.dewey_call_number || `005.133 ${shortCode}`);
     setShelf(match.shelf || 'ALM-01');
     setAlmariId(match.almari_id || '');
     setShelfNo(match.shelf_no || 1);
@@ -670,7 +687,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const handleSaveBook = (keepOpenForNext: boolean) => {
+  const handleSaveBook = async (keepOpenForNext: boolean) => {
     if (!bookName.trim()) {
       setErrorMessage('Book Title is mandatory.');
       titleInputRef.current?.focus();
@@ -704,8 +721,13 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       ? AlmariService.getAlmaris().find(a => a.id === almariId && a.is_active)
       : undefined;
     const resolvedShelfLevel = selectedAlmariObj ? Number(shelfNo) || 1 : 0;
+    const selectedAlmariAny = selectedAlmariObj as (typeof selectedAlmariObj & { name?: string }) | undefined;
+    const resolvedAlmariName = selectedAlmariObj
+      ? (selectedAlmariAny?.name || selectedAlmariObj.name_en || selectedAlmariObj.code || '').trim()
+      : '';
+    const normalizedCallNo = deweyCallNumber.trim() || `005.133 ${shortCode}`;
     const computedShelfStr = selectedAlmariObj
-      ? `${selectedAlmariObj.code} · Shelf ${resolvedShelfLevel}`
+      ? `${resolvedAlmariName || selectedAlmariObj.code} · Shelf ${resolvedShelfLevel}`
       : 'Unassigned (No Almari)';
 
     const copyCount = Math.max(1, Math.min(500, Number(totalQuantity) || 1));
@@ -723,10 +745,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       isbn: isbn.trim(),
       book_name: bookName.trim(),
       title: bookName.trim(),
-      author: author.trim() || 'ULM Library Collection',
-      publisher: publisher.trim() || 'ULM Press',
-      place: place.trim() || 'Lakki Marwat',
-      place_of_pub: place.trim() || 'Lakki Marwat',
+      author: author.trim() || 'General Collection',
+      publisher: publisher.trim() || 'Academic Press',
+      place: place.trim() || defaultPlace,
+      place_of_pub: place.trim() || defaultPlace,
       binding: binding || 'HB',
       pages: Number(pages) || 0,
       total_pages: Number(pages) || 0,
@@ -748,15 +770,18 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
       available_quantity: availCount,
       copies: copyCount,
       quantity: copyCount,
+      copy_status: copyStatus,
       status: availCount > 0 ? 'AVAILABLE' : 'ISSUED',
       shelf: computedShelfStr,
       row: selectedAlmariObj ? String(resolvedShelfLevel) : '',
       section: section.trim(),
-      dewey_call_number: deweyCallNumber.trim() || '005.133 ULM',
-      dewey_call_no: deweyCallNumber.trim() || '005.133 ULM',
+      dewey_call_number: normalizedCallNo,
+      dewey_call_no: normalizedCallNo,
+      call_number: normalizedCallNo,
       group_id: groupId || null,
       almari_id: selectedAlmariObj ? selectedAlmariObj.id : '',
       almari_code: selectedAlmariObj ? selectedAlmariObj.code : '',
+      almari_name: resolvedAlmariName,
       cupboard: selectedAlmariObj ? selectedAlmariObj.code : '',
       shelf_no: resolvedShelfLevel,
       date_added: dateRes.date!,
@@ -791,12 +816,25 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
         copies: 1,
         quantity: 1,
       };
-      const res = onUpdate(bookToEdit.id, singleCopyPayload);
+      const res = await onUpdate(bookToEdit.id, singleCopyPayload);
       if (!res.success) {
         setErrorMessage(res.message);
         setIsCommitted(false);
         setSaveState('idle');
         return;
+      }
+
+      // Keep AlmariService master placement map atomically in sync (single-cupboard invariant)
+      if (selectedAlmariObj && resolvedShelfLevel >= 1) {
+        AlmariService.assignBookPlacement(
+          { ...bookToEdit, ...singleCopyPayload },
+          selectedAlmariObj.id,
+          resolvedShelfLevel,
+          undefined,
+          { allowMove: true }
+        );
+      } else if (!selectedAlmariObj && (bookToEdit.almari_id || Number(bookToEdit.shelf_no) >= 1)) {
+        AlmariService.unassignBookPlacement(bookToEdit);
       }
 
       // If the user increased Copies / Quantity > 1 while editing this single copy,
@@ -937,7 +975,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
   if (!isOpen) return null;
 
   const inputBaseClass =
-    'w-full h-10 bg-white dark:bg-[#121014] border border-slate-300 dark:border-[#2B2730] rounded-lg px-3 text-sm text-slate-900 dark:text-[#F1F5F9] placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none focus:border-[#BC881B] focus:ring-1 focus:ring-[#BC881B] transition-colors';
+    'w-full h-10 px-3.5 rounded-xl text-[13px] font-medium outline-none transition-all bg-white/88 border border-slate-300/90 text-slate-900 placeholder:text-slate-400 focus:border-violet-600 focus:ring-4 focus:ring-violet-500/15 dark:bg-[#0b071b]/80 dark:border-white/15 dark:text-white dark:placeholder:text-slate-400 dark:focus:border-amber-400/80 dark:focus:ring-4 dark:focus:ring-amber-400/15';
 
   const startAcc = Math.max(1, parseInt(String(accessionNo || '1').replace(/\D/g, ''), 10) || 1);
   const startBarcode = barcode || AccessionSeriesEngine.formatBarcode(startAcc);
@@ -945,7 +983,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
 
   const modalContent = (
     <div
-      className="ulm-modal-backdrop fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-4 bg-slate-900/35 dark:bg-[#090514]/80 backdrop-blur-xl backdrop-saturate-[180%] transition-all overflow-y-auto"
+      className="fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop transition-all overflow-y-auto"
       onClick={() => {
         setIsCommitted(false);
         setSaveState('idle');
@@ -954,34 +992,31 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
     >
       {/* Modal Dialog Container */}
       <div
-        className="ulm-modal-dialog w-full max-w-[960px] max-h-[90vh] flex flex-col rounded-[26px] overflow-hidden bg-gradient-to-br from-white/95 via-white/90 to-white/85 dark:from-[#1B1130]/95 dark:via-[#130B24]/95 dark:to-[#0D071A]/95 backdrop-blur-2xl backdrop-saturate-[190%] border border-slate-200/90 dark:border-white/[0.16] shadow-[0_24px_70px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_70px_rgba(0,0,0,0.75)] text-slate-900 dark:text-white select-none my-auto"
+        className="ulm-glass-modal-65 w-full max-w-[960px] max-h-[90vh] flex flex-col rounded-[26px] overflow-hidden text-slate-900 dark:text-white select-none my-auto"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Top Gold Accent Rim */}
-        <div className="h-1 w-full bg-gradient-to-r from-[#541A72] via-[#FFD147] to-[#C8963E] shrink-0" />
-
         {/* 1. UNWRAPPED SINGLE-LINE MODAL HEADER */}
-        <div className="px-6 py-4 border-b border-slate-200/80 dark:border-white/[0.10] flex flex-wrap items-center justify-between gap-4 shrink-0">
+        <div className="px-6 py-3.5 border-b border-slate-300/65 dark:border-white/10 flex flex-wrap md:flex-nowrap items-center justify-between gap-3 shrink-0">
           {/* Left Identity Block */}
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center text-amber-700 dark:text-amber-300 shrink-0">
-              <BookOpen className="w-5 h-5 stroke-[2]" />
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <BookOpen className="w-4 h-4" strokeWidth={2} />
             </div>
-            <div className="min-w-0">
-              <h3 className="font-['Plus_Jakarta_Sans'] text-[17px] font-bold tracking-tight text-slate-900 dark:text-white truncate">
+            <div className="min-w-0 flex-1">
+              <h3 className="font-['Plus_Jakarta_Sans'] text-[16px] sm:text-[17px] font-bold tracking-tight text-slate-900 dark:text-white leading-tight truncate">
                 {bookToEdit ? 'Accession Register · Edit Volume' : 'Accession Register · Book Acquisition'}
               </h3>
-              <p className="text-[11.5px] font-medium text-slate-500 dark:text-slate-400 truncate">
+              <p className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate mt-0.5">
                 {identity.universityName} · {identity.libraryDepartmentName} Ledger
               </p>
             </div>
           </div>
 
           {/* Right Single-Line Telemetry & Controls */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap sm:flex-nowrap">
             {/* Live Series Allocation Badge */}
-            <div className="h-9 px-3.5 rounded-xl bg-amber-500/15 border border-amber-400/35 text-amber-700 dark:text-amber-300 font-['JetBrains_Mono'] text-[11.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap">
-              <BarcodeIcon className="w-3.5 h-3.5 shrink-0" />
+            <div className="h-9 px-3 rounded-xl bg-violet-600/10 border border-violet-600/25 text-violet-900 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 font-['JetBrains_Mono'] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
+              <BarcodeIcon className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
               <span>
                 {copies === 1
                   ? `ACC #${startAcc} · ${startBarcode}`
@@ -993,49 +1028,62 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
             {!bookToEdit && (
               <label
                 title="When active, pressing Enter saves and prepares the next sequential accession number automatically"
-                className="h-9 px-3 rounded-xl bg-slate-900/[0.04] dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/[0.12] text-xs font-mono cursor-pointer hover:border-amber-400/50 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+                className={`ulm-inline-pill-label inline-flex! mb-0! items-center justify-center gap-2 h-9 px-3 rounded-xl border text-xs font-semibold cursor-pointer transition-all whitespace-nowrap select-none shrink-0 ${
+                  fastEntryMode
+                    ? 'bg-violet-600/12 border-violet-600/35 text-violet-900 dark:bg-amber-400/15 dark:border-amber-400/45 dark:text-amber-200 shadow-2xs'
+                    : 'bg-white/80 border-slate-300/85 text-slate-700 hover:border-violet-500/45 dark:bg-white/[0.06] dark:border-white/15 dark:text-slate-200 dark:hover:border-amber-400/45'
+                }`}
               >
-                <Zap className={`w-3.5 h-3.5 shrink-0 ${fastEntryMode ? 'text-amber-600 dark:text-[#FFD147]' : 'text-slate-400'}`} />
-                <span className="text-slate-700 dark:text-slate-200 font-semibold text-[11px] whitespace-nowrap">
-                  Save &amp; Next (Enter ↵)
+                <Zap
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    fastEntryMode
+                      ? 'text-violet-700 dark:text-amber-300'
+                      : 'text-slate-400 dark:text-slate-400'
+                  }`}
+                  strokeWidth={2}
+                />
+                <span className="font-['JetBrains_Mono'] text-xs font-semibold leading-none whitespace-nowrap">
+                  Save &amp; Next (Enter)
                 </span>
                 <input
                   type="checkbox"
                   checked={fastEntryMode}
                   onChange={(e) => setFastEntryMode(e.target.checked)}
-                  className="rounded text-[#BC881B] focus:ring-[#BC881B] bg-white dark:bg-[#121014] border-slate-300 dark:border-white/20 cursor-pointer"
+                  className="w-3.5 h-3.5 m-0 rounded accent-violet-700 dark:accent-amber-400 cursor-pointer shrink-0"
                 />
               </label>
             )}
 
             {/* Close Button */}
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-sm"
               onClick={onClose}
-              className="w-9 h-9 rounded-xl bg-slate-900/[0.04] dark:bg-white/[0.05] hover:bg-rose-500/15 hover:text-rose-500 border border-slate-200/80 dark:border-white/[0.12] flex items-center justify-center transition-all cursor-pointer shrink-0"
               aria-label="Close dialog"
             >
-              <X className="w-4 h-4" />
-            </button>
+              <X className="w-4 h-4" strokeWidth={2} />
+            </Button>
           </div>
         </div>
 
         {/* 2. TOP-LEVEL "QUICK ACQUISITION & DUPLICATE COPY BAR" */}
         {!bookToEdit && (
-          <div className="px-6 py-3.5 bg-slate-900/[0.025] dark:bg-white/[0.03] border-b border-slate-200/80 dark:border-white/[0.09] space-y-3 shrink-0">
+          <div className="px-6 py-3 bg-white/45 dark:bg-white/[0.03] border-b border-slate-300/65 dark:border-white/10 space-y-2.5 shrink-0">
             <div className="flex flex-wrap items-center justify-between gap-3">
               {/* Mode Switcher */}
-              <div className="p-1 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/[0.08] inline-flex items-center gap-1">
+              <div className="p-1 rounded-xl bg-slate-200/70 dark:bg-white/[0.06] border border-slate-300/75 dark:border-white/10 inline-flex items-center gap-1 max-w-full">
                 <button
                   type="button"
                   onClick={() => setAcquisitionMode('new')}
-                  className={`h-8 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                  className={`h-8 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
                     acquisitionMode === 'new'
-                      ? 'bg-gradient-to-r from-[#541A72] to-[#3B1054] text-white border border-[#FFD147]/50 shadow-xs'
-                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'bg-[#4c1d95] text-white dark:bg-amber-400 dark:text-slate-950 shadow-xs'
+                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/[0.06]'
                   }`}
                 >
-                  <span>✨ New Book Title</span>
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                  <span>New Book Title</span>
                 </button>
                 <button
                   type="button"
@@ -1043,30 +1091,32 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     setAcquisitionMode('duplicate');
                     setIsDuplicateDropdownOpen(true);
                   }}
-                  className={`h-8 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                  className={`h-8 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
                     acquisitionMode === 'duplicate'
-                      ? 'bg-gradient-to-r from-[#541A72] to-[#3B1054] text-white border border-[#FFD147]/50 shadow-xs'
-                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'bg-[#4c1d95] text-white dark:bg-amber-400 dark:text-slate-950 shadow-xs'
+                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/[0.06]'
                   }`}
                 >
-                  <span>📚 Add Duplicate Copies to Existing Book</span>
+                  <Copy className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                  <span>Add Duplicate Copies to Existing Book</span>
                 </button>
               </div>
 
               {/* Top-Level Copies to Add Stepper + Quick Preset Pills (1x, +2, +3, +5, +10) */}
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 whitespace-nowrap">
                   Copies to Add:
                 </span>
-                <div className="flex items-center h-8 border border-slate-300 dark:border-white/[0.15] rounded-xl overflow-hidden bg-white dark:bg-[#121014]">
+                <div className="inline-flex items-center h-8 border border-slate-300/90 dark:border-white/15 rounded-xl overflow-hidden bg-white/90 dark:bg-white/[0.06] shrink-0">
                   <button
                     type="button"
+                    aria-label="Decrease copies"
                     onClick={() => {
                       const nextVal = Math.max(1, totalQuantity - 1);
                       setTotalQuantity(nextVal);
                       setAvailableQuantity(nextVal);
                     }}
-                    className="w-7 h-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 font-bold cursor-pointer"
+                    className="w-7 h-full flex items-center justify-center rounded-none! border-r border-slate-200/80 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 font-bold text-sm leading-none transition-colors cursor-pointer shrink-0"
                   >
                     −
                   </button>
@@ -1074,22 +1124,24 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     type="number"
                     min={1}
                     max={500}
+                    aria-label="Copies to add"
                     value={totalQuantity}
                     onChange={(e) => {
                       const nextVal = Math.min(500, Math.max(1, parseInt(e.target.value, 10) || 1));
                       setTotalQuantity(nextVal);
                       setAvailableQuantity(nextVal);
                     }}
-                    className="w-12 text-center font-['JetBrains_Mono'] font-bold text-xs bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                    className="ulm-scanner-bare-input w-11 h-full px-1 text-center font-['JetBrains_Mono'] font-bold text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                   />
                   <button
                     type="button"
+                    aria-label="Increase copies"
                     onClick={() => {
                       const nextVal = Math.min(500, totalQuantity + 1);
                       setTotalQuantity(nextVal);
                       setAvailableQuantity(nextVal);
                     }}
-                    className="w-7 h-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 font-bold cursor-pointer"
+                    className="w-7 h-full flex items-center justify-center rounded-none! border-l border-slate-200/80 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 font-bold text-sm leading-none transition-colors cursor-pointer shrink-0"
                   >
                     +
                   </button>
@@ -1111,10 +1163,10 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                         setTotalQuantity(preset.val);
                         setAvailableQuantity(preset.val);
                       }}
-                      className={`h-7 px-2.5 rounded-lg font-['JetBrains_Mono'] text-[11px] font-bold transition-all cursor-pointer ${
+                      className={`h-8 min-w-[34px] px-2.5 rounded-lg font-['JetBrains_Mono'] text-xs font-bold inline-flex items-center justify-center transition-all cursor-pointer ${
                         totalQuantity === preset.val
-                          ? 'bg-amber-500 text-slate-950 shadow-2xs'
-                          : 'bg-slate-900/[0.05] dark:bg-white/[0.06] text-slate-700 dark:text-slate-300 hover:bg-amber-500/20 border border-slate-200/80 dark:border-white/[0.10]'
+                          ? 'bg-[#4c1d95] text-white border border-[#4c1d95] dark:bg-amber-400 dark:text-slate-950 dark:border-amber-400 shadow-xs'
+                          : 'bg-white/80 dark:bg-white/[0.06] text-slate-700 dark:text-slate-200 border border-slate-300/80 dark:border-white/12 hover:border-violet-500/45 dark:hover:border-amber-400/45 hover:bg-white dark:hover:bg-white/[0.10]'
                       }`}
                     >
                       {preset.label}
@@ -1128,7 +1180,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
             {acquisitionMode === 'duplicate' && (
               <div className="relative">
                 <div className="relative flex items-center">
-                  <Search className="w-4 h-4 text-amber-600 dark:text-[#FFD147] absolute left-3.5 pointer-events-none" />
+                  <Search className="w-4 h-4 text-violet-700 dark:text-[#FFD147] absolute left-3.5 pointer-events-none" />
                   <input
                     type="text"
                     value={duplicateSearchQuery}
@@ -1138,7 +1190,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                       setIsDuplicateDropdownOpen(true);
                     }}
                     placeholder="Search existing book by Title, Author, ISBN, or Barcode 0092... to auto-fill & append copies"
-                    className="w-full h-9 pl-9 pr-28 rounded-xl bg-white dark:bg-[#121014] border border-amber-400/50 dark:border-amber-400/40 text-xs font-medium text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-amber-400"
+                    className="ulm-compact-control w-full h-9 pl-9 pr-20 rounded-xl bg-white/90 dark:bg-white/[0.06] border border-violet-400/50 dark:border-amber-400/40 text-xs font-medium text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 dark:focus:ring-amber-400/25"
                   />
                   {duplicateSearchQuery && (
                     <button
@@ -1147,7 +1199,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                         setDuplicateSearchQuery('');
                         setIsDuplicateDropdownOpen(true);
                       }}
-                      className="absolute right-3 text-[11px] font-semibold text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                      className="absolute right-2 h-7 min-h-0! px-2 rounded-md inline-flex items-center text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-300 dark:hover:text-white cursor-pointer"
                     >
                       Clear
                     </button>
@@ -1155,27 +1207,27 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                 </div>
 
                 {isDuplicateDropdownOpen && filteredDuplicateCatalogBooks.length > 0 && (
-                  <div className="mt-1.5 max-h-48 overflow-y-auto rounded-xl bg-white dark:bg-[#181028] border border-slate-200 dark:border-white/15 shadow-lg divide-y divide-slate-100 dark:divide-white/[0.06] z-30">
+                  <div className="mt-1.5 max-h-48 overflow-y-auto rounded-xl bg-white/95 dark:bg-violet-950/95 border border-slate-200 dark:border-white/15 shadow-lg divide-y divide-slate-100 dark:divide-white/[0.08] z-30">
                     {filteredDuplicateCatalogBooks.map(({ representative: b, count, avail }) => (
                       <button
                         key={b.id || b.barcode}
                         type="button"
                         onClick={() => handleSelectExistingBookForDuplicate(b)}
-                        className="w-full px-3.5 py-2 text-left hover:bg-amber-500/10 dark:hover:bg-white/[0.06] flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                        className="w-full px-3.5 py-2 text-left hover:bg-violet-500/10 dark:hover:bg-white/[0.08] flex items-center justify-between gap-3 transition-colors cursor-pointer"
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
                             {b.book_name}
                           </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          <div className="text-xs text-slate-500 dark:text-slate-300 truncate">
                             {b.author || 'Unknown Author'} · {b.category || 'General'} · ISBN: {b.isbn || 'N/A'}
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-['JetBrains_Mono'] text-[10px] font-semibold">
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-['JetBrains_Mono'] text-xs font-semibold">
                             {avail}/{count} in stack
                           </span>
-                          <span className="px-2.5 py-1 rounded-lg bg-[#C8963E] text-slate-950 font-['JetBrains_Mono'] text-[10.5px] font-extrabold">
+                          <span className="px-2.5 py-1 rounded-lg bg-[#C8963E] text-slate-950 font-['JetBrains_Mono'] text-xs font-extrabold">
                             Auto-Fill →
                           </span>
                         </div>
@@ -1327,7 +1379,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                         readOnly
                         tabIndex={-1}
                         value={barcode}
-                        placeholder="ULM-00000"
+                        placeholder={`${shortCode}-00000`}
                         className="w-full h-10 bg-slate-100 dark:bg-[#121014] border border-slate-300 dark:border-[#2B2730] rounded-lg px-3 text-sm font-mono font-bold text-amber-800 dark:text-[#E0B450] cursor-not-allowed select-all"
                       />
                       <BarcodeIcon className="w-3.5 h-3.5 text-slate-400 dark:text-[#B3AABD] absolute right-3 top-3.5 pointer-events-none" />
@@ -1448,18 +1500,20 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                         <span className="text-slate-800 dark:text-slate-200 truncate">Language / زبان</span>
                       </span>
                     </label>
-                    <select
+                    <CustomSelect
                       value={language}
-                      onChange={(e) => setLanguage(e.target.value)}
-                      className={inputBaseClass}
-                    >
-                      <option value="English">English</option>
-                      <option value="Urdu">Urdu (اردو)</option>
-                      <option value="Arabic">Arabic (العربية)</option>
-                      <option value="Pashto">Pashto (پښتو)</option>
-                      <option value="Persian">Persian (فارسی)</option>
-                      <option value="Other">Other</option>
-                    </select>
+                      onChange={(val) => setLanguage(String(val))}
+                      searchable={false}
+                      className="h-10 w-full"
+                      options={[
+                        { value: 'English', label: 'English' },
+                        { value: 'Urdu', label: 'Urdu (اردو)' },
+                        { value: 'Arabic', label: 'Arabic (العربية)' },
+                        { value: 'Pashto', label: 'Pashto (پښتو)' },
+                        { value: 'Persian', label: 'Persian (فارسی)' },
+                        { value: 'Other', label: 'Other' },
+                      ]}
+                    />
                   </div>
 
                   {/* Field 7: ISBN */}
@@ -1559,7 +1613,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                       style={{ unicodeBidi: 'plaintext' }}
                       value={place}
                       onChange={(e) => setPlace(e.target.value)}
-                      placeholder="e.g. Lakki Marwat or Lahore"
+                      placeholder="e.g. City or Region"
                       list="places-list"
                       className={`${inputBaseClass} ${
                         isArabicOrUrduScript(place) ? 'font-urdu' : ''
@@ -1587,7 +1641,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                       style={{ unicodeBidi: 'plaintext' }}
                       value={publisher}
                       onChange={(e) => setPublisher(e.target.value)}
-                      placeholder="e.g. ULM Press or Oxford"
+                      placeholder="e.g. Academic Press or Oxford"
                       list="publishers-list"
                       className={`${inputBaseClass} ${
                         isArabicOrUrduScript(publisher) ? 'font-urdu' : ''
@@ -1642,13 +1696,13 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     <label className="h-5 flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300">
                       <span className="flex items-center gap-1.5 truncate">
                         <span className="w-4 h-4 rounded-full bg-amber-500/15 dark:bg-[#BC881B]/20 text-amber-800 dark:text-[#E0B450] text-[10px] font-mono font-bold flex items-center justify-center shrink-0">14</span>
-                        <span className="text-slate-800 dark:text-slate-200 truncate">Price (PKR)</span>
+                        <span className="text-slate-800 dark:text-slate-200 truncate">Price ({currencyCode})</span>
                       </span>
                     </label>
                     <div className="h-10 grid grid-cols-[1fr_72px] bg-white dark:bg-[#121014] border border-slate-300 dark:border-[#2B2730] rounded-lg overflow-hidden focus-within:border-[#BC881B] focus-within:ring-1 focus-within:ring-[#BC881B] transition-colors">
                       <div className="flex items-center min-w-0 px-2.5 border-r border-slate-200 dark:border-[#2E2A33]">
                         <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 font-bold shrink-0 mr-1.5">
-                          Rs.
+                          {currencySymbol}
                         </span>
                         <input
                           type="text"
@@ -1684,23 +1738,25 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                         <span className="text-slate-800 dark:text-slate-200 truncate">Binding &amp; Code</span>
                       </span>
                     </label>
-                    <select
+                    <CustomSelect
                       value={binding || '01 — Hardbound'}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setBinding(val);
-                        if (val.startsWith('01')) setBindingCode('01');
-                        else if (val.startsWith('02')) setBindingCode('02');
-                        else if (val.startsWith('03')) setBindingCode('03');
-                        else if (val.startsWith('04')) setBindingCode('04');
+                      onChange={(val) => {
+                        const nextVal = String(val);
+                        setBinding(nextVal);
+                        if (nextVal.startsWith('01')) setBindingCode('01');
+                        else if (nextVal.startsWith('02')) setBindingCode('02');
+                        else if (nextVal.startsWith('03')) setBindingCode('03');
+                        else if (nextVal.startsWith('04')) setBindingCode('04');
                       }}
-                      className={inputBaseClass}
-                    >
-                      <option value="01 — Hardbound">01 — Hardbound</option>
-                      <option value="02 — Paperback">02 — Paperback</option>
-                      <option value="03 — Spiral / Report">03 — Spiral / Report</option>
-                      <option value="04 — Leather Archival">04 — Leather Archival</option>
-                    </select>
+                      searchable={false}
+                      className="h-10 w-full"
+                      options={[
+                        { value: '01 — Hardbound', label: '01 — Hardbound' },
+                        { value: '02 — Paperback', label: '02 — Paperback' },
+                        { value: '03 — Spiral / Report', label: '03 — Spiral / Report' },
+                        { value: '04 — Leather Archival', label: '04 — Leather Archival' },
+                      ]}
+                    />
                   </div>
 
                   {/* Field 16: Date Added */}
@@ -1768,18 +1824,21 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                         <span className="text-slate-800 dark:text-slate-200 truncate">Almari (الماری)</span>
                       </span>
                     </label>
-                    <select
+                    <CustomSelect
                       value={almariId}
-                      onChange={(e) => setAlmariId(e.target.value)}
-                      className={inputBaseClass}
-                    >
-                      <option value="">(Unassigned — No Almari)</option>
-                      {AlmariService.getAlmaris().filter(a => a.is_active).map(a => (
-                        <option key={a.id} value={a.id}>
-                          {a.code} - {a.name_en}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setAlmariId(String(val))}
+                      placeholder="(Unassigned — No Almari)"
+                      className="h-10 w-full"
+                      options={[
+                        { value: '', label: '(Unassigned — No Almari)' },
+                        ...AlmariService.getAlmaris()
+                          .filter((a) => a.is_active)
+                          .map((a) => ({
+                            value: a.id,
+                            label: `${a.code} — ${a.name_en}`,
+                          })),
+                      ]}
+                    />
                   </div>
 
                   {/* Field 18: Shelf Number */}
@@ -1800,6 +1859,44 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                     />
                   </div>
 
+                  {/* Amber Relocation Warning Banner when moving an already-placed book to a different cupboard/shelf */}
+                  {(() => {
+                    if (!bookToEdit) return null;
+                    const activeAlmaris = AlmariService.getAlmaris();
+                    const existingLoc = AlmariService.resolveExistingBookPlacement(bookToEdit, activeAlmaris);
+                    if (!existingLoc) return null;
+                    const targetAlm = almariId ? activeAlmaris.find((a) => a.id === almariId) : null;
+                    const targetShelf = Math.max(1, Number(shelfNo) || 1);
+                    const isChanged =
+                      !targetAlm ||
+                      existingLoc.almari.id !== targetAlm.id ||
+                      existingLoc.shelfNo !== targetShelf;
+                    if (!isChanged) return null;
+                    return (
+                      <div className="md:col-span-2 lg:col-span-4 p-3 rounded-xl bg-amber-500/15 border border-amber-500/45 text-amber-900 dark:text-amber-200 text-xs font-semibold flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 text-amber-600 dark:text-[#FFD147] shrink-0" />
+                        <span>
+                          Currently placed in{' '}
+                          <strong className="font-mono">
+                            {existingLoc.almari.code} · Shelf {existingLoc.shelfNo}
+                          </strong>
+                          .{' '}
+                          {targetAlm ? (
+                            <>
+                              Saving will move this book to{' '}
+                              <strong className="font-mono">
+                                {targetAlm.code} · Shelf {targetShelf}
+                              </strong>{' '}
+                              and automatically remove it from its previous cupboard.
+                            </>
+                          ) : (
+                            <>Saving will remove this book from its current cupboard back to the Unassigned Queue.</>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })()}
+
                   {/* Field 19: Book Group (گروپ) */}
                   <div className="space-y-1.5">
                     <label className="h-5 flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300">
@@ -1808,18 +1905,21 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                         <span className="text-slate-800 dark:text-slate-200 truncate">Classification Group</span>
                       </span>
                     </label>
-                    <select
+                    <CustomSelect
                       value={groupId}
-                      onChange={(e) => setGroupId(e.target.value)}
-                      className={inputBaseClass}
-                    >
-                      <option value="">(Auto-resolved from Category)</option>
-                      {AlmariService.getGroups().filter(g => g.is_active).map(g => (
-                        <option key={g.id} value={g.id}>
-                          {g.name_en} ({g.name_ur})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => setGroupId(String(val))}
+                      placeholder="(Auto-resolved from Category)"
+                      className="h-10 w-full"
+                      options={[
+                        { value: '', label: '(Auto-resolved from Category)' },
+                        ...AlmariService.getGroups()
+                          .filter((g) => g.is_active)
+                          .map((g) => ({
+                            value: g.id,
+                            label: g.name_ur ? `${g.name_en} (${g.name_ur})` : g.name_en,
+                          })),
+                      ]}
+                    />
                   </div>
 
                   {/* Field 20: Dewey Call Number */}
@@ -1835,7 +1935,7 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                       tabIndex={17}
                       value={deweyCallNumber}
                       onChange={(e) => setDeweyCallNumber(e.target.value)}
-                      placeholder="005.133 ULM"
+                      placeholder={`005.133 ${shortCode}`}
                       className={`${inputBaseClass} font-mono`}
                     />
                   </div>
@@ -1968,6 +2068,27 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
                       <span>In Stacks:</span>
                       <span>{bookToEdit ? Math.min(availableQuantity, totalQuantity) : totalQuantity} of {totalQuantity} Copies</span>
                     </div>
+                  </div>
+
+                  {/* Field 24b: Copy Lifecycle Status */}
+                  <div className="md:col-span-2 space-y-1.5">
+                    <label className="h-5 flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      <span className="flex items-center gap-1.5 truncate">
+                        <span className="w-4 h-4 rounded-full bg-amber-500/15 dark:bg-[#BC881B]/20 text-amber-800 dark:text-[#E0B450] text-[10px] font-mono font-bold flex items-center justify-center shrink-0">25</span>
+                        <span className="text-slate-800 dark:text-slate-200 truncate">Copy Condition / Circulation Status</span>
+                      </span>
+                    </label>
+                    <select
+                      value={copyStatus}
+                      onChange={(e) => setCopyStatus(e.target.value as CopyLifecycleStatus)}
+                      className={inputBaseClass}
+                    >
+                      <option value="AVAILABLE">Available for Circulation (Loanable)</option>
+                      <option value="REFERENCE_ONLY">Reference Only (In-Library Use — Non-Loanable)</option>
+                      <option value="DAMAGED">Damaged Copy (Blocked from Checkout)</option>
+                      <option value="UNDER_REPAIR">Under Repair / Binding (Blocked from Checkout)</option>
+                      <option value="LOST">Lost / Missing Copy (Blocked from Checkout)</option>
+                    </select>
                   </div>
 
                   {/* PIPELINE B (Trigger 2): Extend Stock (+ Add New Copies in Series) inside Edit Book Modal */}
@@ -2145,69 +2266,92 @@ export const AddEditBookModal: React.FC<AddEditBookModalProps> = ({
         </div>
 
         {/* 3. MODAL FOOTER BAR */}
-        <div className="px-6 py-3.5 bg-white/45 dark:bg-white/[0.03] backdrop-blur-md border-t border-white/75 dark:border-white/10 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
+        <div className="px-6 py-3.5 border-t border-slate-300/70 dark:border-white/12 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 w-full sm:w-auto">
             {bookToEdit && onDelete && (
-              <button
+              <Button
                 type="button"
+                variant="destructive-outline"
+                size="sm"
                 onClick={() => {
                   onClose();
                   onDelete(bookToEdit);
                 }}
-                className="px-3.5 py-2 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 dark:hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
               >
-                <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Withdraw Title</span>
-              </button>
+              </Button>
             )}
-            <div className="text-[11px] text-slate-500 dark:text-[#B3AABD] flex items-center gap-1.5 font-mono">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 font-mono">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
               <span>SQLite WAL Atomic Record</span>
             </div>
           </div>
 
           <div className="flex items-center justify-end gap-2.5 w-full sm:w-auto">
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="default"
               onClick={() => {
                 setIsCommitted(false);
                 setSaveState('idle');
                 onClose();
               }}
-              className="h-9 px-4 rounded-xl text-xs font-semibold bg-slate-200/80 hover:bg-slate-300/80 dark:bg-white/10 dark:hover:bg-white/15 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-white/15 cursor-pointer transition-all"
             >
               Cancel (Esc)
-            </button>
+            </Button>
 
             {/* Button 1: Save & Next (Saves current book, increments Accession #, keeps modal open & unlocked) */}
             {!bookToEdit && (
-              <button
+              <Button
                 type="button"
+                variant="secondary"
+                size="default"
                 onClick={() => handleSaveBook(true)}
-                className="h-9 px-4 rounded-xl text-xs font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-900 dark:text-[#FFD147] border border-amber-500/40 dark:border-[#FFD147]/40 flex items-center gap-1.5 cursor-pointer transition-all"
               >
-                <span>⚡ Save &amp; Next (Enter ↵)</span>
-              </button>
+                <Zap className="w-3.5 h-3.5" strokeWidth={2} />
+                <span>Save &amp; Next (Enter)</span>
+              </Button>
             )}
 
             {/* Button 2: Primary Add Book & Close (Dynamically labeled by mode & copy count) */}
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="default"
               onClick={() => handleSaveBook(false)}
-              className="h-9 px-5 rounded-xl text-xs font-extrabold bg-gradient-to-r from-[#6D28D9] to-[#C8963E] hover:brightness-110 !text-white border border-[#FFD147]/60 shadow-md flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap"
             >
+              {isCommitted ? (
+                <Check className="w-3.5 h-3.5" strokeWidth={2.5} />
+              ) : (
+                <Save className="w-3.5 h-3.5" strokeWidth={2} />
+              )}
               <span>
                 {bookToEdit
-                  ? 'Save Changes'
+                  ? (() => {
+                      const activeAlmaris = AlmariService.getAlmaris();
+                      const existingLoc = AlmariService.resolveExistingBookPlacement(bookToEdit, activeAlmaris);
+                      const targetAlm = almariId ? activeAlmaris.find((a) => a.id === almariId) : null;
+                      if (
+                        existingLoc &&
+                        targetAlm &&
+                        (existingLoc.almari.id !== targetAlm.id ||
+                          existingLoc.shelfNo !== Math.max(1, Number(shelfNo) || 1))
+                      ) {
+                        return `Move to ${targetAlm.code} & Save`;
+                      }
+                      return 'Save Changes';
+                    })()
                   : isCommitted
-                  ? '✓ Saved! Ready for Next'
+                  ? 'Saved! Ready for Next'
                   : existingSiblingsInfo.count > 0 || acquisitionMode === 'duplicate'
-                  ? `+ Add ${copies} Duplicate Cop${copies > 1 ? 'ies' : 'y'} (Total: ${existingSiblingsInfo.count + copies})`
+                  ? `Add ${copies} Duplicate Cop${copies > 1 ? 'ies' : 'y'} (Total: ${existingSiblingsInfo.count + copies})`
                   : copies > 1
-                  ? `+ Add ${copies} Copies in Series & Close`
-                  : '+ Add Book & Close'}
+                  ? `Add ${copies} Copies in Series & Close`
+                  : 'Add Book & Close'}
               </span>
-            </button>
+            </Button>
           </div>
         </div>
 

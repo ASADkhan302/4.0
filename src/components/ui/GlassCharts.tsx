@@ -185,6 +185,7 @@ export interface GlassBezierAreaChartProps {
   valueUnit?: string;
   showLegend?: boolean;
   minMaxDomain?: number;
+  emptyStateLabel?: string;
   ariaLabel?: string;
 }
 
@@ -196,6 +197,7 @@ export const GlassBezierAreaChart: React.FC<GlassBezierAreaChartProps> = ({
   valueUnit = 'vols',
   showLegend = true,
   minMaxDomain = 4,
+  emptyStateLabel,
   ariaLabel = 'Circulation trend over time',
 }) => {
   const uid = useId().replace(/:/g, '');
@@ -470,6 +472,16 @@ export const GlassBezierAreaChart: React.FC<GlassBezierAreaChartProps> = ({
             </div>
           )}
 
+          {/* Honest Zero-Baseline Empty-State Pill */}
+          {rawMax === 0 && emptyStateLabel && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center px-3">
+              <span className="inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11.5px] font-semibold bg-white/85 dark:bg-[#170E2C]/85 text-slate-600 dark:text-slate-300 border border-slate-200/90 dark:border-white/[0.14] shadow-sm backdrop-blur-md">
+                <span className="w-2 h-2 rounded-full bg-slate-400 dark:bg-slate-500 shrink-0" />
+                <span>{emptyStateLabel}</span>
+              </span>
+            </div>
+          )}
+
           {/* Full-Height Invisible Hover Zones (1 per data point) */}
           <div
             className="absolute inset-0 z-20 flex items-stretch"
@@ -579,9 +591,16 @@ export const GlassHatchedStackChart: React.FC<GlassHatchedStackChartProps> = ({
 
   const highlightedIdx = activeIdx ?? lockedIdx;
   const highlightedDatum = highlightedIdx !== null ? safeData[highlightedIdx] : null;
+  const isScrollable = safeData.length > 8;
+
+  const truncateAxisLabel = (label: string, maxChars = 11): string => {
+    const clean = String(label || '').trim();
+    if (clean.length <= maxChars) return clean;
+    return `${clean.slice(0, maxChars).trimEnd()}…`;
+  };
 
   return (
-    <div className="w-full select-none" role="img" aria-label={ariaLabel}>
+    <div className="w-full min-w-0 overflow-hidden select-none" role="img" aria-label={ariaLabel}>
       {/* Legend + Live Monospace Header Readout */}
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3 min-h-[20px]">
         <div className="flex flex-wrap items-center gap-4 text-[11.5px] font-medium">
@@ -613,8 +632,8 @@ export const GlassHatchedStackChart: React.FC<GlassHatchedStackChartProps> = ({
         )}
       </div>
 
-      {/* Y-Axis + Stacked Bars Plot Area */}
-      <div className="flex items-stretch gap-2.5">
+      {/* Y-Axis + Strictly Bounded Scrollable Stacked Bars + Aligned X-Axis Labels */}
+      <div className="flex items-start gap-2 w-full min-w-0">
         {/* Compact Single-Line Y-Axis */}
         <div
           className="flex flex-col justify-between text-right pr-0.5 py-1 shrink-0 w-9 font-['JetBrains_Mono'] text-[10.5px] tabular-nums text-slate-500 dark:text-slate-400"
@@ -627,122 +646,139 @@ export const GlassHatchedStackChart: React.FC<GlassHatchedStackChartProps> = ({
           ))}
         </div>
 
-        {/* Bar Plot Field */}
+        {/* Bounded Bar & X-Axis Field (Never Clips Off Right Edge) */}
         <div
-          className="relative flex-1 min-w-0 flex items-end justify-around gap-2 px-2 pb-0.5 pt-2"
-          style={{ height }}
+          className={`flex-1 min-w-0 ${isScrollable ? 'overflow-x-auto custom-scrollbar pb-1' : 'overflow-hidden'}`}
           onMouseLeave={() => setActiveIdx(null)}
         >
-          {/* Dashed Horizontal Gridlines */}
-          <div className="pointer-events-none absolute inset-0 flex flex-col justify-between py-1">
-            {yTicks.map((_, idx) => (
-              <div
-                key={idx}
-                className={
-                  idx === yTicks.length - 1
-                    ? 'w-full border-b border-slate-300/75 dark:border-white/[0.14]'
-                    : 'w-full border-b border-dashed border-slate-300/55 dark:border-white/[0.08]'
-                }
-              />
-            ))}
-          </div>
-
-          {/* Interactive Discipline Columns */}
-          {safeData.map((d, idx) => {
-            const total = d.available + d.issued;
-            const totalPct = yMax > 0 ? Math.min(100, (total / yMax) * 100) : 0;
-            const availRatio = total > 0 ? (d.available / total) * 100 : 0;
-            const issuedRatio = total > 0 ? (d.issued / total) * 100 : 0;
-            const isHighlighted = highlightedIdx === idx;
-            const isDimmed = highlightedIdx !== null && highlightedIdx !== idx;
-
-            return (
-              <button
-                key={`${d.label}-${idx}`}
-                type="button"
-                onMouseEnter={() => setActiveIdx(idx)}
-                onFocus={() => setActiveIdx(idx)}
-                onBlur={() => setActiveIdx((cur) => (cur === idx ? null : cur))}
-                onClick={() => setLockedIdx((cur) => (cur === idx ? null : idx))}
-                className={`relative z-10 flex-1 max-w-[104px] h-full flex flex-col items-center justify-end rounded-xl px-1.5 pt-2 pb-0 transition-all duration-150 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-purple-500/60 ${
-                  isHighlighted
-                    ? 'bg-slate-900/[0.045] dark:bg-white/[0.065]'
-                    : 'hover:bg-slate-900/[0.03] dark:hover:bg-white/[0.04]'
-                }`}
-                title={`${d.label}: ${d.available.toLocaleString()} on shelf, ${d.issued.toLocaleString()} issued`}
-              >
-                {/* Floating Total Pill Above Bar on Hover/Select */}
-                <span
-                  className={`font-['JetBrains_Mono'] text-[10px] font-bold tabular-nums mb-1.5 transition-all duration-150 whitespace-nowrap ${
-                    isHighlighted
-                      ? 'opacity-100 -translate-y-0.5 text-slate-900 dark:text-amber-300'
-                      : 'opacity-70 text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {formatCompactTick(total)}
-                </span>
-
-                {/* Animated Stacked Bar Body */}
-                <div
-                  className="ulm-stack-bar w-full max-w-[54px] rounded-t-[9px] overflow-hidden flex flex-col justify-end shadow-[0_6px_18px_rgba(16,185,129,0.20)] dark:shadow-[0_8px_22px_rgba(0,0,0,0.45)] transition-opacity duration-150"
-                  style={{
-                    height: `${total > 0 ? Math.max(6, totalPct) : 2}%`,
-                    animationDelay: `${idx * 42}ms`,
-                    opacity: isDimmed ? 0.48 : 1,
-                  }}
-                >
-                  {/* Upper Segment — Currently Issued (Diagonal Hatched Institutional Gold) */}
-                  {d.issued > 0 && (
-                    <div
-                      className="w-full shrink-0 border-b border-white/40 dark:border-black/25"
-                      style={{
-                        height: `${Math.max(8, issuedRatio)}%`,
-                        minHeight: '6px',
-                        background:
-                          'repeating-linear-gradient(138deg, #F59E0B 0 4px, rgba(255,255,255,0.45) 4px 6px)',
-                      }}
-                    />
-                  )}
-
-                  {/* Lower Segment — On Shelf Available (Rich Emerald) */}
-                  {d.available > 0 && (
-                    <div
-                      className="w-full flex-1 bg-gradient-to-t from-emerald-600 via-emerald-500 to-emerald-400"
-                      style={{
-                        height: `${availRatio}%`,
-                        minHeight: '4px',
-                      }}
-                    />
-                  )}
-
-                  {total === 0 && (
-                    <div className="w-full h-full bg-slate-300/60 dark:bg-white/10" />
-                  )}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Discipline X-Axis Labels */}
-      <div className="flex items-start pl-11 pt-2 px-2 justify-around gap-2">
-        {safeData.map((d, idx) => {
-          const isHighlighted = highlightedIdx === idx;
-          return (
-            <span
-              key={`lbl-${d.label}-${idx}`}
-              className={`flex-1 max-w-[104px] text-center text-[11px] font-medium truncate transition-colors ${
-                isHighlighted
-                  ? 'font-bold text-slate-900 dark:text-amber-300'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-              title={d.label}
+          <div
+            className={`relative px-2 pr-4 ${
+              isScrollable ? 'w-max min-w-full' : 'w-full'
+            }`}
+          >
+            {/* Dashed Horizontal Gridlines (Strictly Matched to Plot Height) */}
+            <div
+              className="pointer-events-none absolute inset-x-0 top-0 flex flex-col justify-between py-1"
+              style={{ height }}
             >
-              {d.label}
-            </span>
-          );
-        })}
+              {yTicks.map((_, idx) => (
+                <div
+                  key={idx}
+                  className={
+                    idx === yTicks.length - 1
+                      ? 'w-full border-b border-slate-300/75 dark:border-white/[0.14]'
+                      : 'w-full border-b border-dashed border-slate-300/55 dark:border-white/[0.08]'
+                  }
+                />
+              ))}
+            </div>
+
+            {/* Interactive Discipline Columns (Bar + Aligned Label Together) */}
+            <div
+              className={`relative z-10 flex items-end ${
+                isScrollable ? 'gap-2 justify-start' : 'gap-1.5 justify-between w-full'
+              }`}
+            >
+              {safeData.map((d, idx) => {
+                const total = d.available + d.issued;
+                const totalPct = yMax > 0 ? Math.min(100, (total / yMax) * 100) : 0;
+                const availRatio = total > 0 ? (d.available / total) * 100 : 0;
+                const issuedRatio = total > 0 ? (d.issued / total) * 100 : 0;
+                const isHighlighted = highlightedIdx === idx;
+                const isDimmed = highlightedIdx !== null && highlightedIdx !== idx;
+                const shortLabel = truncateAxisLabel(d.label, 11);
+
+                return (
+                  <div
+                    key={`${d.label}-${idx}`}
+                    className={`flex flex-col items-center ${
+                      isScrollable
+                        ? 'w-[70px] shrink-0'
+                        : 'flex-1 min-w-0 max-w-[96px]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onMouseEnter={() => setActiveIdx(idx)}
+                      onFocus={() => setActiveIdx(idx)}
+                      onBlur={() => setActiveIdx((cur) => (cur === idx ? null : cur))}
+                      onClick={() => setLockedIdx((cur) => (cur === idx ? null : idx))}
+                      className={`w-full flex flex-col items-center justify-end rounded-xl px-1 pt-2 pb-0.5 transition-all duration-150 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-purple-500/60 ${
+                        isHighlighted
+                          ? 'bg-slate-900/[0.045] dark:bg-white/[0.065]'
+                          : 'hover:bg-slate-900/[0.03] dark:hover:bg-white/[0.04]'
+                      }`}
+                      style={{ height }}
+                      title={`${d.label}: ${d.available.toLocaleString()} on shelf, ${d.issued.toLocaleString()} issued`}
+                      aria-label={`${d.label}: ${d.available.toLocaleString()} on shelf, ${d.issued.toLocaleString()} issued`}
+                    >
+                      {/* Floating Total Pill Above Bar on Hover/Select */}
+                      <span
+                        className={`ulm-kpi-label font-['JetBrains_Mono'] text-[10px] font-bold tabular-nums mb-1 transition-all duration-150 whitespace-nowrap ${
+                          isHighlighted
+                            ? 'opacity-100 -translate-y-0.5 text-slate-900 dark:text-amber-300'
+                            : 'opacity-70 text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {formatCompactTick(total)}
+                      </span>
+
+                      {/* Animated Stacked Bar Body */}
+                      <div
+                        className="ulm-stack-bar w-full max-w-[44px] rounded-t-[8px] overflow-hidden flex flex-col justify-end shadow-[0_6px_18px_rgba(16,185,129,0.20)] dark:shadow-[0_8px_22px_rgba(0,0,0,0.45)] transition-opacity duration-150"
+                        style={{
+                          height: `${total > 0 ? Math.max(6, totalPct) : 2}%`,
+                          animationDelay: `${idx * 42}ms`,
+                          opacity: isDimmed ? 0.48 : 1,
+                        }}
+                      >
+                        {/* Upper Segment — Currently Issued (Diagonal Hatched Institutional Gold) */}
+                        {d.issued > 0 && (
+                          <div
+                            className="w-full shrink-0 border-b border-white/40 dark:border-black/25"
+                            style={{
+                              height: `${Math.max(8, issuedRatio)}%`,
+                              minHeight: '6px',
+                              background:
+                                'repeating-linear-gradient(138deg, #F59E0B 0 4px, rgba(255,255,255,0.45) 4px 6px)',
+                            }}
+                          />
+                        )}
+
+                        {/* Lower Segment — On Shelf Available (Rich Emerald) */}
+                        {d.available > 0 && (
+                          <div
+                            className="w-full flex-1 bg-gradient-to-t from-emerald-600 via-emerald-500 to-emerald-400"
+                            style={{
+                              height: `${availRatio}%`,
+                              minHeight: '4px',
+                            }}
+                          />
+                        )}
+
+                        {total === 0 && (
+                          <div className="w-full h-full bg-slate-300/60 dark:bg-white/10" />
+                        )}
+                      </div>
+                    </button>
+
+                    {/* Truncated X-Axis Label Directly Under Bar (Full Name on Hover Tooltip) */}
+                    <span
+                      className={`ulm-kpi-label w-full text-center text-[10.5px] font-medium pt-2 truncate transition-colors ${
+                        isHighlighted
+                          ? 'font-bold text-slate-900 dark:text-amber-300'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                      title={d.label}
+                    >
+                      {shortLabel}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -826,7 +862,7 @@ export const GlassSweepDonutChart: React.FC<GlassSweepDonutChartProps> = ({
   // Build normalized pathLength=100 segments (zero cornerRadius glitches even at 100%)
   const segments = useMemo(() => {
     const hasMultiple = activeSlices.length > 1;
-    const gap = hasMultiple ? 0.9 : 0;
+    const gap = hasMultiple ? Math.min(0.9, Math.max(0.25, 14 / activeSlices.length)) : 0;
     let offset = 0;
 
     return activeSlices.map((s, idx) => {
@@ -857,7 +893,11 @@ export const GlassSweepDonutChart: React.FC<GlassSweepDonutChartProps> = ({
     : centerDefaultLabel;
   const centerValue = focusedSegment ? focusedSegment.value : total;
   const centerSubtitle = focusedSegment
-    ? `${Math.round(focusedSegment.pct)}% share`
+    ? `${
+        focusedSegment.pct >= 1
+          ? Math.round(focusedSegment.pct)
+          : Math.max(0.1, Number(focusedSegment.pct.toFixed(1)))
+      }% share`
     : centerUnit;
 
   return (
@@ -963,18 +1003,22 @@ export const GlassSweepDonutChart: React.FC<GlassSweepDonutChartProps> = ({
       </svg>
 
       {/* 100% Transparent Center Readout Overlay (Zero Dark Box / Zero Border / Smooth Pop-Fade) */}
-      <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center text-center bg-transparent border-0 shadow-none px-6">
+      <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center text-center bg-transparent border-0 shadow-none px-4">
         <div
           key={activeKey}
-          className="ulm-donut-center-pop flex flex-col items-center justify-center text-center max-w-[116px] bg-transparent border-0 shadow-none"
+          className="ulm-donut-center-pop flex flex-col items-center justify-center text-center max-w-[136px] bg-transparent border-0 shadow-none"
         >
-          <span className="text-[8.5px] font-bold uppercase tracking-[0.11em] text-slate-500 dark:text-slate-400 max-w-full truncate">
+          <span
+            className={`ulm-kpi-label text-[8.5px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 ${
+              focusedSegment ? 'max-w-full truncate' : 'whitespace-nowrap'
+            }`}
+          >
             {centerTitle}
           </span>
           <span className="font-['Space_Grotesk'] text-[20px] font-bold tabular-nums text-slate-900 dark:text-white leading-tight mt-0.5 whitespace-nowrap">
             <AnimatedCounter value={centerValue} />
           </span>
-          <span className="text-[10px] italic text-purple-700 dark:text-amber-300/90 leading-none mt-0.5 truncate max-w-full">
+          <span className="ulm-kpi-label text-[10px] italic text-purple-700 dark:text-amber-300/90 leading-none mt-0.5 truncate max-w-full">
             {centerSubtitle}
           </span>
         </div>

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback, useDeferredValue } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Library,
@@ -22,16 +22,27 @@ import {
   ChevronLeft,
   ChevronRight,
   Layers,
+  Compass,
+  Navigation,
+  Lock,
 } from 'lucide-react';
-import { Book, Almari } from '../types/library';
+import { Book, Almari, Transaction } from '../types/library';
 import { AlmariService } from '../services/almariService';
 import { LibraryStorage } from '../services/storage';
 import { persistManualBookShelfAssignments } from '../services/libraryStorageAndMigration';
+import { UnlimitedStorageDriver } from '../services/unlimitedStorageDriver';
 import { writeFileToRepoFolder } from '../services/desktopBridge';
 import { notifyGlassToast } from './ui/LiquidGlassToast';
+import { getCopyStatusMeta } from '../utils/circulationRules';
+import { getSanitizedShortCode, useInstitutionalIdentity } from '../utils/themeTransition';
+import { LibraryFloorMapPanel, LocatedBookInfo } from './almari/LibraryFloorMapPanel';
+import { Button } from './ui/cnippet-button';
 
 export interface AlmariViewProps {
   books: Book[];
+  transactions?: Transaction[];
+  initialLocateBookId?: string | null;
+  onConsumeLocateBookId?: () => void;
   onUpdateBooks?: (updatedBooks: Book[]) => void;
   onSelectBook?: (book: Book) => void;
   onOpenBook?: (book: Book) => void;
@@ -66,11 +77,14 @@ const isBookCheckedOut = (book: Book): boolean => {
 
 const getBookSearchKey = (b: Book): string => {
   if (b._searchKey) return b._searchKey;
-  return `${b.book_name || ''} ${b.author || ''} ${b.barcode || ''} ${b.accession_no || ''} ${b.isbn || ''} ${b.category || ''}`.toLowerCase();
+  return `${b.book_name || ''} ${b.author || ''} ${b.barcode || ''} ${b.accession_no || ''} ${b.dewey_call_number || ''} ${b.isbn || ''} ${b.category || ''}`.toLowerCase();
 };
 
 export const AlmariView: React.FC<AlmariViewProps> = ({
   books,
+  transactions,
+  initialLocateBookId,
+  onConsumeLocateBookId,
   onUpdateBooks,
   onSelectBook,
   onOpenBook,
@@ -107,6 +121,8 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
 
   // 4. Sync counter triggered when external views emit 'ulm-library-sync'
   const [syncRevision, setSyncRevision] = useState<number>(0);
+  const identity = useInstitutionalIdentity();
+  const shortCode = getSanitizedShortCode(identity);
 
   // 5. Persistent Shelf Capacities (1–200, keyed `${almari.id}::shelf-${shelfNo}`)
   const [shelfCapacities, setShelfCapacities] = useState<Record<string, number>>(() =>
@@ -150,35 +166,120 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     }
   }, [almaris, selectedAlmariId]);
 
+  // 5b. Disk-backed Live Shelf Hydration across ALL active Almaris via `almari_id` B-Tree Index (accurate at 300,000+ books)
+  const [diskAlmariBooks, setDiskAlmariBooks] = useState<Book[]>([]);
+
+  useEffect(() => {
+    if (almaris.length === 0) {
+      setDiskAlmariBooks([]);
+      return;
+    }
+    let cancelled = false;
+    const fetchOneAlmari = async (almariId: string, maxRows = 2000): Promise<Book[]> => {
+      const collected: Book[] = [];
+      let offset = 0;
+      while (collected.length < maxRows) {
+        const res = await UnlimitedStorageDriver.queryPage<Book>(
+          'books',
+          { almariId },
+          { offset, limit: maxRows - collected.length }
+        );
+        if (cancelled) return collected;
+        if (!res || !Array.isArray(res.rows) || res.rows.length === 0) break;
+        collected.push(...res.rows);
+        offset += res.rows.length;
+        if (!res.hasMore) break;
+      }
+      return collected;
+    };
+
+    const loadAllAlmariBooks = async () => {
+      try {
+        const lists = await Promise.all(
+          almaris.map((a) => fetchOneAlmari(a.id, 2000).catch(() => [] as Book[]))
+        );
+        if (cancelled) return;
+        const byId = new Map<string, Book>();
+        for (const list of lists) {
+          for (let i = 0; i < list.length; i++) {
+            const b = list[i];
+            const key = String(b.id || b.barcode || '').trim();
+            if (key) byId.set(key, b);
+          }
+        }
+        setDiskAlmariBooks(Array.from(byId.values()));
+      } catch {
+        // Keep existing shelf view on transient disk read error
+      }
+    };
+    void loadAllAlmariBooks();
+    return () => {
+      cancelled = true;
+    };
+  }, [almaris, selectedAlmariId, syncRevision]);
+
+  const mergedSourceBooks = useMemo(() => {
+    if (diskAlmariBooks.length === 0) return books;
+    const byId = new Map<string, Book>();
+    for (let i = 0; i < books.length; i++) {
+      const b = books[i];
+      const key = String(b.id || b.barcode || '').trim();
+      if (key) byId.set(key, b);
+    }
+    for (let i = 0; i < diskAlmariBooks.length; i++) {
+      const b = diskAlmariBooks[i];
+      const key = String(b.id || b.barcode || '').trim();
+      if (key) byId.set(key, b);
+    }
+    return Array.from(byId.values());
+  }, [books, diskAlmariBooks]);
+
   // 6. IMPLICIT STATE 3: Deterministic O(N) Reconciliation on load & every book/almari change
   const reconciledState = useMemo(() => {
     void syncRevision;
-    return AlmariService.reconcileAlmariPlacements(books, almaris, {
+    return AlmariService.reconcileAlmariPlacements(mergedSourceBooks, almaris, {
       persist: false,
       outOfBoundsMode: 'unassign',
     });
-  }, [books, almaris, syncRevision]);
+  }, [mergedSourceBooks, almaris, syncRevision]);
 
   const localBooks = reconciledState.books;
 
   // Persist initial reconciliation cleanups if orphaned or out-of-bounds books were healed on load
   const lastHealedSignatureRef = useRef<string>('');
   const shelfScrollRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const shelfRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const spineRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const spotlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
     const healedTotal = reconciledState.orphanedCount + reconciledState.outOfBoundsCount;
     if (healedTotal <= 0 || localBooks.length === 0) return;
     const sig = `${almaris.map((a) => `${a.id}:${a.shelf_count}`).join('|')}#${healedTotal}`;
     if (lastHealedSignatureRef.current === sig) return;
     lastHealedSignatureRef.current = sig;
-    LibraryStorage.saveBooks(localBooks);
-    if (onUpdateBooks) onUpdateBooks(localBooks);
+    let cancelled = false;
+    void UnlimitedStorageDriver.getStats()
+      .catch(() => null)
+      .then((stats) => {
+        if (cancelled) return;
+        const isLargeDiskDb = (stats?.totalBooks || 0) > 10000;
+        if (!isLargeDiskDb) {
+          LibraryStorage.saveBooks(localBooks);
+          if (onUpdateBooks) onUpdateBooks(localBooks);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [reconciledState.orphanedCount, reconciledState.outOfBoundsCount, localBooks, almaris, onUpdateBooks]);
 
-  // 7. Direct O(N) Placement Map (by almari+shelf, by almari, and unassigned queue)
+  // 7. Direct O(N) Placement Map with strict seenBookIds deduplication invariant
   const placementMap = useMemo(() => {
     const byAlmariShelf = new Map<string, Book[]>();
     const byAlmari = new Map<string, Book[]>();
     const unassigned: Book[] = [];
+    const seenBookIds = new Set<string>();
 
     const almariById = new Map<string, Almari>();
     const almariByCode = new Map<string, Almari>();
@@ -190,6 +291,14 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     for (let i = 0; i < localBooks.length; i++) {
       const book = localBooks[i];
       if (!book || book.is_active === false) continue;
+
+      const idKey = book.id ? String(book.id).trim() : '';
+      const bcKey = book.barcode ? String(book.barcode).trim() : '';
+      const dedupeKey = idKey || (bcKey ? `bc::${bcKey}` : '');
+      if (dedupeKey) {
+        if (seenBookIds.has(dedupeKey)) continue;
+        seenBookIds.add(dedupeKey);
+      }
 
       const matchedAlmari =
         (book.almari_id && almariById.get(book.almari_id)) ||
@@ -220,6 +329,81 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
 
     return { byAlmariShelf, byAlmari, unassigned };
   }, [localBooks, almaris]);
+
+  // 7B. Google-Maps-Style Indoor Book Locator & Floor Map State
+  const [locatorInput, setLocatorInput] = useState<string>('');
+  const deferredLocatorQuery = useDeferredValue(locatorInput.trim().toLowerCase());
+  const [isLocatorDropdownOpen, setIsLocatorDropdownOpen] = useState<boolean>(false);
+  const [isFloorMapOpen, setIsFloorMapOpen] = useState<boolean>(false);
+  const [locatedBookId, setLocatedBookId] = useState<string | null>(null);
+  const [spotlightBookId, setSpotlightBookId] = useState<string | null>(null);
+  const locatorContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Strict Single-Cupboard Relocate Confirmation Modal state (replaces any window.confirm)
+  const [pendingMoveConfirm, setPendingMoveConfirm] = useState<{
+    book: Book;
+    fromAlmariCode: string;
+    fromAlmariName: string;
+    fromShelfNo: number;
+    toAlmari: Almari;
+    toShelfNo: number;
+    closeAssignModalAfter?: boolean;
+  } | null>(null);
+
+  // Close locator dropdown on outside click
+  useEffect(() => {
+    if (!isLocatorDropdownOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (locatorContainerRef.current && !locatorContainerRef.current.contains(e.target as Node)) {
+        setIsLocatorDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [isLocatorDropdownOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (spotlightTimerRef.current) clearTimeout(spotlightTimerRef.current);
+    };
+  }, []);
+
+  // 50k-safe top-12 autocomplete matches for "Locate Book on Map"
+  const locatorMatches = useMemo(() => {
+    if (!deferredLocatorQuery) return [] as Array<{
+      book: Book;
+      almari: Almari | null;
+      shelfNo: number;
+    }>;
+
+    const almariById = new Map<string, Almari>();
+    const almariByCode = new Map<string, Almari>();
+    for (const a of almaris) {
+      almariById.set(a.id, a);
+      almariByCode.set(a.code.toUpperCase(), a);
+    }
+
+    const matches: Array<{ book: Book; almari: Almari | null; shelfNo: number }> = [];
+    for (let i = 0; i < localBooks.length; i++) {
+      const b = localBooks[i];
+      if (!b || b.is_active === false) continue;
+      if (getBookSearchKey(b).includes(deferredLocatorQuery)) {
+        const matchedAlm =
+          (b.almari_id && almariById.get(b.almari_id)) ||
+          (b.almari_code && almariByCode.get(b.almari_code.toUpperCase())) ||
+          null;
+        const sNo = matchedAlm ? Number(b.shelf_no) || 0 : 0;
+        const validShelf = matchedAlm && sNo >= 1 && sNo <= Math.max(1, matchedAlm.shelf_count || 5);
+        matches.push({
+          book: b,
+          almari: validShelf ? matchedAlm : null,
+          shelfNo: validShelf ? sNo : 0,
+        });
+        if (matches.length >= 12) break;
+      }
+    }
+    return matches;
+  }, [localBooks, almaris, deferredLocatorQuery]);
 
   // 8. O(1)-Indexed Cupboard Search (Zero O(N^2) scan on 50,000+ books!)
   const filteredAlmaris = useMemo(() => {
@@ -353,10 +537,20 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
 
   // Escape key dismissal for all portaled Almari modals
   useEffect(() => {
-    if (!isAddAlmariOpen && !isEditAlmariOpen && !almariToDelete && !quickMoveBook && !assignModalTarget) return;
+    if (
+      !isAddAlmariOpen &&
+      !isEditAlmariOpen &&
+      !almariToDelete &&
+      !quickMoveBook &&
+      !assignModalTarget &&
+      !pendingMoveConfirm
+    ) {
+      return;
+    }
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (assignModalTarget) setAssignModalTarget(null);
+      if (pendingMoveConfirm) setPendingMoveConfirm(null);
+      else if (assignModalTarget) setAssignModalTarget(null);
       else if (quickMoveBook) setQuickMoveBook(null);
       else if (almariToDelete) setAlmariToDelete(null);
       else if (isEditAlmariOpen) setIsEditAlmariOpen(false);
@@ -364,7 +558,14 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     };
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
-  }, [isAddAlmariOpen, isEditAlmariOpen, almariToDelete, quickMoveBook, assignModalTarget]);
+  }, [
+    isAddAlmariOpen,
+    isEditAlmariOpen,
+    almariToDelete,
+    quickMoveBook,
+    assignModalTarget,
+    pendingMoveConfirm,
+  ]);
 
   // Shared Add Almari modal opener (wired to both top-bar + Add Almari and sidebar + Add)
   const openAddAlmariModal = useCallback(() => {
@@ -376,13 +577,14 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     setIsAddAlmariOpen(true);
   }, []);
 
+  // Strictly default Assign-to-Shelf modal to Unassigned books only (prevents accidental duplicate selection)
   const openAssignShelfModal = useCallback((almari: Almari, shelfNo: number) => {
     clearHoverImmediately();
     setAssignSearchInput('');
     setDebouncedAssignQuery('');
-    setAssignOnlyUnassigned(placementMap.unassigned.length > 0);
+    setAssignOnlyUnassigned(true);
     setAssignModalTarget({ almari, shelfNo });
-  }, [clearHoverImmediately, placementMap.unassigned.length]);
+  }, [clearHoverImmediately]);
 
   const assignModalMatches = useMemo(() => {
     if (!assignModalTarget) return { items: [] as Book[], total: 0 };
@@ -483,69 +685,470 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     [localBooks]
   );
 
-  // Single Source of Truth Reassignment (IMPLICIT STATES 1, 2, 6)
+  // Resolve active LocatedBookInfo for Floor Map Panel & Turn-by-Turn Wayfinder
+  const locatedBookInfo = useMemo<LocatedBookInfo | null>(() => {
+    if (!locatedBookId) return null;
+    const target = localBooks.find(
+      (b) => b.id === locatedBookId || (b.barcode && b.barcode === locatedBookId)
+    );
+    if (!target) return null;
+
+    const matchedAlm =
+      (target.almari_id && almaris.find((a) => a.id === target.almari_id)) ||
+      (target.almari_code &&
+        almaris.find((a) => a.code.toUpperCase() === String(target.almari_code).toUpperCase())) ||
+      null;
+    const sNo = matchedAlm ? Number(target.shelf_no) || 0 : 0;
+    const validShelf =
+      matchedAlm && sNo >= 1 && sNo <= Math.max(1, Number(matchedAlm.shelf_count) || 5);
+
+    if (!validShelf || !matchedAlm) {
+      return {
+        book: target,
+        almari: null,
+        shelfNo: 0,
+        slotPosition: 0,
+        shelfTotalBooks: 0,
+        shelfCapacity: 0,
+      };
+    }
+
+    const shelfBooks = placementMap.byAlmariShelf.get(`${matchedAlm.id}::${sNo}`) || [];
+    const idx = shelfBooks.findIndex(
+      (b) => b.id === target.id || (b.barcode && b.barcode === target.barcode)
+    );
+    return {
+      book: target,
+      almari: matchedAlm,
+      shelfNo: sNo,
+      slotPosition: idx >= 0 ? idx + 1 : 1,
+      shelfTotalBooks: shelfBooks.length,
+      shelfCapacity: getShelfCapacity(matchedAlm, sNo),
+    };
+  }, [locatedBookId, localBooks, almaris, placementMap.byAlmariShelf, getShelfCapacity]);
+
+  // Active circulation loan for located book (shows "Issued to [Borrower]" on Location Card)
+  const activeLoanForLocated = useMemo<Transaction | null>(() => {
+    if (!locatedBookInfo?.book) return null;
+    const txList = transactions && transactions.length > 0 ? transactions : LibraryStorage.getTransactions();
+    const bId = locatedBookInfo.book.id;
+    return (
+      txList.find((t) => t.book_id === bId && String(t.status || '').toUpperCase() !== 'RETURNED') ||
+      null
+    );
+  }, [locatedBookInfo, transactions]);
+
+  // Trigger smooth vertical shelf scroll + horizontal spine center scroll + 5s pulsing beacon spotlight
+  const jumpToShelfAndSpotlight = useCallback(
+    (info: LocatedBookInfo) => {
+      if (!info.almari || info.shelfNo < 1) return;
+      const targetAlmariId = info.almari.id;
+      const targetShelfNo = info.shelfNo;
+      const bookKey = info.book.id || info.book.barcode;
+
+      handleSelectAlmari(targetAlmariId);
+      setSpotlightBookId(bookKey);
+
+      if (spotlightTimerRef.current) clearTimeout(spotlightTimerRef.current);
+      spotlightTimerRef.current = setTimeout(() => {
+        setSpotlightBookId(null);
+        spotlightTimerRef.current = null;
+      }, 5500);
+
+      // Wait one paint frame for cupboard switch to render shelves before scrolling
+      window.setTimeout(() => {
+        const rowEl = shelfRowRefs.current[`${targetAlmariId}-row-${targetShelfNo}`];
+        if (rowEl) {
+          rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        const spineEl = spineRefs.current[bookKey];
+        const shelfContainer = shelfScrollRefs.current[`${targetAlmariId}-shelf-${targetShelfNo}`];
+        if (spineEl && shelfContainer) {
+          const targetScrollLeft =
+            spineEl.offsetLeft - shelfContainer.clientWidth / 2 + spineEl.clientWidth / 2;
+          shelfContainer.scrollTo({
+            left: Math.max(0, targetScrollLeft),
+            behavior: 'smooth',
+          });
+        } else if (spineEl) {
+          spineEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+        }
+      }, 90);
+    },
+    [handleSelectAlmari]
+  );
+
+  // Locate a book from top search bar or cross-tab click
+  const handleLocateBookOnMap = useCallback(
+    (book: Book, autoJump = true) => {
+      const bKey = book.id || book.barcode;
+      setLocatedBookId(bKey);
+      setLocatorInput(book.book_name);
+      setIsLocatorDropdownOpen(false);
+      setIsFloorMapOpen(true);
+
+      const matchedAlm =
+        (book.almari_id && almaris.find((a) => a.id === book.almari_id)) ||
+        (book.almari_code &&
+          almaris.find((a) => a.code.toUpperCase() === String(book.almari_code).toUpperCase())) ||
+        null;
+      const sNo = matchedAlm ? Number(book.shelf_no) || 0 : 0;
+      const validShelf =
+        matchedAlm && sNo >= 1 && sNo <= Math.max(1, Number(matchedAlm.shelf_count) || 5);
+
+      if (validShelf && matchedAlm) {
+        handleSelectAlmari(matchedAlm.id);
+        if (autoJump) {
+          const shelfBooks = placementMap.byAlmariShelf.get(`${matchedAlm.id}::${sNo}`) || [];
+          const idx = shelfBooks.findIndex((b) => (b.id || b.barcode) === bKey);
+          jumpToShelfAndSpotlight({
+            book,
+            almari: matchedAlm,
+            shelfNo: sNo,
+            slotPosition: idx >= 0 ? idx + 1 : 1,
+            shelfTotalBooks: shelfBooks.length,
+            shelfCapacity: getShelfCapacity(matchedAlm, sNo),
+          });
+        }
+      }
+    },
+    [almaris, handleSelectAlmari, placementMap.byAlmariShelf, getShelfCapacity, jumpToShelfAndSpotlight]
+  );
+
+  const handleClearLocatedPin = useCallback(() => {
+    setLocatedBookId(null);
+    setSpotlightBookId(null);
+    setLocatorInput('');
+    if (spotlightTimerRef.current) {
+      clearTimeout(spotlightTimerRef.current);
+      spotlightTimerRef.current = null;
+    }
+  }, []);
+
+  // Cross-tab integration: auto-trigger Book Location Finder when navigating from Catalog / Book Details
+  const lastConsumedInitialLocateRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialLocateBookId) {
+      lastConsumedInitialLocateRef.current = null;
+      return;
+    }
+    if (lastConsumedInitialLocateRef.current === initialLocateBookId) return;
+    const match = localBooks.find(
+      (b) => b.id === initialLocateBookId || b.barcode === initialLocateBookId
+    );
+    if (match) {
+      lastConsumedInitialLocateRef.current = initialLocateBookId;
+      handleLocateBookOnMap(match, true);
+      if (onConsumeLocateBookId) onConsumeLocateBookId();
+    }
+  }, [initialLocateBookId, localBooks, handleLocateBookOnMap, onConsumeLocateBookId]);
+
+  // Single Source of Truth Reassignment with Strict Uniqueness Guard + Automatic Next-Shelf / Next-Almari Spillover
   const executeAssignBook = useCallback(
-    (bookOrId: Book | string, targetAlmari: Almari, targetShelf: number) => {
+    async (
+      bookOrId: Book | string,
+      targetAlmari: Almari,
+      targetShelf: number,
+      options?: { allowMove?: boolean; closeAssignModalAfter?: boolean }
+    ) => {
       const targetBook =
         typeof bookOrId === 'string' ? findExactBookByDragKey(bookOrId) : bookOrId;
       if (!targetBook || !targetAlmari) return;
 
       const maxShelves = Math.max(1, targetAlmari.shelf_count || 5);
-      const clampedShelf = Math.max(1, Math.min(maxShelves, Math.round(Number(targetShelf) || 1)));
+      const requestedShelfNo = Math.max(1, Math.min(maxShelves, Math.round(Number(targetShelf) || 1)));
+      const bookId = targetBook.id ? String(targetBook.id).trim() : '';
+      const bookBarcode = targetBook.barcode ? String(targetBook.barcode).trim() : '';
 
-      const isAlreadySameSlot =
-        targetBook.almari_id === targetAlmari.id && Number(targetBook.shelf_no) === clampedShelf;
-      if (isAlreadySameSlot) return;
-
-      const currentShelfBooks =
-        placementMap.byAlmariShelf.get(`${targetAlmari.id}::${clampedShelf}`) || [];
-      const capacity = getShelfCapacity(targetAlmari, clampedShelf);
-      const isOverCapacity = currentShelfBooks.length >= capacity;
-
-      if (isOverCapacity) {
-        const warnText = `Capacity Alert: ${targetAlmari.code} • Shelf ${clampedShelf} is at full capacity (${currentShelfBooks.length}/${capacity} vols). "${targetBook.book_name}" was placed — consider increasing Shelf Max or moving to an open shelf.`;
-        setCapacityWarningBanner(warnText);
-        notifyGlassToast({
-          type: 'warning',
-          title: 'Shelf At Full Capacity',
-          message: `"${targetBook.book_name}" placed on ${targetAlmari.code} Shelf ${clampedShelf} (${currentShelfBooks.length + 1}/${capacity} vols).`,
-          meta: `${targetAlmari.code} · Shelf ${clampedShelf}`,
-        });
-      } else {
-        setCapacityWarningBanner(null);
+      // 1. Check strict single-cupboard uniqueness BEFORE spillover so dropping onto own shelf reports cleanly
+      const masterPlacements = AlmariService.getMasterPlacements();
+      const existing = AlmariService.resolveExistingBookPlacement(
+        targetBook,
+        almaris,
+        masterPlacements
+      );
+      if (existing) {
+        if (existing.almari.id === targetAlmari.id && existing.shelfNo === requestedShelfNo) {
+          notifyGlassToast({
+            type: 'info',
+            title: 'Already on This Shelf',
+            message: `"${targetBook.book_name}" is already placed in ${existing.almari.code} · Shelf ${existing.shelfNo}.`,
+            meta: `${targetAlmari.code} · Shelf ${requestedShelfNo}`,
+          });
+          return;
+        }
+        if (!options?.allowMove) {
+          setPendingMoveConfirm({
+            book: targetBook,
+            fromAlmariCode: existing.almari.code,
+            fromAlmariName: existing.almari.name_en,
+            fromShelfNo: existing.shelfNo,
+            toAlmari: targetAlmari,
+            toShelfNo: requestedShelfNo,
+            closeAssignModalAfter: options?.closeAssignModalAfter,
+          });
+          return;
+        }
       }
 
-      const res = AlmariService.assignBookPlacement(
-        targetBook,
-        targetAlmari.id,
-        clampedShelf,
-        localBooks
-      );
-      if (!res.success || !res.updatedBook) return;
+      // Helper: Live count on a shelf excluding the moving book itself
+      const getShelfCountExcludingBook = (almariId: string, shelfNo: number): number => {
+        const list = placementMap.byAlmariShelf.get(`${almariId}::${shelfNo}`) || [];
+        let count = 0;
+        for (let i = 0; i < list.length; i++) {
+          const b = list[i];
+          const bId = b.id ? String(b.id).trim() : '';
+          const bBc = b.barcode ? String(b.barcode).trim() : '';
+          if ((bookId && bId === bookId) || (!bookId && bookBarcode && bBc === bookBarcode)) {
+            continue;
+          }
+          count++;
+        }
+        return count;
+      };
+
+      // 2. Check requested shelf capacity & automatically spill over if FULL
+      const requestedShelfUsed = getShelfCountExcludingBook(targetAlmari.id, requestedShelfNo);
+      const requestedShelfCap = getShelfCapacity(targetAlmari, requestedShelfNo);
+
+      let finalAlmari: Almari = targetAlmari;
+      let finalShelfNo = requestedShelfNo;
+      let spilloverType: 'none' | 'same_almari' | 'next_almari' = 'none';
+
+      if (requestedShelfUsed >= requestedShelfCap) {
+        // Search targetAlmari: requestedShelfNo + 1 .. maxShelves, then 1 .. requestedShelfNo - 1
+        let foundOpen = false;
+        const sameAlmariOrder: number[] = [];
+        for (let s = requestedShelfNo + 1; s <= maxShelves; s++) sameAlmariOrder.push(s);
+        for (let s = 1; s < requestedShelfNo; s++) sameAlmariOrder.push(s);
+
+        for (const s of sameAlmariOrder) {
+          const used = getShelfCountExcludingBook(targetAlmari.id, s);
+          const cap = getShelfCapacity(targetAlmari, s);
+          if (used < cap) {
+            finalAlmari = targetAlmari;
+            finalShelfNo = s;
+            spilloverType = 'same_almari';
+            foundOpen = true;
+            break;
+          }
+        }
+
+        // If every shelf in targetAlmari is full, search all other active Almaris
+        if (!foundOpen) {
+          const activeAlmaris = almaris.filter((a) => a.is_active !== false);
+          const targetIdx = activeAlmaris.findIndex((a) => a.id === targetAlmari.id);
+          const otherAlmaris = [
+            ...activeAlmaris.slice(targetIdx + 1),
+            ...activeAlmaris.slice(0, Math.max(0, targetIdx)),
+          ].filter((a) => a.id !== targetAlmari.id);
+
+          for (const otherAlm of otherAlmaris) {
+            const otherMaxShelves = Math.max(1, Number(otherAlm.shelf_count) || 5);
+            for (let s = 1; s <= otherMaxShelves; s++) {
+              const used = getShelfCountExcludingBook(otherAlm.id, s);
+              const cap = getShelfCapacity(otherAlm, s);
+              if (used < cap) {
+                finalAlmari = otherAlm;
+                finalShelfNo = s;
+                spilloverType = 'next_almari';
+                foundOpen = true;
+                break;
+              }
+            }
+            if (foundOpen) break;
+          }
+        }
+
+        // Every shelf in every Almari is 100% full — block with clear warning toast
+        if (!foundOpen) {
+          const fullMsg = 'All cupboards are full — create a new Almari cupboard to place more books.';
+          setCapacityWarningBanner(fullMsg);
+          notifyGlassToast({
+            type: 'warning',
+            title: 'All Cupboards Full',
+            message: fullMsg,
+          });
+          return;
+        }
+      }
+
+      const finalShelfUsedBefore = getShelfCountExcludingBook(finalAlmari.id, finalShelfNo);
+      const finalShelfCap = getShelfCapacity(finalAlmari, finalShelfNo);
+      const finalShelfUsedAfter = finalShelfUsedBefore + 1;
+      const nowIso = new Date().toISOString();
+
+      const updatedBook: Book = {
+        ...targetBook,
+        almari_id: finalAlmari.id,
+        almari_code: finalAlmari.code,
+        almari_name: finalAlmari.name_en,
+        cupboard: finalAlmari.code,
+        shelf_no: finalShelfNo,
+        shelf: `${finalAlmari.code} · Shelf ${finalShelfNo}`,
+        row: `Shelf ${finalShelfNo}`,
+        section: finalAlmari.name_en,
+        placement_locked: true,
+        location_source: 'manual',
+        updated_at: nowIso,
+      };
+
+      // 3. Atomically update master placements + move history
+      const nextPlacements = { ...masterPlacements };
+      if (bookId && bookId in nextPlacements) delete nextPlacements[bookId];
+      if (bookBarcode && bookBarcode in nextPlacements) delete nextPlacements[bookBarcode];
+
+      const placementEntry = {
+        almari_id: finalAlmari.id,
+        almari_code: finalAlmari.code,
+        almari_name: finalAlmari.name_en,
+        shelf_no: finalShelfNo,
+        placement_locked: true,
+        updated_at: nowIso,
+      };
+      if (bookId) nextPlacements[bookId] = placementEntry;
+      if (bookBarcode) nextPlacements[bookBarcode] = placementEntry;
+
+      AlmariService.saveMasterPlacements(nextPlacements);
+      AlmariService.recordMove({
+        book_id: bookId || bookBarcode,
+        from: existing ? `${existing.almari.code}, Shelf ${existing.shelfNo}` : 'Unassigned',
+        to: `${finalAlmari.code}, Shelf ${finalShelfNo}`,
+        reason:
+          spilloverType !== 'none'
+            ? 'Automatic shelf overflow placement'
+            : existing
+            ? 'Relocated between shelves/cupboards'
+            : 'Manual shelf placement',
+      });
+
+      // 4. Persist directly to UnlimitedStorageDriver (books + placements) for 300K+ disk persistence
+      try {
+        await Promise.all([
+          UnlimitedStorageDriver.upsertBatch('books', [
+            updatedBook as unknown as Record<string, unknown>,
+          ]),
+          UnlimitedStorageDriver.upsertBatch('placements', [
+            {
+              book_id: updatedBook.id,
+              barcode: updatedBook.barcode || '',
+              almari_id: finalAlmari.id,
+              almari_code: finalAlmari.code,
+              almari_name: finalAlmari.name_en,
+              shelf_no: finalShelfNo,
+              placement_locked: true,
+              updated_at: nowIso,
+            },
+          ]),
+        ]);
+      } catch (err) {
+        console.warn('[AlmariView] UnlimitedStorageDriver single placement upsert warning:', err);
+      }
 
       try {
-        persistManualBookShelfAssignments([res.updatedBook]);
+        persistManualBookShelfAssignments([updatedBook]);
       } catch {}
 
-      if (!isOverCapacity) {
+      // 5. Update legacy LibraryStorage ONLY for small catalogs (<= 10,000 books) so 300K DB is never clobbered
+      const stats = await UnlimitedStorageDriver.getStats().catch(() => null);
+      const isLargeDiskDb = (stats?.totalBooks || 0) > 10000;
+      const updatedLocalBooks = localBooks.map((b) => {
+        const bId = b.id ? String(b.id).trim() : '';
+        const bBc = b.barcode ? String(b.barcode).trim() : '';
+        const isMatch = bookId ? bId === bookId : bookBarcode !== '' && bBc === bookBarcode;
+        return isMatch ? updatedBook : b;
+      });
+      if (!isLargeDiskDb && localBooks.length <= 10000) {
+        LibraryStorage.saveBooks(updatedLocalBooks);
+        LibraryStorage.syncBookWithStorageEngine(updatedBook);
+      }
+
+      // Immediately reflect in local diskAlmariBooks state so shelf renders without flicker
+      setDiskAlmariBooks((prev) => {
+        const next = prev.filter((b) => String(b.id || b.barcode || '').trim() !== (bookId || bookBarcode));
+        next.push(updatedBook);
+        return next;
+      });
+
+      window.dispatchEvent(new CustomEvent('ulm-almari-capacity-sync'));
+      window.dispatchEvent(
+        new CustomEvent('ulm-library-sync', { detail: { reason: 'almari_single_assign' } })
+      );
+
+      setCapacityWarningBanner(null);
+
+      // 6. Switch/highlight spillover shelf and show clear Frosted Glass toast
+      if (spilloverType === 'same_almari') {
         notifyGlassToast({
           type: 'info',
-          title: 'Shelf Location Updated',
-          message: `Moved "${targetBook.book_name}" to ${targetAlmari.code} · Shelf ${clampedShelf}.`,
+          title: 'Auto-Spilled to Open Shelf',
+          message: `Shelf ${requestedShelfNo} is full (${requestedShelfUsed}/${requestedShelfCap}) — automatically added to Shelf ${finalShelfNo} (${finalShelfUsedAfter}/${finalShelfCap}).`,
+          meta: `${finalAlmari.code} · Shelf ${finalShelfNo}`,
+        });
+        jumpToShelfAndSpotlight({
+          book: updatedBook,
+          almari: finalAlmari,
+          shelfNo: finalShelfNo,
+          slotPosition: finalShelfUsedAfter,
+          shelfTotalBooks: finalShelfUsedAfter,
+          shelfCapacity: finalShelfCap,
+        });
+      } else if (spilloverType === 'next_almari') {
+        notifyGlassToast({
+          type: 'info',
+          title: 'Auto-Spilled to Next Almari',
+          message: `Almari ${targetAlmari.code} is full — automatically added to ${finalAlmari.code} · Shelf ${finalShelfNo}.`,
+          meta: `${finalAlmari.code} · Shelf ${finalShelfNo} (${finalShelfUsedAfter}/${finalShelfCap})`,
+        });
+        jumpToShelfAndSpotlight({
+          book: updatedBook,
+          almari: finalAlmari,
+          shelfNo: finalShelfNo,
+          slotPosition: finalShelfUsedAfter,
+          shelfTotalBooks: finalShelfUsedAfter,
+          shelfCapacity: finalShelfCap,
+        });
+      } else {
+        notifyGlassToast({
+          type: 'info',
+          title: existing ? 'Volume Relocated' : 'Shelf Location Updated',
+          message: existing
+            ? `Moved "${targetBook.book_name}" from ${existing.almari.code} · Shelf ${existing.shelfNo} → ${finalAlmari.code} · Shelf ${finalShelfNo} (removed from previous cupboard).`
+            : `Placed "${targetBook.book_name}" in ${finalAlmari.code} · Shelf ${finalShelfNo}.`,
           meta: `Acc #${targetBook.accession_no || targetBook.barcode || targetBook.id}`,
         });
       }
 
-      if (onUpdateBooks) onUpdateBooks(res.updatedBooks);
-      if (onCatalogBooksUpdated) onCatalogBooksUpdated(res.updatedBooks, res.message);
+      if (options?.closeAssignModalAfter) {
+        setAssignModalTarget(null);
+      }
+
+      if (!isLargeDiskDb) {
+        if (onUpdateBooks) onUpdateBooks(updatedLocalBooks);
+        if (onCatalogBooksUpdated) {
+          onCatalogBooksUpdated(
+            updatedLocalBooks,
+            `Placed "${targetBook.book_name}" in ${finalAlmari.code} · Shelf ${finalShelfNo}`
+          );
+        }
+      }
       setSyncRevision((r) => r + 1);
     },
-    [findExactBookByDragKey, placementMap.byAlmariShelf, getShelfCapacity, localBooks, onUpdateBooks, onCatalogBooksUpdated]
+    [
+      findExactBookByDragKey,
+      almaris,
+      placementMap.byAlmariShelf,
+      getShelfCapacity,
+      localBooks,
+      jumpToShelfAndSpotlight,
+      onUpdateBooks,
+      onCatalogBooksUpdated,
+    ]
   );
 
-  // Single Source of Truth Unassignment (IMPLICIT STATES 1, 2, 5)
+  // Single Source of Truth Unassignment (IMPLICIT STATES 1, 2, 5 + 300K disk persistence)
   const executeUnassignBook = useCallback(
-    (bookOrId: Book | string) => {
+    async (bookOrId: Book | string) => {
       const targetBook =
         typeof bookOrId === 'string' ? findExactBookByDragKey(bookOrId) : bookOrId;
       if (!targetBook) return;
@@ -553,8 +1156,59 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
         return; // Already unassigned
       }
 
-      const res = AlmariService.unassignBookPlacement(targetBook, localBooks);
-      if (!res.success) return;
+      const bookId = targetBook.id ? String(targetBook.id).trim() : '';
+      const bookBarcode = targetBook.barcode ? String(targetBook.barcode).trim() : '';
+      const nowIso = new Date().toISOString();
+
+      const nextPlacements = { ...AlmariService.getMasterPlacements() };
+      if (bookId && bookId in nextPlacements) delete nextPlacements[bookId];
+      if (bookBarcode && bookBarcode in nextPlacements) delete nextPlacements[bookBarcode];
+      AlmariService.saveMasterPlacements(nextPlacements);
+
+      const clearedBook: Book = {
+        ...targetBook,
+        almari_id: null,
+        almari_code: null,
+        almari_name: null,
+        cupboard: '',
+        shelf_no: null,
+        shelf: '',
+        row: '',
+        placement_locked: false,
+        updated_at: nowIso,
+      };
+
+      try {
+        await Promise.all([
+          UnlimitedStorageDriver.upsertBatch('books', [
+            clearedBook as unknown as Record<string, unknown>,
+          ]),
+          bookId ? UnlimitedStorageDriver.deleteByIds('placements', [bookId]) : Promise.resolve({ deleted: 0 }),
+        ]);
+      } catch (err) {
+        console.warn('[AlmariView] UnlimitedStorageDriver unassign warning:', err);
+      }
+
+      const stats = await UnlimitedStorageDriver.getStats().catch(() => null);
+      const isLargeDiskDb = (stats?.totalBooks || 0) > 10000;
+      const updatedLocalBooks = localBooks.map((b) => {
+        const bId = b.id ? String(b.id).trim() : '';
+        const bBc = b.barcode ? String(b.barcode).trim() : '';
+        const isMatch = bookId ? bId === bookId : bookBarcode !== '' && bBc === bookBarcode;
+        return isMatch ? clearedBook : b;
+      });
+      if (!isLargeDiskDb && localBooks.length <= 10000) {
+        LibraryStorage.saveBooks(updatedLocalBooks);
+      }
+
+      setDiskAlmariBooks((prev) =>
+        prev.filter((b) => String(b.id || b.barcode || '').trim() !== (bookId || bookBarcode))
+      );
+
+      window.dispatchEvent(new CustomEvent('ulm-almari-capacity-sync'));
+      window.dispatchEvent(
+        new CustomEvent('ulm-library-sync', { detail: { reason: 'almari_unassign' } })
+      );
 
       setCapacityWarningBanner(null);
       notifyGlassToast({
@@ -564,8 +1218,12 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
         meta: `Acc #${targetBook.accession_no || targetBook.barcode || targetBook.id}`,
       });
 
-      if (onUpdateBooks) onUpdateBooks(res.updatedBooks);
-      if (onCatalogBooksUpdated) onCatalogBooksUpdated(res.updatedBooks, res.message);
+      if (!isLargeDiskDb) {
+        if (onUpdateBooks) onUpdateBooks(updatedLocalBooks);
+        if (onCatalogBooksUpdated) {
+          onCatalogBooksUpdated(updatedLocalBooks, `Unassigned "${targetBook.book_name}"`);
+        }
+      }
       setSyncRevision((r) => r + 1);
     },
     [findExactBookByDragKey, localBooks, onUpdateBooks, onCatalogBooksUpdated]
@@ -626,7 +1284,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     const bookKey = e.dataTransfer.getData('text/plain') || draggedBookIdRef.current;
     clearAllDragStates();
     if (bookKey && selectedAlmari) {
-      executeAssignBook(bookKey, selectedAlmari, targetShelfNo);
+      executeAssignBook(bookKey, selectedAlmari, targetShelfNo, { allowMove: true });
     }
   };
 
@@ -651,7 +1309,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     clearAllDragStates();
     if (bookKey && targetAlmari) {
       const openShelf = findFirstOpenShelf(targetAlmari);
-      executeAssignBook(bookKey, targetAlmari, openShelf);
+      executeAssignBook(bookKey, targetAlmari, openShelf, { allowMove: true });
     }
   };
 
@@ -716,7 +1374,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
     if (!quickMoveBook || !quickMoveAlmariId) return;
     const targetAlm = almaris.find((a) => a.id === quickMoveAlmariId);
     if (!targetAlm) return;
-    executeAssignBook(quickMoveBook, targetAlm, quickMoveShelfNo);
+    executeAssignBook(quickMoveBook, targetAlm, quickMoveShelfNo, { allowMove: true });
     setQuickMoveBook(null);
   };
 
@@ -964,8 +1622,8 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
       {/* 1. Top Toolbar Banner (Frosted Crystal Liquid-Glass + Live Header Sync) */}
       <div className="ulm-preserve-glass p-4 rounded-[22px] bg-gradient-to-br from-white/60 via-white/40 to-white/25 dark:from-white/[0.08] dark:via-white/[0.035] dark:to-white/[0.015] backdrop-blur-2xl backdrop-saturate-[180%] border border-white/70 dark:border-white/[0.15] shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.6),0_10px_28px_rgba(15,23,42,0.07)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_10px_28px_rgba(0,0,0,0.2)] flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#541A72] to-[#3B1054] border border-[#FFD147]/50 flex items-center justify-center text-[#FFD147] shadow-sm shrink-0">
-            <Library className="w-5 h-5" />
+          <div className="w-10 h-10 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+            <Library className="w-5 h-5" strokeWidth={2} />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
@@ -984,17 +1642,190 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button
             type="button"
-            onClick={openAddAlmariModal}
-            className="ulm-btn-tactile h-9 px-4 rounded-xl text-xs font-extrabold bg-gradient-to-r from-[#541A72] to-[#B4690E] !text-white border border-[#FFD147]/50 shadow-xs hover:brightness-110 cursor-pointer flex items-center gap-1.5"
+            variant={isFloorMapOpen ? 'default' : 'light-white'}
+            size="sm"
+            onClick={() => setIsFloorMapOpen((prev) => !prev)}
           >
-            <Plus className="w-3.5 h-3.5 !text-white" />
-            <span className="!text-white">Add Almari</span>
-          </button>
+            <Compass className="w-3.5 h-3.5" strokeWidth={2} />
+            <span>{isFloorMapOpen ? 'Hide Floor Map' : 'Floor Map View'}</span>
+          </Button>
+
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            onClick={openAddAlmariModal}
+          >
+            <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+            <span>Add Almari</span>
+          </Button>
         </div>
       </div>
+
+      {/* 1B. Instant 50k-Safe Google-Maps-Style "Locate Book on Map" Search Bar */}
+      <div
+        ref={locatorContainerRef}
+        className="relative z-40 ulm-preserve-glass p-3 rounded-[20px] bg-gradient-to-r from-white/72 via-white/55 to-white/45 dark:from-[#1B1030]/85 dark:via-[#150C26]/80 dark:to-[#110820]/80 backdrop-blur-2xl backdrop-saturate-[180%] border border-white/80 dark:border-[#C8963E]/35 shadow-[inset_1px_1px_2px_rgba(255,255,255,0.7),0_10px_28px_rgba(15,23,42,0.06)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.18),0_10px_30px_rgba(0,0,0,0.28)]"
+      >
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-[#C8963E]/40 flex items-center justify-center text-[#8A4B00] dark:text-[#FFD147]">
+              <Navigation className="w-4 h-4" />
+            </div>
+            <div className="hidden md:block">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-800 dark:text-[#FFD147] block leading-tight">
+                Locate Book on Map
+              </span>
+              <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                Pinpoint Almari, Shelf &amp; Slot
+              </span>
+            </div>
+          </div>
+
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#C8963E] dark:text-[#FFD147] pointer-events-none" />
+            <input
+              type="text"
+              value={locatorInput}
+              onFocus={() => setIsLocatorDropdownOpen(true)}
+              onChange={(e) => {
+                setLocatorInput(e.target.value);
+                setIsLocatorDropdownOpen(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setIsLocatorDropdownOpen(false);
+                if (e.key === 'Enter' && locatorMatches.length > 0) {
+                  e.preventDefault();
+                  handleLocateBookOnMap(locatorMatches[0].book, true);
+                }
+              }}
+              placeholder="Search by title, author, barcode, accession, or call no. to pinpoint shelf..."
+              style={{ paddingLeft: '2.5rem', paddingRight: '2.25rem' }}
+              className="w-full h-10 rounded-xl text-xs font-medium bg-white/85 dark:bg-black/40 border border-slate-300/80 dark:border-white/15 text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#C8963E] focus:ring-2 focus:ring-[#C8963E]/25 transition-all"
+            />
+            {(locatorInput || locatedBookId) && (
+              <button
+                type="button"
+                onClick={handleClearLocatedPin}
+                aria-label="Clear locator search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+
+            {/* Instant Top-12 Autocomplete Dropdown */}
+            {isLocatorDropdownOpen && deferredLocatorQuery.length > 0 && (
+              <div className="absolute left-0 right-0 top-[calc(100%+8px)] z-[80] rounded-2xl bg-white/[0.98] dark:bg-[#170E2C]/[0.98] backdrop-blur-2xl border border-slate-300/90 dark:border-[#C8963E]/50 shadow-[0_22px_55px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_64px_rgba(0,0,0,0.82)] overflow-hidden">
+                <div className="px-3.5 py-2 border-b border-slate-200/80 dark:border-white/10 flex items-center justify-between text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                  <span>
+                    Top {locatorMatches.length} instant match{locatorMatches.length === 1 ? '' : 'es'}
+                  </span>
+                  <span>Click any volume to pin on Floor Map</span>
+                </div>
+
+                {locatorMatches.length === 0 ? (
+                  <div className="px-4 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    No catalog volumes matching &quot;{locatorInput}&quot;
+                  </div>
+                ) : (
+                  <div className="max-h-[340px] overflow-y-auto divide-y divide-slate-200/60 dark:divide-white/[0.06]">
+                    {locatorMatches.map(({ book, almari, shelfNo }) => {
+                      const copyMeta = getCopyStatusMeta(book.copy_status);
+                      const checkedOut = isBookCheckedOut(book);
+                      const isRef = book.copy_status === 'REFERENCE_ONLY';
+
+                      return (
+                        <div
+                          key={book.id || book.barcode}
+                          onClick={() => handleLocateBookOnMap(book, true)}
+                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-[#541A72]/[0.07] dark:hover:bg-white/[0.07] cursor-pointer transition-colors"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate max-w-[340px]">
+                                {book.book_name}
+                              </p>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-extrabold border shrink-0 ${
+                                  isRef
+                                    ? 'bg-purple-500/15 text-purple-800 dark:text-purple-200 border-purple-500/35'
+                                    : checkedOut
+                                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40'
+                                      : 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/35'
+                                }`}
+                              >
+                                {isRef ? copyMeta.shortLabel : checkedOut ? 'ISSUED' : 'IN STACK'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {book.author || 'Unknown Author'} ·{' '}
+                              <span className="font-mono font-bold text-[#8A4B00] dark:text-[#FFD147]">
+                                #{book.barcode || book.accession_no || book.id}
+                              </span>
+                              {book.dewey_call_number ? ` · ${book.dewey_call_number}` : ''}
+                            </p>
+                          </div>
+
+                          <div className="shrink-0 flex items-center gap-1.5">
+                            {almari && shelfNo >= 1 ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-mono font-extrabold bg-[#541A72]/12 dark:bg-[#FFD147]/15 text-[#541A72] dark:text-[#FFD147] border border-[#541A72]/25 dark:border-[#FFD147]/40">
+                                <MapPin className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {almari.code} · Shelf {shelfNo}
+                                </span>
+                              </span>
+                            ) : (
+                              <>
+                                <span className="px-2 py-1 rounded-lg text-[10px] font-mono font-bold bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-300">
+                                  Unassigned
+                                </span>
+                                <Button
+                                  type="button"
+                                  variant="default"
+                                  size="xs"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setIsLocatorDropdownOpen(false);
+                                    openQuickMovePopover(book);
+                                  }}
+                                >
+                                  Assign
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 1C. Collapsible Interactive 2D Indoor Library Floor Map Panel */}
+      {isFloorMapOpen && (
+        <LibraryFloorMapPanel
+          almaris={almaris}
+          selectedAlmariId={selectedAlmari?.id || ''}
+          locatedInfo={locatedBookInfo}
+          byAlmari={placementMap.byAlmari}
+          byAlmariShelf={placementMap.byAlmariShelf}
+          getShelfCapacity={getShelfCapacity}
+          activeLoanForLocated={activeLoanForLocated}
+          onSelectAlmari={handleSelectAlmari}
+          onJumpToShelfAndSpotlight={jumpToShelfAndSpotlight}
+          onAssignUnassignedBook={(book) => openQuickMovePopover(book)}
+          onClearPin={handleClearLocatedPin}
+          onCloseMap={() => setIsFloorMapOpen(false)}
+        />
+      )}
 
       {/* Main Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -1007,18 +1838,19 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 truncate">
                   Cupboards ({almaris.length})
                 </span>
-                <button
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="xs"
                   onClick={(e) => {
                     e.stopPropagation();
                     openAddAlmariModal();
                   }}
                   aria-label="Add new cupboard"
-                  className="ulm-btn-tactile shrink-0 h-6 px-2 rounded-lg text-[10px] font-extrabold bg-[#541A72]/12 hover:bg-[#541A72]/22 dark:bg-[#FFD147]/15 dark:hover:bg-[#FFD147]/25 text-[#541A72] dark:text-[#FFD147] border border-[#541A72]/25 dark:border-[#FFD147]/35 inline-flex items-center gap-0.5 transition-all cursor-pointer"
                 >
-                  <Plus className="w-3 h-3 shrink-0" />
+                  <Plus className="w-3 h-3 shrink-0" strokeWidth={2} />
                   <span>Add</span>
-                </button>
+                </Button>
               </div>
               <span className="text-[10.5px] font-mono font-bold text-amber-700 dark:text-[#FFD147] shrink-0 whitespace-nowrap">
                 {placementMap.unassigned.length.toLocaleString()} unplaced
@@ -1041,7 +1873,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                   type="button"
                   onClick={() => setAlmariSearchQuery('')}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5 cursor-pointer z-10"
-                  title="Clear search"
+                  aria-label="Clear search"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1201,13 +2033,15 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                   <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                     No cupboards yet
                   </p>
-                  <button
+                  <Button
                     type="button"
+                    variant="default"
+                    size="xs"
                     onClick={openAddAlmariModal}
-                    className="h-7 px-3 rounded-lg text-[11px] font-bold bg-[#541A72] !text-white cursor-pointer hover:brightness-110"
                   >
-                    + Create First Almari
-                  </button>
+                    <Plus className="w-3 h-3" strokeWidth={2} />
+                    <span>Create First Almari</span>
+                  </Button>
                 </div>
               )}
             </div>
@@ -1259,7 +2093,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                     type="button"
                     onClick={() => setUnassignedSearchInput('')}
                     className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer z-10"
-                    title="Clear queue search"
+                    aria-label="Clear queue search"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -1292,7 +2126,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                     onDragEnd={handleDragEnd}
                     onClick={() => openQuickMovePopover(b)}
                     className="p-2 rounded-xl bg-white/60 dark:bg-white/[0.04] backdrop-blur-md border border-slate-200/80 dark:border-white/10 text-xs flex items-center justify-between gap-1.5 cursor-grab active:cursor-grabbing hover:border-[#C8963E]/70 shadow-2xs transition-all group"
-                    title="Drag onto any shelf/cupboard or click to quick-assign"
+                    aria-label={`Drag ${b.book_name} onto any shelf or click to quick-assign`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1">
@@ -1317,7 +2151,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                           openQuickMovePopover(b);
                         }}
                         className="px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-[#541A72]/10 dark:bg-[#FFD147]/15 text-[#541A72] dark:text-[#FFD147] border border-[#541A72]/20 dark:border-[#FFD147]/30 hover:brightness-110 cursor-pointer"
-                        title="Quick-Assign to Shelf"
+                        aria-label="Quick-Assign to Shelf"
                       >
                         Place
                       </button>
@@ -1352,8 +2186,8 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
               {/* IMPLICIT STATE 8: 0 Unassigned Books State (Crisp Emerald Status Pill) */}
               {placementMap.unassigned.length === 0 && (
                 <div className="py-3 px-2.5 rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-emerald-800 dark:text-emerald-300 text-[11px] font-semibold text-center flex items-center justify-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                  <span>✓ All cataloged volumes are assigned to physical shelves</span>
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
+                  <span>All cataloged volumes are assigned to physical shelves</span>
                 </div>
               )}
             </div>
@@ -1388,25 +2222,27 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  <button
+                  <Button
                     type="button"
+                    variant="light-white"
+                    size="sm"
                     aria-label="Edit cupboard"
                     onClick={() => handleOpenEditModal(selectedAlmari)}
-                    className="h-8 px-3.5 rounded-xl text-xs font-bold bg-[#541A72]/10 hover:bg-[#541A72]/20 dark:bg-white/10 dark:hover:bg-white/20 text-[#541A72] dark:text-[#FFD147] border border-[#541A72]/25 dark:border-[#FFD147]/40 flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs"
                   >
-                    <Edit2 className="w-3.5 h-3.5" />
+                    <Edit2 className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>Edit Cupboard</span>
-                  </button>
+                  </Button>
 
-                  <button
+                  <Button
                     type="button"
+                    variant="destructive-outline"
+                    size="sm"
                     aria-label="Delete cupboard"
                     onClick={() => setAlmariToDelete(selectedAlmari)}
-                    className="h-8 px-3 rounded-xl text-xs font-bold bg-rose-500/12 hover:bg-rose-500/22 text-rose-700 dark:text-rose-300 border border-rose-500/35 flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs"
                   >
-                    <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                    <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>Delete</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -1438,9 +2274,16 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                   const isFull = shelfBooks.length >= capacity;
                   const isOverfull = shelfBooks.length > capacity;
 
+                  const isLocatedShelf =
+                    locatedBookInfo?.almari?.id === selectedAlmari.id &&
+                    locatedBookInfo.shelfNo === shelfNo;
+
                   return (
                     <div
                       key={`${selectedAlmari.id}-${shelfNo}`}
+                      ref={(el) => {
+                        shelfRowRefs.current[`${selectedAlmari.id}-row-${shelfNo}`] = el;
+                      }}
                       onDragOver={(e) => handleShelfDragOver(e, shelfNo)}
                       onDragLeave={(e) => handleShelfDragLeave(e, shelfNo)}
                       onDrop={(e) => handleShelfDrop(e, shelfNo)}
@@ -1450,7 +2293,9 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                           ? isFull
                             ? 'bg-amber-500/15 border-amber-500 ring-2 ring-amber-400/60 shadow-lg'
                             : 'bg-[#FFD147]/15 border-[#C8963E] dark:border-[#FFD147] ring-2 ring-[#FFD147]/50 shadow-lg'
-                          : 'bg-slate-900/[0.035] dark:bg-black/30 border-slate-200/90 dark:border-white/[0.10] hover:border-[#C8963E]/50 dark:hover:border-[#FFD147]/35 shadow-[inset_0_2px_6px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_2px_8px_rgba(0,0,0,0.35)]'
+                          : isLocatedShelf
+                            ? 'bg-emerald-500/[0.08] dark:bg-emerald-500/[0.09] border-emerald-500/75 dark:border-[#FFD147]/70 ring-2 ring-emerald-400/45 shadow-lg'
+                            : 'bg-slate-900/[0.035] dark:bg-black/30 border-slate-200/90 dark:border-white/[0.10] hover:border-[#C8963E]/50 dark:hover:border-[#FFD147]/35 shadow-[inset_0_2px_6px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_2px_8px_rgba(0,0,0,0.35)]'
                       }`}
                     >
                       {/* Shelf Top Bar */}
@@ -1477,14 +2322,15 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                         </div>
 
                         <div className="flex items-center gap-2 text-[11px]">
-                          <button
+                          <Button
                             type="button"
+                            variant="light-white"
+                            size="xs"
                             onClick={() => openAssignShelfModal(selectedAlmari, shelfNo)}
-                            className="h-6 px-2.5 rounded-lg text-[10.5px] font-bold bg-[#541A72]/10 hover:bg-[#541A72]/20 dark:bg-[#FFD147]/15 dark:hover:bg-[#FFD147]/25 text-[#541A72] dark:text-[#FFD147] border border-[#541A72]/25 dark:border-[#FFD147]/35 inline-flex items-center gap-1 transition-all cursor-pointer"
                           >
-                            <Plus className="w-3 h-3 shrink-0" />
+                            <Plus className="w-3 h-3 shrink-0" strokeWidth={2} />
                             <span>Assign Book</span>
-                          </button>
+                          </Button>
 
                           <div className="flex items-center gap-1.5">
                             <span className="font-medium text-slate-500 dark:text-slate-400">Max:</span>
@@ -1530,11 +2376,19 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                             const palette = SPINE_PALETTES[bIdx % SPINE_PALETTES.length];
                             const isUrdu = /[\u0600-\u06FF]/.test(book.book_name || '');
                             const checkedOut = isBookCheckedOut(book);
+                            const isSpotlit =
+                              Boolean(spotlightBookId) &&
+                              (spotlightBookId === book.id ||
+                                (book.barcode && spotlightBookId === book.barcode));
 
                             return (
                               /* Stationary Outer Hit-Target Wrapper (Zero translate-y / width change -> Eliminates Hover Popping) */
                               <div
                                 key={strictKey}
+                                ref={(el) => {
+                                  if (book.id) spineRefs.current[book.id] = el;
+                                  if (book.barcode) spineRefs.current[book.barcode] = el;
+                                }}
                                 draggable
                                 onDragStart={(e) => handleDragStart(e, book, selectedAlmari.id, shelfNo)}
                                 onDragEnd={handleDragEnd}
@@ -1544,19 +2398,37 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                                 }}
                                 onMouseEnter={() => handleSpineEnter(book)}
                                 onMouseLeave={handleSpineLeave}
-                                className="group relative shrink-0 pt-3 pb-0.5 w-8 cursor-grab active:cursor-grabbing select-none hover:z-30"
-                                title={
+                                className={`group relative shrink-0 pt-6 pb-0.5 w-8 cursor-grab active:cursor-grabbing select-none ${
+                                  isSpotlit ? 'z-30' : 'hover:z-30'
+                                }`}
+                                aria-label={
                                   checkedOut
-                                    ? `[CHECKED OUT — Home Slot Reserved] ${book.book_name} (#${book.barcode || book.accession_no || book.id})`
-                                    : `${book.book_name} (#${book.barcode || book.accession_no || book.id}) — Click to Quick-Move or Inspect`
+                                    ? `Checked out book ${book.book_name}`
+                                    : `${book.book_name} — click to quick-move or inspect`
                                 }
                               >
+                                {/* Floating Pulsing "LOCATED" Pin Badge for Spotlighted Book */}
+                                {isSpotlit && (
+                                  <div className="pointer-events-none absolute -top-1 left-1/2 -translate-x-1/2 z-40 flex flex-col items-center animate-bounce">
+                                    <span className="px-1.5 py-[1.5px] rounded-md bg-emerald-400 !text-slate-950 text-[7.5px] font-mono font-black tracking-wider shadow-[0_0_12px_rgba(52,211,153,0.9)] border border-white whitespace-nowrap">
+                                      LOCATED
+                                    </span>
+                                    <span className="w-1.5 h-1.5 rotate-45 bg-emerald-400 -mt-1 border-r border-b border-white" />
+                                  </div>
+                                )}
+
                                 {/* Inner Visual Spine (Pointer-Events-None -> Smooth Lift Without Flicker) */}
                                 <div
-                                  className={`ulm-dark-plaque pointer-events-none relative h-32 w-8 rounded-t-[4px] bg-gradient-to-r ${palette.bg} shadow-lg transition-transform duration-150 ease-out group-hover:-translate-y-2 flex flex-col justify-between p-1 overflow-hidden ${
-                                    checkedOut
+                                  className={`ulm-dark-plaque pointer-events-none relative h-32 w-8 rounded-t-[4px] bg-gradient-to-r ${palette.bg} shadow-lg transition-transform duration-150 ease-out ${
+                                    isSpotlit
+                                      ? '-translate-y-2.5 border-2 border-[#FFD147] ring-4 ring-emerald-400/80 shadow-[0_0_24px_rgba(255,209,71,0.85)] animate-pulse'
+                                      : 'group-hover:-translate-y-2'
+                                  } flex flex-col justify-between p-1 overflow-hidden ${
+                                    !isSpotlit && checkedOut
                                       ? 'border-2 border-dashed border-amber-400/90 opacity-75 ring-1 ring-amber-400/35'
-                                      : `border-t-2 border-r border-l ${palette.border}`
+                                      : !isSpotlit
+                                        ? `border-t-2 border-r border-l ${palette.border}`
+                                        : ''
                                   }`}
                                 >
                                   <div className="absolute left-[3px] top-0 bottom-0 w-[1px] bg-white/20" />
@@ -1569,7 +2441,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                                     <span
                                       className={`text-[6px] font-mono font-bold tracking-widest text-center ${palette.text} uppercase`}
                                     >
-                                      ULM
+                                      {shortCode}
                                     </span>
                                   )}
                                   <div className="flex-1 flex items-center justify-center overflow-hidden py-1">
@@ -1647,14 +2519,15 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                   Create your first physical library cupboard to organize shelves, track per-shelf capacity, and drag volumes into locked positions.
                 </p>
               </div>
-              <button
+              <Button
                 type="button"
+                variant="default"
+                size="default"
                 onClick={openAddAlmariModal}
-                className="h-10 px-5 rounded-xl text-xs font-extrabold bg-gradient-to-r from-[#541A72] to-[#B4690E] !text-white border border-[#FFD147]/50 shadow-md hover:brightness-110 cursor-pointer inline-flex items-center gap-2"
               >
-                <Plus className="w-4 h-4 !text-white" />
-                <span className="!text-white">+ Create First Almari</span>
-              </button>
+                <Plus className="w-4 h-4" strokeWidth={2} />
+                <span>Create First Almari</span>
+              </Button>
             </div>
           )}
         </div>
@@ -1707,22 +2580,29 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
       {isAddAlmariOpen &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 modal-backdrop ulm-modal-backdrop bg-slate-900/20 dark:bg-slate-950/65 backdrop-blur-[10px] backdrop-saturate-150">
+          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop">
             <form
               onSubmit={handleCreateManualAlmari}
-              className="ulm-modal-dialog ulm-preserve-glass w-full max-w-md rounded-[26px] bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-[#1A102E]/92 dark:via-[#140C24]/88 dark:to-[#0F081C]/85 backdrop-blur-2xl border border-white/85 dark:border-[#C8963E]/60 p-5 space-y-4 shadow-2xl text-slate-900 dark:text-white"
+              className="ulm-glass-modal-65 w-full max-w-md rounded-[26px] p-5 space-y-4 text-slate-900 dark:text-white"
             >
-              <div className="flex items-center justify-between border-b border-slate-200/80 dark:border-white/10 pb-3">
-                <h3 className="text-base font-extrabold text-[#541A72] dark:text-[#FFD147]">
-                  Add New Physical Almari Cupboard
-                </h3>
-                <button
+              <div className="flex items-center justify-between gap-3 border-b border-slate-300/70 dark:border-white/12 pb-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                    <Library className="w-4 h-4" strokeWidth={2} />
+                  </div>
+                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white truncate">
+                    Add New Physical Almari Cupboard
+                  </h3>
+                </div>
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-sm"
                   onClick={() => setIsAddAlmariOpen(false)}
-                  className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+                  aria-label="Close"
                 >
-                  <X className="w-4 h-4" />
-                </button>
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
 
               <div className="space-y-3 text-xs">
@@ -1796,20 +2676,23 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-300/70 dark:border-white/12">
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="sm"
                   onClick={() => setIsAddAlmariOpen(false)}
-                  className="ulm-btn-tactile h-9 px-4 rounded-xl text-xs font-semibold border border-slate-300 dark:border-white/15 text-slate-700 dark:text-slate-200 cursor-pointer"
                 >
                   Cancel
-                </button>
-                <button
+                </Button>
+                <Button
                   type="submit"
-                  className="ulm-btn-tactile h-9 px-4 rounded-xl text-xs font-extrabold bg-gradient-to-r from-[#541A72] to-[#B4690E] !text-white cursor-pointer"
+                  variant="default"
+                  size="sm"
                 >
-                  Create Cupboard
-                </button>
+                  <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>Create Cupboard</span>
+                </Button>
               </div>
             </form>
           </div>,
@@ -1821,25 +2704,29 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
         editingAlmari &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 modal-backdrop ulm-modal-backdrop bg-slate-900/20 dark:bg-slate-950/65 backdrop-blur-[10px] backdrop-saturate-150">
+          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop">
             <form
               onSubmit={handleSaveEditedAlmari}
-              className="ulm-modal-dialog ulm-preserve-glass w-full max-w-md rounded-[26px] bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-[#1A102E]/92 dark:via-[#140C24]/88 dark:to-[#0F081C]/85 backdrop-blur-2xl border border-white/85 dark:border-[#FFD147]/60 p-5 space-y-4 shadow-2xl text-slate-900 dark:text-white"
+              className="ulm-glass-modal-65 w-full max-w-md rounded-[26px] p-5 space-y-4 text-slate-900 dark:text-white"
             >
-              <div className="flex items-center justify-between border-b border-slate-200 dark:border-white/10 pb-3">
-                <div className="flex items-center gap-2">
-                  <Settings2 className="w-4 h-4 text-[#8A4B00] dark:text-[#FFD147]" />
-                  <h3 className="text-base font-extrabold text-[#541A72] dark:text-[#FFD147]">
+              <div className="flex items-center justify-between gap-3 border-b border-slate-300/70 dark:border-white/12 pb-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                    <Settings2 className="w-4 h-4" strokeWidth={2} />
+                  </div>
+                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white truncate">
                     Edit Almari ({editingAlmari.code})
                   </h3>
                 </div>
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-sm"
                   onClick={() => setIsEditAlmariOpen(false)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                  aria-label="Close"
                 >
-                  <X className="w-4 h-4" />
-                </button>
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
 
               <div className="space-y-3 text-xs">
@@ -1916,33 +2803,36 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-white/10">
-                <button
+              <div className="flex items-center justify-between pt-3 border-t border-slate-300/70 dark:border-white/12">
+                <Button
                   type="button"
+                  variant="destructive-outline"
+                  size="sm"
                   onClick={() => {
                     setAlmariToDelete(editingAlmari);
                     setIsEditAlmariOpen(false);
                   }}
-                  className="ulm-btn-tactile h-9 px-3.5 rounded-xl text-xs bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-500/40 font-extrabold flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                  <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Delete Cupboard</span>
-                </button>
+                </Button>
 
-                <div className="flex items-center gap-2">
-                  <button
+                <div className="flex items-center gap-2.5">
+                  <Button
                     type="button"
+                    variant="light-white"
+                    size="sm"
                     onClick={() => setIsEditAlmariOpen(false)}
-                    className="ulm-btn-tactile h-9 px-3.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-white/15 text-slate-700 dark:text-slate-200 cursor-pointer"
                   >
                     Cancel
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="submit"
-                    className="ulm-btn-tactile h-9 px-4 rounded-xl text-xs font-extrabold bg-gradient-to-r from-[#541A72] to-[#B4690E] !text-white cursor-pointer shadow-xs"
+                    variant="default"
+                    size="sm"
                   >
                     Save Changes
-                  </button>
+                  </Button>
                 </div>
               </div>
             </form>
@@ -1954,20 +2844,31 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
       {almariToDelete &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 modal-backdrop ulm-modal-backdrop bg-slate-900/20 dark:bg-slate-950/65 backdrop-blur-[10px] backdrop-saturate-150">
-            <div className="ulm-modal-dialog ulm-preserve-glass w-full max-w-sm rounded-[26px] bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-[#1A102E]/92 dark:via-[#140C24]/88 dark:to-[#0F081C]/85 backdrop-blur-2xl border-2 border-rose-500/50 p-5 space-y-4 shadow-2xl text-slate-900 dark:text-white">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-500 dark:text-rose-400 shrink-0">
-                  <AlertTriangle className="w-5 h-5" />
+          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop">
+            <div className="ulm-glass-modal-65 w-full max-w-sm rounded-[26px] p-5 space-y-4 text-slate-900 dark:text-white">
+              <div className="flex items-center justify-between gap-3 border-b border-slate-300/70 dark:border-white/12 pb-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0">
+                    <AlertTriangle className="w-4 h-4" strokeWidth={2} />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-extrabold text-slate-900 dark:text-white truncate">
+                      Delete Cupboard {almariToDelete.code}?
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {almariToDelete.name_en}
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                    Delete Cupboard {almariToDelete.code}?
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {almariToDelete.name_en}
-                  </p>
-                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => setAlmariToDelete(null)}
+                  aria-label="Close"
+                >
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
 
               <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed bg-white/60 dark:bg-black/40 p-3 rounded-xl border border-slate-200/80 dark:border-white/10">
@@ -1977,21 +2878,24 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                 <strong className="text-amber-700 dark:text-amber-400">Safe Protection:</strong> Any books currently placed inside this Almari will <strong>NOT be deleted</strong>. They will automatically be returned to the <strong>Unassigned Queue</strong>.
               </p>
 
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-300/70 dark:border-white/12">
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="sm"
                   onClick={() => setAlmariToDelete(null)}
-                  className="ulm-btn-tactile h-9 px-4 rounded-xl text-xs font-semibold border border-slate-300 dark:border-white/15 text-slate-700 dark:text-slate-200 cursor-pointer"
                 >
                   Cancel
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
+                  variant="destructive"
+                  size="sm"
                   onClick={handleConfirmDeleteAlmari}
-                  className="ulm-btn-tactile h-9 px-4 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-700 !text-white cursor-pointer shadow-xs"
                 >
-                  Confirm Delete
-                </button>
+                  <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>Confirm Delete</span>
+                </Button>
               </div>
             </div>
           </div>,
@@ -2004,17 +2908,17 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
         createPortal(
           <div
             onClick={() => setQuickMoveBook(null)}
-            className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 modal-backdrop ulm-modal-backdrop bg-slate-900/20 dark:bg-slate-950/65 backdrop-blur-[10px] backdrop-saturate-150"
+            className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="ulm-modal-dialog ulm-preserve-glass w-full max-w-md rounded-[26px] bg-gradient-to-br from-white/88 via-white/75 to-white/60 dark:from-[#1A102E]/94 dark:via-[#140C24]/90 dark:to-[#0F081C]/88 backdrop-blur-2xl border border-white/85 dark:border-[#FFD147]/50 p-5 space-y-4 shadow-2xl text-slate-900 dark:text-white"
+              className="ulm-glass-modal-65 w-full max-w-md rounded-[26px] p-5 space-y-4 text-slate-900 dark:text-white"
             >
               {/* Header */}
-              <div className="flex items-start justify-between gap-3 border-b border-slate-200/80 dark:border-white/10 pb-3">
+              <div className="flex items-start justify-between gap-3 border-b border-slate-300/70 dark:border-white/12 pb-3">
                 <div className="flex items-start gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#541A72] to-[#3B1054] border border-[#FFD147]/45 flex items-center justify-center text-[#FFD147] shrink-0">
-                    <ArrowRightLeft className="w-4 h-4" />
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                    <ArrowRightLeft className="w-4 h-4" strokeWidth={2} />
                   </div>
                   <div className="min-w-0">
                     <h3 className="text-sm font-extrabold text-slate-900 dark:text-white leading-snug line-clamp-2">
@@ -2025,13 +2929,15 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                     </p>
                   </div>
                 </div>
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-sm"
                   onClick={() => setQuickMoveBook(null)}
-                  className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer shrink-0"
+                  aria-label="Close"
                 >
-                  <X className="w-4 h-4" />
-                </button>
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
 
               {/* Current Status Summary */}
@@ -2081,7 +2987,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                   {quickMoveTargetAlmari && (
                     <div>
                       <label className="block font-bold mb-1.5 text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5 text-[#8A4B00] dark:text-[#FFD147]" />
+                        <Layers className="w-3.5 h-3.5 text-[#8A4B00] dark:text-[#FFD147]" strokeWidth={2} />
                         <span>Change Shelf (1–{Math.max(1, quickMoveTargetAlmari.shelf_count || 5)})</span>
                       </label>
                       <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
@@ -2134,37 +3040,40 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
               )}
 
               {/* Actions */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-300/70 dark:border-white/12">
                 <div className="flex items-center gap-1.5">
-                  <button
+                  <Button
                     type="button"
+                    variant="light-white"
+                    size="sm"
                     onClick={() => handleOpenFullBookDetails(quickMoveBook)}
-                    className="h-9 px-3 rounded-xl text-xs font-bold bg-slate-900/5 hover:bg-slate-900/10 dark:bg-white/10 dark:hover:bg-white/15 text-slate-800 dark:text-slate-200 border border-slate-300/70 dark:border-white/15 flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Eye className="w-3.5 h-3.5" />
+                    <Eye className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>View Full Details</span>
-                  </button>
+                  </Button>
 
                   {Boolean(quickMoveBook.almari_id && Number(quickMoveBook.shelf_no) >= 1) && (
-                    <button
+                    <Button
                       type="button"
+                      variant="destructive-outline"
+                      size="sm"
                       onClick={handleQuickMoveUnassign}
-                      className="h-9 px-3 rounded-xl text-xs font-bold bg-rose-500/12 hover:bg-rose-500/22 text-rose-700 dark:text-rose-300 border border-rose-500/35 flex items-center gap-1.5 cursor-pointer"
                     >
-                      <Undo2 className="w-3.5 h-3.5" />
+                      <Undo2 className="w-3.5 h-3.5" strokeWidth={2} />
                       <span>Unassign</span>
-                    </button>
+                    </Button>
                   )}
                 </div>
 
                 {almaris.length > 0 && (
-                  <button
+                  <Button
                     type="button"
+                    variant="default"
+                    size="sm"
                     onClick={handleConfirmQuickMove}
-                    className="h-9 px-4 rounded-xl text-xs font-extrabold bg-gradient-to-r from-[#541A72] to-[#B4690E] !text-white border border-[#FFD147]/50 shadow-xs hover:brightness-110 cursor-pointer"
                   >
                     Save Shelf Placement
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
@@ -2178,34 +3087,40 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
         createPortal(
           <div
             onClick={() => setAssignModalTarget(null)}
-            className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 modal-backdrop ulm-modal-backdrop bg-slate-900/20 dark:bg-slate-950/65 backdrop-blur-[10px] backdrop-saturate-150"
+            className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="ulm-modal-dialog ulm-preserve-glass w-full max-w-lg rounded-[26px] bg-gradient-to-br from-white/90 via-white/80 to-white/70 dark:from-[#1A102E]/95 dark:via-[#140C24]/92 dark:to-[#0F081C]/90 backdrop-blur-2xl border border-white/85 dark:border-[#FFD147]/50 p-5 space-y-3.5 shadow-2xl text-slate-900 dark:text-white"
+              className="ulm-glass-modal-65 w-full max-w-lg rounded-[26px] p-5 space-y-3.5 text-slate-900 dark:text-white"
             >
-              <div className="flex items-center justify-between gap-3 border-b border-slate-200/80 dark:border-white/10 pb-3">
-                <div className="min-w-0">
-                  <h3 className="text-sm sm:text-base font-extrabold text-[#541A72] dark:text-[#FFD147] truncate">
-                    Assign Book to {assignModalTarget.almari.code} · Shelf {assignModalTarget.shelfNo}
-                  </h3>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                    {assignModalTarget.almari.name_en} — Showing up to 50 instant matches
-                  </p>
+              <div className="flex items-center justify-between gap-3 border-b border-slate-300/70 dark:border-white/12 pb-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                    <Layers className="w-4 h-4" strokeWidth={2} />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                      Assign Book to {assignModalTarget.almari.code} · Shelf {assignModalTarget.shelfNo}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {assignModalTarget.almari.name_en} — Showing up to 50 instant matches
+                    </p>
+                  </div>
                 </div>
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-sm"
                   onClick={() => setAssignModalTarget(null)}
                   aria-label="Close assign modal"
-                  className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer shrink-0"
                 >
-                  <X className="w-4 h-4" />
-                </button>
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 min-w-[200px]">
-                  <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                  <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" strokeWidth={2} />
                   <input
                     type="text"
                     autoFocus
@@ -2222,7 +3137,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                       aria-label="Clear search"
                       className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X className="w-3.5 h-3.5" strokeWidth={2} />
                     </button>
                   )}
                 </div>
@@ -2237,7 +3152,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                         : 'text-slate-600 dark:text-slate-300'
                     }`}
                   >
-                    Unassigned
+                    Unassigned Only
                   </button>
                   <button
                     type="button"
@@ -2248,7 +3163,7 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
                         : 'text-slate-600 dark:text-slate-300'
                     }`}
                   >
-                    All Books
+                    Show Placed Books
                   </button>
                 </div>
               </div>
@@ -2265,43 +3180,183 @@ export const AlmariView: React.FC<AlmariViewProps> = ({
               <div className="max-h-[300px] overflow-y-auto space-y-1.5 pr-1">
                 {assignModalMatches.items.length === 0 ? (
                   <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400 rounded-xl border border-dashed border-slate-300 dark:border-white/10">
-                    No matching volumes found. Try switching to &quot;All Books&quot; or clearing the search.
+                    No matching volumes found. Try switching to &quot;Show Placed Books&quot; or clearing the search.
                   </div>
                 ) : (
-                  assignModalMatches.items.map((book) => (
-                    <div
-                      key={book.id || book.barcode}
-                      className="p-2.5 rounded-xl bg-white/75 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 flex items-center justify-between gap-2.5 hover:border-[#C8963E]/70 transition-all"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                          {book.book_name}
-                        </p>
-                        <p className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                          #{book.barcode || book.accession_no || book.id}
-                          {book.author ? ` · ${book.author}` : ''}
-                          {book.almari_code && Number(book.shelf_no) >= 1
-                            ? ` · Currently ${book.almari_code} S${book.shelf_no}`
-                            : ' · Unassigned'}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          executeAssignBook(
-                            book,
-                            assignModalTarget.almari,
-                            assignModalTarget.shelfNo
-                          );
-                          setAssignModalTarget(null);
-                        }}
-                        className="shrink-0 h-7 px-3 rounded-lg text-[11px] font-extrabold bg-gradient-to-r from-[#541A72] to-[#B4690E] !text-white border border-[#FFD147]/45 hover:brightness-110 cursor-pointer"
+                  assignModalMatches.items.map((book) => {
+                    const isAlreadyPlaced = Boolean(book.almari_id && Number(book.shelf_no) >= 1);
+                    const existingAlmariObj = isAlreadyPlaced
+                      ? almaris.find((a) => a.id === book.almari_id)
+                      : null;
+                    const existingCode = existingAlmariObj?.code || book.almari_code || 'ALM';
+                    const existingName = existingAlmariObj?.name_en || book.almari_name || '';
+
+                    return (
+                      <div
+                        key={book.id || book.barcode}
+                        className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
+                          isAlreadyPlaced
+                            ? 'bg-amber-500/[0.06] dark:bg-amber-500/[0.08] border-amber-500/30'
+                            : 'bg-white/75 dark:bg-white/[0.05] border-slate-200/80 dark:border-white/10 hover:border-[#C8963E]/70'
+                        }`}
                       >
-                        Place Here
-                      </button>
-                    </div>
-                  ))
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white truncate max-w-[240px]">
+                              {book.book_name}
+                            </p>
+                            {isAlreadyPlaced && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-mono font-extrabold bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40 shrink-0">
+                                <Lock className="w-2.5 h-2.5" strokeWidth={2} />
+                                <span>
+                                  Placed in {existingCode} · Shelf {book.shelf_no}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                            #{book.barcode || book.accession_no || book.id}
+                            {book.author ? ` · ${book.author}` : ''}
+                            {!isAlreadyPlaced ? ' · Unassigned' : ''}
+                          </p>
+                        </div>
+
+                        {isAlreadyPlaced ? (
+                          <div className="shrink-0 flex items-center gap-1.5">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              disabled
+                              aria-label={`Already placed in ${existingCode} Shelf ${book.shelf_no}`}
+                            >
+                              Add
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="light-white"
+                              size="xs"
+                              onClick={() => {
+                                setPendingMoveConfirm({
+                                  book,
+                                  fromAlmariCode: existingCode,
+                                  fromAlmariName: existingName,
+                                  fromShelfNo: Number(book.shelf_no) || 1,
+                                  toAlmari: assignModalTarget.almari,
+                                  toShelfNo: assignModalTarget.shelfNo,
+                                  closeAssignModalAfter: true,
+                                });
+                              }}
+                            >
+                              <ArrowRightLeft className="w-3 h-3" strokeWidth={2} />
+                              <span>Move Here</span>
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="default"
+                            size="xs"
+                            className="shrink-0"
+                            onClick={() => {
+                              executeAssignBook(
+                                book,
+                                assignModalTarget.almari,
+                                assignModalTarget.shelfNo,
+                                { allowMove: false, closeAssignModalAfter: true }
+                              );
+                            }}
+                          >
+                            Place Here
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })
                 )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* MODAL 6: FROSTED CRYSTAL CONFIRM RELOCATE MODAL (STRICT SINGLE-CUPBOARD UNIQUENESS) */}
+      {pendingMoveConfirm &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            onClick={() => setPendingMoveConfirm(null)}
+            className="fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="ulm-glass-modal-65 w-full max-w-md rounded-[26px] p-5 space-y-4 text-slate-900 dark:text-white"
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-slate-300/70 dark:border-white/12 pb-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                    <ArrowRightLeft className="w-4 h-4" strokeWidth={2} />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                      Move Book to Another Cupboard?
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 truncate mt-0.5">
+                      {pendingMoveConfirm.book.book_name}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => setPendingMoveConfirm(null)}
+                  aria-label="Close"
+                >
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-2">
+                <p className="text-slate-800 dark:text-slate-200 leading-relaxed">
+                  A physical book copy can only exist in <strong>one cupboard at a time</strong>.
+                  Confirming this move will automatically <strong>remove it from its previous shelf</strong> and place it here:
+                </p>
+                <div className="flex items-center justify-between gap-2 pt-1 font-mono text-[11px] font-extrabold">
+                  <span className="px-2 py-1 rounded-lg bg-rose-500/15 text-rose-800 dark:text-rose-300 border border-rose-500/30">
+                    {pendingMoveConfirm.fromAlmariCode} · Shelf {pendingMoveConfirm.fromShelfNo}
+                  </span>
+                  <span className="text-amber-700 dark:text-[#FFD147]">→</span>
+                  <span className="px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30">
+                    {pendingMoveConfirm.toAlmari.code} · Shelf {pendingMoveConfirm.toShelfNo}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-300/70 dark:border-white/12">
+                <Button
+                  type="button"
+                  variant="light-white"
+                  size="sm"
+                  onClick={() => setPendingMoveConfirm(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="default"
+                  size="sm"
+                  onClick={() => {
+                    const req = pendingMoveConfirm;
+                    setPendingMoveConfirm(null);
+                    executeAssignBook(req.book, req.toAlmari, req.toShelfNo, {
+                      allowMove: true,
+                      closeAssignModalAfter: req.closeAssignModalAfter,
+                    });
+                  }}
+                >
+                  Confirm Move
+                </Button>
               </div>
             </div>
           </div>,

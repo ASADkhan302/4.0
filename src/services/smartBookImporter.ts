@@ -10,17 +10,132 @@
  * 5. Full Import Summary with Accepted Books & Rejected Incomplete Rows details
  */
 
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { Book } from '../types/library';
 import { LibraryStorage } from './storage';
 import { getTodayIso } from '../utils/dateUtils';
 import { isArabicOrUrduScript } from '../utils/urduUtils';
+import { getInstitutionalIdentity, getSanitizedShortCode } from '../utils/themeTransition';
 import {
   startHeavyTask,
   updateHeavyTaskProgress,
   finishHeavyTask,
   yieldToBrowserFrame,
 } from '../utils/heavyTaskRunner';
+
+function extractExcelCellText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '';
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, '0');
+    const d = String(value.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(obj.richText)) {
+      return (obj.richText as Array<{ text?: string }>).map(p => p.text || '').join('');
+    }
+    if (obj.result !== undefined && obj.result !== null) {
+      return extractExcelCellText(obj.result);
+    }
+    if (typeof obj.text === 'string') return obj.text;
+    if (typeof obj.hyperlink === 'string') return obj.hyperlink;
+  }
+  return String(value);
+}
+
+function parseCsvToMatrix(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r') {
+      if (clean[i + 1] === '\n') i++;
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+async function readSpreadsheetSheets(
+  fileBuffer: ArrayBuffer,
+  fileName: string
+): Promise<Array<{ name: string; rows: string[][] }>> {
+  const bytes = new Uint8Array(fileBuffer);
+  const isZipXlsx = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+  const lowerName = (fileName || '').toLowerCase();
+
+  if (!isZipXlsx && (lowerName.endsWith('.csv') || lowerName.endsWith('.txt'))) {
+    const text = new TextDecoder('utf-8').decode(bytes);
+    return [{ name: 'CSV_Import', rows: parseCsvToMatrix(text) }];
+  }
+
+  if (!isZipXlsx && lowerName.endsWith('.xls')) {
+    throw new Error('Legacy binary .xls format is not supported. Please save the file as .xlsx or .csv and re-import.');
+  }
+
+  if (!isZipXlsx) {
+    const text = new TextDecoder('utf-8').decode(bytes);
+    if (text.includes(',') || text.includes('\n')) {
+      return [{ name: 'CSV_Import', rows: parseCsvToMatrix(text) }];
+    }
+  }
+
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(fileBuffer);
+  const sheets: Array<{ name: string; rows: string[][] }> = [];
+  workbook.worksheets.forEach((ws) => {
+    const matrix: string[][] = [];
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      const arr: string[] = [];
+      const colCount = row.cellCount || (Array.isArray(row.values) ? row.values.length - 1 : 0);
+      for (let c = 1; c <= colCount; c++) {
+        arr.push(extractExcelCellText(row.getCell(c).value));
+      }
+      matrix.push(arr);
+    });
+    sheets.push({ name: ws.name, rows: matrix });
+  });
+  return sheets;
+}
 
 export interface RejectedRowRecord {
   rowNumber: number;
@@ -76,18 +191,14 @@ export class SmartBookImporter {
     try {
       onProgress?.(10, 'Reading spreadsheet file...');
 
-      let workbook: XLSX.WorkBook;
+      let parsedSheets: Array<{ name: string; rows: string[][] }>;
       try {
-        workbook = XLSX.read(fileBuffer, {
-          type: 'array',
-          cellDates: true,
-          raw: false,
-        });
+        parsedSheets = await readSpreadsheetSheets(fileBuffer, fileName);
       } catch (e: any) {
         throw new Error(`Failed to read spreadsheet file: ${e.message || 'Corrupted file'}`);
       }
 
-    if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
+    if (!parsedSheets || parsedSheets.length === 0) {
       throw new Error('Spreadsheet contains no worksheets.');
     }
 
@@ -95,19 +206,11 @@ export class SmartBookImporter {
 
     // Find the first worksheet that contains at least one recognized header row
     let targetSheetName = '';
-    let targetRows2d: any[][] = [];
+    let targetRows2d: string[][] = [];
     let targetHeaderRowIdx = -1;
 
-    for (const sheetName of workbook.SheetNames) {
-      const sheet = workbook.Sheets[sheetName];
-      if (!sheet) continue;
-
-      const rows: any[][] = XLSX.utils.sheet_to_json(sheet, {
-        header: 1,
-        raw: false,
-        defval: '',
-      });
-
+    for (const sheet of parsedSheets) {
+      const rows = sheet.rows;
       if (!rows || rows.length < 2) continue;
 
       // Scan up to first 15 rows to find header row with >= 2 keyword matches
@@ -138,7 +241,7 @@ export class SmartBookImporter {
       }
 
       if (bestRowIdx !== -1) {
-        targetSheetName = sheetName;
+        targetSheetName = sheet.name;
         targetRows2d = rows;
         targetHeaderRowIdx = bestRowIdx;
         break;
@@ -147,19 +250,13 @@ export class SmartBookImporter {
 
     if (targetHeaderRowIdx === -1) {
       // Fallback: Check all worksheets to find first row with at least 2 non-empty text cells
-      for (const sheetName of workbook.SheetNames) {
-        const sheet = workbook.Sheets[sheetName];
-        if (!sheet) continue;
-        const rows: any[][] = XLSX.utils.sheet_to_json(sheet, {
-          header: 1,
-          raw: false,
-          defval: '',
-        });
+      for (const sheet of parsedSheets) {
+        const rows = sheet.rows;
         if (rows && rows.length >= 2) {
           for (let r = 0; r < Math.min(rows.length, 15); r++) {
             const nonBlank = (rows[r] || []).filter(c => c !== undefined && c !== null && String(c).trim() !== '');
             if (nonBlank.length >= 2) {
-              targetSheetName = sheetName;
+              targetSheetName = sheet.name;
               targetRows2d = rows;
               targetHeaderRowIdx = r;
               break;
@@ -367,7 +464,10 @@ export class SmartBookImporter {
       const rawShelf = getVal(colMap.shelf);
       const shelf = rawShelf || 'ALM-01';
       const almari_id = shelf.startsWith('ALM-') ? shelf : (shelf.includes('ALM') ? shelf : 'ALM-01');
-      const publisher = getVal(colMap.publisher) || 'ULM Press';
+      const identity = getInstitutionalIdentity();
+      const shortCode = getSanitizedShortCode(identity);
+      const defaultPublisher = identity.universityName ? `${identity.universityName} Press` : 'University Press';
+      const publisher = getVal(colMap.publisher) || defaultPublisher;
       const edition = getVal(colMap.edition) || '1st Edition';
       const pubYear = Number(getVal(colMap.year)) || 2026;
       const language = getVal(colMap.language) || (isArabicOrUrduScript(title) ? 'Urdu' : 'English');
@@ -400,7 +500,7 @@ export class SmartBookImporter {
         almari_id,
         row: '1',
         section: 'Main Stacks',
-        dewey_call_number: '000 ULM',
+        dewey_call_number: `000 ${shortCode}`,
         status: 'AVAILABLE',
         date_added: today,
         created_at: nowIso,

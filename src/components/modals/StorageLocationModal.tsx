@@ -8,7 +8,6 @@ import {
   ShieldAlert,
   HardDrive,
   Info,
-  Loader2,
   FileCheck,
   CheckCircle2,
   XCircle,
@@ -25,8 +24,14 @@ import {
 import { StorageLocationConfig } from '../../types/library';
 import { RealStorageService, FolderChecklistResult, LibraryCreationProgressStep, StorageStatus } from '../../services/realStorageService';
 import { LibraryStorage } from '../../services/storage';
-import { ULM_CREST_LOGO } from '../../constants/branding';
+import {
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  useInstitutionalIdentity,
+} from '../../utils/themeTransition';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
+import { Button } from '../ui/cnippet-button';
+import { TwinOrbit } from '../ui/twin-orbit';
 
 interface StorageLocationModalProps {
   isOpen: boolean;
@@ -48,9 +53,12 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
   missingPath = '',
   initialOption = 'create_new',
 }) => {
+  const identity = useInstitutionalIdentity();
+  const activeLogoSrc = getActiveUniversityLogo(identity);
+  const shortCode = getSanitizedShortCode(identity);
   const [setupOption, setSetupOption] = useState<SetupOption>(initialOption);
   const [chosenCandidate, setChosenCandidate] = useState<any>(null);
-  const [displayPath, setDisplayPath] = useState<string>('Documents\\ULM Library');
+  const [displayPath, setDisplayPath] = useState<string>('Documents\\Digital Library Data');
   const [networkAcknowledged, setNetworkAcknowledged] = useState<boolean>(false);
   const [checklist, setChecklist] = useState<FolderChecklistResult | null>(null);
   const [isChecking, setIsChecking] = useState<boolean>(false);
@@ -91,7 +99,7 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
       setEnvMode(mode);
       setSetupOption(initialOption);
       setChosenCandidate(null);
-      setDisplayPath('Documents\\ULM Library');
+      setDisplayPath('Documents\\Digital Library Data');
       setNetworkAcknowledged(false);
       setChecklist(null);
       setIsExecuting(false);
@@ -107,7 +115,7 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
       setBrowserDataCount(books.length);
 
       // Run initial probe on recommended folder
-      runProbe('Documents\\ULM Library', false);
+      runProbe('Documents\\Digital Library Data', false);
     }
   }, [isOpen, initialOption]);
 
@@ -152,8 +160,8 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
   // Handle Recommended Location
   const handleUseRecommended = async () => {
     setChosenCandidate(null);
-    setDisplayPath('Documents\\ULM Library');
-    await runProbe('Documents\\ULM Library', networkAcknowledged);
+    setDisplayPath('Documents\\Digital Library Data');
+    await runProbe('Documents\\Digital Library Data', networkAcknowledged);
   };
 
   // Handle Existing .ulmlib File Browse
@@ -311,32 +319,33 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
 
   return createPortal(
     <div
-      className="ulm-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md"
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
       onClick={() => !isExecuting && !isMigrating && onClose()}
     >
-      <div 
-        className="ulm-modal-dialog w-full max-w-2xl bg-[#141118] border border-amber-500/30 rounded-[18px] shadow-[0_20px_60px_rgba(0,0,0,0.9)] overflow-hidden relative flex flex-col max-h-[94vh]"
+      <div
+        className="ulm-glass-modal-65 w-full max-w-2xl rounded-[26px] overflow-hidden relative flex flex-col max-h-[94vh] text-slate-900 dark:text-white"
         onClick={e => e.stopPropagation()}
       >
-        {/* Top Gold Institutional Hairline */}
-        <div className="h-[2.5px] bg-gradient-to-r from-amber-600 via-amber-500 to-amber-400 shrink-0" />
-
         {/* Header */}
-        <div className="px-6 py-5 border-b border-white/[0.08] flex items-center justify-between bg-white/[0.01] shrink-0">
+        <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3.5">
-            <div className="w-11 h-11 rounded-xl bg-[#131B2E] border border-[#BC881B]/40 p-1 flex items-center justify-center flex-shrink-0">
-              <img src={ULM_CREST_LOGO} alt="University of Lakki Marwat Crest" className="w-9 h-9 object-contain drop-shadow-sm select-none" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0 p-1">
+              <img
+                src={activeLogoSrc}
+                alt={identity.universityName || 'University Logo'}
+                className="w-full h-full object-contain drop-shadow-sm select-none"
+              />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-[10px] font-mono uppercase tracking-widest text-[#BC881B] font-bold">
+                <span className="text-[10.5px] font-mono uppercase tracking-widest text-violet-700 dark:text-amber-300 font-bold">
                   Storage Management
                 </span>
-                <span className="px-2 py-0.5 rounded text-[10px] font-sans font-medium bg-[#131B2E] text-slate-300 border border-white/10">
+                <span className="px-2 py-0.5 rounded text-[10px] font-sans font-semibold bg-slate-900/6 dark:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-300/70 dark:border-white/12">
                   {envMode === 'DESKTOP' ? 'Desktop Native' : 'Local Storage'}
                 </span>
               </div>
-              <h2 className="text-base sm:text-lg font-bold text-white tracking-wide mt-0.5">
+              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white tracking-wide mt-0.5">
                 Where should your library be stored?
               </h2>
             </div>
@@ -377,7 +386,7 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
                   <div className="p-3 rounded-lg bg-[#0B1220] border border-white/[0.06]">
                     <span className="text-slate-400 block text-[11px] font-medium">Storage Folder</span>
                     <span className="text-white font-mono font-semibold truncate block mt-0.5">
-                      {creationSuccessStatus.folderPath || 'Documents\\ULM Library'}
+                      {creationSuccessStatus.folderPath || 'Documents\\Digital Library Data'}
                     </span>
                   </div>
                   <div className="p-3 rounded-lg bg-[#0B1220] border border-white/[0.06]">
@@ -396,29 +405,25 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-5 h-10 rounded-lg bg-[#BC881B] hover:bg-[#D4A02A] text-slate-950 text-xs font-semibold tracking-wide transition-all cursor-pointer shadow-sm flex items-center gap-2"
-                >
+              <div className="mt-5 pt-4 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-end gap-2.5">
+                <Button type="button" variant="default" onClick={onClose}>
                   <span>Continue to Library</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
+                  <ArrowRight className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
             </div>
           ) : isExecuting ? (
             /* REAL TRANSACTION PROGRESS SCREEN */
             <div className="space-y-4 py-4 animate-in fade-in">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
-                <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />
+                <TwinOrbit size="xs" aria-hidden="true" />
                 <span>Executing Storage Initialization Sequence...</span>
               </div>
               <div className="space-y-2.5 bg-black/40 p-4 rounded-[12px] border border-white/[0.08]">
                 {progressSteps.map((step) => (
                   <div key={step.id} className="flex items-start gap-3 text-xs">
                     {step.status === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />}
-                    {step.status === 'running' && <Loader2 className="w-4 h-4 text-amber-400 animate-spin shrink-0 mt-0.5" />}
+                    {step.status === 'running' && <TwinOrbit size="xs" className="mt-0.5" aria-hidden="true" />}
                     {step.status === 'error' && <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />}
                     {step.status === 'pending' && <div className="w-4 h-4 rounded-full border border-white/20 shrink-0 mt-0.5" />}
                     <div className="space-y-0.5">
@@ -454,13 +459,14 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                     <span>Data can be lost if browser cache or history is cleared</span>
                   </span>
-                  <button
+                  <Button
                     type="button"
+                    variant="destructive"
+                    size="sm"
                     onClick={handleUseTemporaryBrowserStorage}
-                    className="px-4 h-9 rounded-[8px] bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer transition-colors shadow-md"
                   >
                     Use Temporary Browser Storage
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -528,7 +534,7 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
                       onClick={handleUseRecommended}
                       className="text-amber-400 hover:text-amber-300 text-[11px] font-medium cursor-pointer underline"
                     >
-                      Use recommended folder (Documents\ULM Library)
+                      Use recommended folder (Documents\Digital Library Data)
                     </button>
                   )}
                 </div>
@@ -538,16 +544,17 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
                     type="text"
                     readOnly
                     value={displayPath}
-                    className="flex-1 h-10 px-3.5 rounded-[10px] bg-black/50 border border-white/15 text-white font-mono text-xs cursor-default select-all"
+                    className="flex-1 h-10 px-3.5 rounded-xl font-mono text-[13px] font-medium outline-none transition-all bg-white/88 border border-slate-300/90 text-slate-900 dark:bg-[#0b071b]/80 dark:border-white/15 dark:text-white cursor-default select-all"
                   />
-                  <button
+                  <Button
                     type="button"
+                    variant="light-white"
+                    size="lg"
                     onClick={setupOption === 'create_new' ? handleBrowseFolder : handleBrowseExistingFile}
-                    className="px-4 h-10 rounded-[10px] bg-white/[0.08] hover:bg-white/[0.15] text-white font-semibold text-xs transition-colors cursor-pointer flex items-center gap-2 shrink-0 border border-white/10"
                   >
-                    <FolderOpen className="w-4 h-4 text-amber-400" />
+                    <FolderOpen className="w-4 h-4" strokeWidth={2} />
                     <span>Browse...</span>
-                  </button>
+                  </Button>
                 </div>
                 {envMode === 'BROWSER-FOLDER' && setupOption === 'create_new' && (
                   <p className="text-[11px] text-[#B3AABD] italic">
@@ -591,8 +598,8 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
                       Live Pre-Installation Checklist
                     </span>
                     {isChecking ? (
-                      <span className="text-[11px] text-amber-300 flex items-center gap-1 font-mono">
-                        <Loader2 className="w-3 h-3 animate-spin" /> Probing...
+                      <span className="text-[11px] text-amber-300 flex items-center gap-1.5 font-mono">
+                        <TwinOrbit size="xs" aria-hidden="true" /> Probing...
                       </span>
                     ) : checklist?.canProceed ? (
                       <span className="text-[11px] text-emerald-400 font-bold flex items-center gap-1">
@@ -694,23 +701,25 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
                           <span>A library already exists in this folder</span>
                         </div>
                         <p className="text-[11px] text-rose-200/90">
-                          To protect your catalog, ULM LMS will never overwrite an existing library.
+                          To protect your catalog, {identity.universityName || 'Digital Library System'} will never overwrite an existing library.
                         </p>
                         <div className="flex items-center gap-2 pt-1">
-                          <button
+                          <Button
                             type="button"
+                            variant="default"
+                            size="sm"
                             onClick={() => setSetupOption('open_existing')}
-                            className="px-3 py-1.5 rounded-[6px] bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs cursor-pointer"
                           >
                             Open Existing Library
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
+                            variant="light-white"
+                            size="sm"
                             onClick={handleBrowseFolder}
-                            className="px-3 py-1.5 rounded-[6px] bg-white/10 hover:bg-white/20 text-white font-medium text-xs cursor-pointer"
                           >
                             Choose Another Folder
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     )}
@@ -720,25 +729,27 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
 
               {/* What will be created */}
               {setupOption === 'create_new' && (
-                <div className="bg-black/30 border border-white/[0.06] rounded-[12px] p-3.5 space-y-1.5">
-                  <span className="text-[11px] font-mono text-[#B3AABD] font-bold block">
+                <div className="bg-white/60 dark:bg-white/[0.04] border border-slate-300/70 dark:border-white/12 rounded-[14px] p-3.5 space-y-1.5">
+                  <span className="text-[11px] font-mono text-slate-600 dark:text-slate-300 font-bold block">
                     What will be created:
                   </span>
-                  <ul className="space-y-1 text-[11px] font-mono text-slate-300">
+                  <ul className="space-y-1 text-[11px] font-mono text-slate-700 dark:text-slate-300">
                     <li className="flex items-center gap-2">
-                      <Database className="w-3.5 h-3.5 text-amber-400" />
+                      <Database className="w-3.5 h-3.5 text-violet-700 dark:text-amber-400" strokeWidth={2} />
                       <span>{displayPath}\Library.ulmlib (SQLite 3 database)</span>
                     </li>
                     <li className="flex items-center gap-2">
-                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>{displayPath}\Book Sheet\ULM_Master_Books_Register.xlsx (Universal Unlimited Rows — Auto-Synced)</span>
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
+                      <span>
+                        {displayPath}\Book Sheet\{shortCode}_Master_Books_Register.xlsx (Universal Unlimited Rows — Auto-Synced)
+                      </span>
                     </li>
                     <li className="flex items-center gap-2">
-                      <FileText className="w-3.5 h-3.5 text-blue-400" />
+                      <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" strokeWidth={2} />
                       <span>{displayPath}\Data Files\ (books.csv, members.csv, loans.csv)</span>
                     </li>
                     <li className="flex items-center gap-2">
-                      <Archive className="w-3.5 h-3.5 text-purple-400" />
+                      <Archive className="w-3.5 h-3.5 text-violet-600 dark:text-purple-400" strokeWidth={2} />
                       <span>{displayPath}\Backups\ (Automated pre-operation packages)</span>
                     </li>
                   </ul>
@@ -747,27 +758,29 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
 
               {/* Offer migration if data already exists in browser storage */}
               {browserDataCount > 0 && !checklist?.libraryAlreadyExists && setupOption === 'create_new' && (
-                <div className="p-3.5 rounded-[12px] bg-purple-500/10 border border-purple-500/30 flex items-center justify-between gap-3">
+                <div className="p-3.5 rounded-[14px] bg-violet-500/10 border border-violet-500/25 flex items-center justify-between gap-3">
                   <div className="space-y-0.5">
-                    <span className="text-xs font-bold text-purple-300">Existing Browser Data Found</span>
-                    <p className="text-[11px] text-[#B3AABD]">
+                    <span className="text-xs font-bold text-violet-800 dark:text-purple-300">Existing Browser Data Found</span>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
                       Found {browserDataCount} catalog entries in browser storage. Move them into this library file?
                     </p>
                   </div>
-                  <button
+                  <Button
                     type="button"
+                    variant="default"
+                    size="sm"
+                    loading={isMigrating}
                     onClick={handleMigrateBrowserData}
                     disabled={isMigrating}
-                    className="px-3.5 py-2 rounded-[8px] bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold cursor-pointer transition-colors shrink-0 disabled:opacity-50"
                   >
                     {isMigrating ? 'Moving...' : 'Move into Library File'}
-                  </button>
+                  </Button>
                 </div>
               )}
 
               {/* Execution Error Notice */}
               {executionError && (
-                <div className="p-3 rounded-[8px] bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs">
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs">
                   {executionError}
                 </div>
               )}
@@ -777,34 +790,30 @@ export const StorageLocationModal: React.FC<StorageLocationModalProps> = ({
 
         {/* Footer Actions */}
         {!creationSuccessStatus && (
-          <div className="px-6 py-4 border-t border-white/[0.08] bg-white/[0.01] flex items-center justify-between shrink-0">
-            <button
+          <div className="px-6 pb-5 pt-4 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-end gap-2.5 shrink-0">
+            <Button
               type="button"
+              variant="light-white"
               onClick={onClose}
               disabled={isExecuting}
-              className="px-4 h-10 rounded-[10px] bg-white/[0.06] hover:bg-white/[0.1] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
             >
               Cancel
-            </button>
+            </Button>
 
-            <button
+            <Button
               type="button"
+              variant="default"
+              loading={isExecuting}
               onClick={handleContinue}
               disabled={
                 isExecuting ||
                 (setupOption === 'create_new' && !checklist?.canProceed) ||
                 (setupOption === 'open_existing' && !existingFileBytes)
               }
-              className={`px-6 h-10 rounded-[10px] text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-all cursor-pointer ${
-                (setupOption === 'create_new' && checklist?.canProceed) ||
-                (setupOption === 'open_existing' && Boolean(existingFileBytes))
-                  ? 'bg-[#BC881B] hover:bg-[#A67515] text-white shadow-lg shadow-[#BC881B]/20'
-                  : 'bg-white/5 border border-white/10 text-white/30 cursor-not-allowed'
-              }`}
             >
               <span>{setupOption === 'create_new' ? 'Continue & Create Library' : 'Open & Mount Library'}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+              <ArrowRight className="w-4 h-4" strokeWidth={2} />
+            </Button>
           </div>
         )}
       </div>

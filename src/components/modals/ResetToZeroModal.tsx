@@ -13,11 +13,13 @@ import {
   CalendarClock, 
   Camera,
   ArrowRight,
-  Loader2,
   Check
 } from 'lucide-react';
 import { ResetToZeroService, DeletionSummary, ResetToZeroResult } from '../../services/resetToZeroService';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
+import { Button } from '../ui/cnippet-button';
+import { GradientOperationOverlay } from '../ui/GradientOperationOverlay';
+import { TwinOrbit } from '../ui/twin-orbit';
 
 interface ResetToZeroModalProps {
   isOpen: boolean;
@@ -39,23 +41,37 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [progressStage, setProgressStage] = useState('');
+  const [resetStartedAt, setResetStartedAt] = useState<number>(() => Date.now());
   const [resetResult, setResetResult] = useState<ResetToZeroResult | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
   const [undoStatus, setUndoStatus] = useState<string | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setSummary(ResetToZeroService.getDeletionSummary());
-      setConfirmText('');
-      setResetSettings(false);
-      setSheetAction('fresh_sheet');
-      setIsProcessing(false);
-      setProgressPct(0);
-      setProgressStage('');
-      setResetResult(null);
-      setIsUndoing(false);
-      setUndoStatus(null);
-    }
+    if (!isOpen) return;
+    let cancelled = false;
+
+    setSummary(ResetToZeroService.getDeletionSummary());
+    setConfirmText('');
+    setResetSettings(false);
+    setSheetAction('fresh_sheet');
+    setIsProcessing(false);
+    setProgressPct(0);
+    setProgressStage('');
+    setResetResult(null);
+    setIsUndoing(false);
+    setUndoStatus(null);
+
+    void ResetToZeroService.getDeletionSummaryAsync()
+      .then((asyncSummary) => {
+        if (!cancelled) {
+          setSummary(asyncSummary);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen]);
 
   if (!isOpen || typeof document === 'undefined') return null;
@@ -65,9 +81,15 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
   const handleExecuteReset = async () => {
     if (!isConfirmValid || isProcessing) return;
 
+    setResetStartedAt(Date.now());
     setIsProcessing(true);
     setProgressPct(5);
-    setProgressStage('Starting reset sequence...');
+    setProgressStage('Preparing library database reset...');
+
+    // Yield one paint frame so the animated gradient overlay renders immediately before storage wipe
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => setTimeout(resolve, 50));
+    });
 
     try {
       const res = await ResetToZeroService.executeResetToZero({
@@ -80,12 +102,16 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
         },
       });
 
-      setResetResult(res);
-      setIsProcessing(false);
-
       if (res.success) {
+        setProgressPct(100);
+        setProgressStage('Reset Complete — 0 records verified');
+        await new Promise<void>((resolve) => setTimeout(resolve, 400));
+        setResetResult(res);
+        setIsProcessing(false);
         onResetComplete(res);
       } else {
+        setResetResult(res);
+        setIsProcessing(false);
         notifyGlassToast({
           type: 'danger',
           title: 'Reset Failed',
@@ -150,41 +176,63 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
     }
   };
 
+  if (isProcessing) {
+    return (
+      <GradientOperationOverlay
+        visible={isProcessing}
+        variant="danger"
+        title="Resetting Library Database..."
+        doneTitle="Database Reset Complete"
+        stage={progressStage || 'Preparing library database reset...'}
+        pct={progressPct}
+        startedAt={resetStartedAt}
+        recordCounterText={
+          summary && summary.booksCount > 0
+            ? `${summary.booksCount.toLocaleString()} books`
+            : undefined
+        }
+      />
+    );
+  }
+
   return createPortal(
     <div
       onClick={() => {
         if (!isProcessing && !isUndoing) onClose();
       }}
-      className="ulm-modal-backdrop fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-4 bg-slate-900/35 dark:bg-[#090514]/80 backdrop-blur-xl backdrop-saturate-[180%]"
+      className="fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
     >
-      <div 
-        className="ulm-modal-dialog ulm-preserve-glass relative w-full max-w-[520px] rounded-[24px] p-6 bg-gradient-to-br from-white/95 via-white/90 to-white/85 dark:from-[#1C1132]/95 dark:via-[#140C26]/95 dark:to-[#0E081C]/95 backdrop-blur-2xl backdrop-saturate-[190%] border border-slate-200/90 dark:border-rose-500/30 shadow-[0_24px_64px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_64px_rgba(0,0,0,0.75)] text-slate-900 dark:text-white overflow-hidden flex flex-col max-h-[92vh]"
+      <div
+        className="ulm-glass-modal-65 relative w-full max-w-[520px] rounded-[26px] p-6 text-slate-900 dark:text-white overflow-hidden flex flex-col max-h-[92vh]"
         onClick={e => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="pb-4 border-b border-slate-200/80 dark:border-white/[0.10] flex items-center justify-between shrink-0">
+        <div className="pb-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0">
-              <ShieldAlert className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-5 h-5" strokeWidth={2} />
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight font-['Plus_Jakarta_Sans']">
                 {resetResult?.success ? 'Reset Complete & Verified' : 'Reset Library Database to Zero'}
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-300/80 mt-0.5">
-                {resetResult?.success 
-                  ? 'All library tables and data files have been purged. Self-check verified.' 
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                {resetResult?.success
+                  ? 'All library tables and data files have been purged. Self-check verified.'
                   : 'Permanently purge all books, members, loans, and caches with automatic verified backup.'}
               </p>
             </div>
           </div>
           {!isProcessing && !isUndoing && (
-            <button
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
               onClick={onClose}
-              className="w-8 h-8 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              aria-label="Close"
             >
-              <X className="w-4 h-4" />
-            </button>
+              <X className="w-4 h-4" strokeWidth={2} />
+            </Button>
           )}
         </div>
 
@@ -242,7 +290,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                 </div>
 
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
-                  Verified: Data files refreshed with clean headers, search index cleared, and next volume confirmed to receive accession 1 with barcode ULM-00001.
+                  Verified: Data files refreshed with clean headers, search index cleared, and next volume confirmed to start at accession #1.
                 </p>
               </div>
 
@@ -255,15 +303,17 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                       Restores all books, members, loans, and settings from the verified pre-reset snapshot.
                     </p>
                   </div>
-                  <button
+                  <Button
                     type="button"
+                    variant="default"
+                    size="sm"
+                    loading={isUndoing}
                     onClick={handleUndo}
                     disabled={isUndoing}
-                    className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    {isUndoing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                    <RotateCcw className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>{isUndoing ? 'Undoing Reset...' : 'Undo Reset'}</span>
-                  </button>
+                  </Button>
                 </div>
               )}
 
@@ -284,7 +334,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                     High Risk: Complete Library Data Wipe
                   </h4>
                   <p className="text-xs text-rose-900/85 dark:text-rose-100/80 leading-relaxed">
-                    This will delete all books, barcodes, members, photos, circulation loans, fines, import batches, and search caches. The next accession counter will reset to 1 (ULM-00001).
+                    This will delete all books, barcodes, members, photos, circulation loans, fines, import batches, and branding caches, then launch the clean 4-step Onboarding Wizard.
                   </p>
                 </div>
               </div>
@@ -302,10 +352,10 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                         <BookOpen className="w-3.5 h-3.5 text-purple-600 dark:text-purple-300" />
                       </div>
                       <span className="font-['Space_Grotesk'] text-[18px] font-bold tabular-nums text-slate-900 dark:text-white leading-tight mt-1">
-                        {summary.booksCount}
+                        {summary.booksCount.toLocaleString()}
                       </span>
                       <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                        {summary.copiesCount} Copies
+                        {summary.copiesCount.toLocaleString()} Copies
                       </span>
                     </div>
 
@@ -315,7 +365,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                         <Users className="w-3.5 h-3.5 text-sky-600 dark:text-sky-300" />
                       </div>
                       <span className="font-['Space_Grotesk'] text-[18px] font-bold tabular-nums text-slate-900 dark:text-white leading-tight mt-1">
-                        {summary.borrowersCount}
+                        {summary.borrowersCount.toLocaleString()}
                       </span>
                       <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                         Registered
@@ -328,7 +378,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                         <CalendarClock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-300" />
                       </div>
                       <span className="font-['Space_Grotesk'] text-[18px] font-bold tabular-nums text-slate-900 dark:text-white leading-tight mt-1">
-                        {summary.transactionsCount}
+                        {summary.transactionsCount.toLocaleString()}
                       </span>
                       <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                         Circulation
@@ -341,7 +391,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                         <Camera className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-300" />
                       </div>
                       <span className="font-['Space_Grotesk'] text-[18px] font-bold tabular-nums text-slate-900 dark:text-white leading-tight mt-1">
-                        {summary.photosCount}
+                        {summary.photosCount.toLocaleString()}
                       </span>
                       <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                         Cached
@@ -438,7 +488,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                 <div className="space-y-2 p-4 rounded-2xl bg-slate-900/10 dark:bg-black/40 border border-slate-200 dark:border-white/[0.10] animate-in fade-in">
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-slate-900 dark:text-white font-semibold flex items-center gap-2">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-500" />
+                      <TwinOrbit size="xs" variant="danger" aria-hidden="true" />
                       <span>{progressStage}</span>
                     </span>
                     <span className="text-rose-600 dark:text-rose-400 font-mono font-bold">{progressPct}%</span>
@@ -466,15 +516,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                     <label htmlFor="reset-confirm-input" className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                       Type <span className="font-mono text-rose-600 dark:text-rose-400 font-bold bg-rose-500/10 px-1.5 py-0.5 rounded border border-rose-500/20">RESET</span> to confirm:
                     </label>
-                    {!isConfirmValid ? (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmText('RESET')}
-                        className="text-[11px] font-mono font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
-                      >
-                        Click to fill &quot;RESET&quot;
-                      </button>
-                    ) : (
+                    {isConfirmValid && (
                       <span className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
                         <Check className="w-3 h-3" /> Confirmed
                       </span>
@@ -492,11 +534,7 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
                       }
                     }}
                     placeholder="Type RESET"
-                    className={`ulm-compact-control w-full h-10 font-['JetBrains_Mono'] text-[13px] font-bold tracking-widest uppercase bg-white/90 dark:bg-white/[0.06] border rounded-xl px-3.5 py-2 text-slate-900 dark:text-white focus:outline-none transition-all ${
-                      isConfirmValid
-                        ? 'border-emerald-500/70 ring-2 ring-emerald-500/20'
-                        : 'border-slate-300 dark:border-white/[0.15] focus:border-rose-500/70'
-                    }`}
+                    className="w-full h-10 px-3.5 rounded-xl text-[13px] font-['JetBrains_Mono'] font-bold tracking-widest uppercase outline-none transition-all bg-white/88 border border-slate-300/90 text-slate-900 placeholder:text-slate-400 focus:border-violet-600 focus:ring-4 focus:ring-violet-500/15 dark:bg-[#0b071b]/80 dark:border-white/15 dark:text-white dark:placeholder:text-slate-400 dark:focus:border-amber-400/80 dark:focus:ring-4 dark:focus:ring-amber-400/15"
                     autoComplete="off"
                     autoFocus
                   />
@@ -507,59 +545,39 @@ export const ResetToZeroModal: React.FC<ResetToZeroModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="-mx-6 -mb-6 mt-2 px-6 py-4 bg-slate-100/75 dark:bg-white/[0.035] border-t border-slate-200/90 dark:border-white/[0.10] flex items-center justify-between shrink-0">
+        <div className="mt-5 pt-4 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-end gap-2.5 shrink-0">
           {resetResult?.success ? (
-            <div className="w-full flex flex-wrap items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={onClose}
-                className="h-[40px] px-4 !rounded-xl inline-flex items-center justify-center gap-2 bg-white/90 hover:bg-white dark:bg-white/[0.08] dark:hover:bg-white/[0.14] border border-slate-300/90 dark:border-white/[0.16] text-slate-800 dark:text-slate-100 text-[12.5px] font-semibold shadow-xs transition-all cursor-pointer whitespace-nowrap"
-              >
+            <>
+              <Button type="button" variant="light-white" onClick={onClose}>
                 Close &amp; Stay Here
-              </button>
-              <button
-                type="button"
-                onClick={onGoToStartScreen}
-                className="h-[40px] px-5 !rounded-xl inline-flex items-center justify-center gap-2 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 border border-amber-300/50 !text-slate-950 text-[12px] font-bold uppercase tracking-wider shadow-[0_6px_18px_rgba(245,158,11,0.30)] transition-all cursor-pointer whitespace-nowrap"
-              >
-                <span className="!text-slate-950">Go to Start Screen</span>
-                <ArrowRight className="w-4 h-4 !text-slate-950 shrink-0" />
-              </button>
-            </div>
+              </Button>
+              <Button type="button" variant="default" onClick={onGoToStartScreen}>
+                <span>Go to Start Screen</span>
+                <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={2} />
+              </Button>
+            </>
           ) : (
-            <div className="w-full flex flex-wrap items-center justify-between gap-3">
-              <button
+            <>
+              <Button
                 type="button"
+                variant="light-white"
                 onClick={onClose}
                 disabled={isProcessing}
-                className="h-[40px] px-4 !rounded-xl inline-flex items-center justify-center gap-2 bg-white/90 hover:bg-white dark:bg-white/[0.08] dark:hover:bg-white/[0.14] border border-slate-300/90 dark:border-white/[0.16] text-slate-800 dark:text-slate-100 text-[12.5px] font-semibold shadow-xs transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
                 Cancel
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
+                variant="destructive"
+                loading={isProcessing}
                 onClick={handleExecuteReset}
                 disabled={!isConfirmValid || isProcessing}
-                className={`h-[40px] px-5 !rounded-xl inline-flex items-center justify-center gap-2 text-[12px] font-bold uppercase tracking-wider transition-all whitespace-nowrap ${
-                  isConfirmValid && !isProcessing
-                    ? 'bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 border border-rose-400/40 !text-white shadow-[0_6px_20px_rgba(225,29,72,0.35)] cursor-pointer'
-                    : 'bg-slate-200/80 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.12] text-slate-400 dark:text-slate-500 cursor-not-allowed'
-                }`}
               >
-                {isProcessing ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin !text-white shrink-0" />
-                    <span className="!text-white">Purging Library Data...</span>
-                  </>
-                ) : (
-                  <>
-                    <Trash2 className={`w-4 h-4 shrink-0 ${isConfirmValid ? '!text-white' : ''}`} />
-                    <span className={isConfirmValid ? '!text-white' : ''}>Reset to Zero</span>
-                  </>
-                )}
-              </button>
-            </div>
+                <Trash2 className="w-4 h-4 shrink-0" strokeWidth={2} />
+                <span>{isProcessing ? 'Purging Library Data...' : 'Reset to Zero'}</span>
+              </Button>
+            </>
           )}
         </div>
       </div>

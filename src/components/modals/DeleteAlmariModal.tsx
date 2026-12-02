@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { Almari, Book } from '../../types/library';
 import { AlmariService } from '../../services/almariService';
+import { Button } from '../ui/cnippet-button';
 
 export interface DeleteAlmariModalProps {
   almari: Almari;
@@ -97,22 +98,22 @@ export const DeleteAlmariModal: React.FC<DeleteAlmariModalProps> = ({
   };
 
   return createPortal(
-    <div 
+    <div
       onClick={onClose}
-      className="fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-4 bg-slate-900/35 dark:bg-[#090514]/80 backdrop-blur-xl backdrop-saturate-[180%] ulm-modal-backdrop"
+      className="fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby="delete-almari-title"
     >
-      <div 
+      <div
         onClick={e => e.stopPropagation()}
-        className="w-full max-w-[540px] rounded-[24px] p-6 bg-gradient-to-br from-white/95 via-white/90 to-white/85 dark:from-[#1C1132]/95 dark:via-[#140C26]/95 dark:to-[#0E081C]/95 backdrop-blur-2xl backdrop-saturate-[190%] border border-slate-200/90 dark:border-rose-500/30 shadow-[0_24px_64px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden flex flex-col max-h-[92vh] ulm-modal-dialog text-slate-900 dark:text-white"
+        className="ulm-glass-modal-65 w-full max-w-[540px] rounded-[26px] p-6 overflow-hidden flex flex-col max-h-[92vh] text-slate-900 dark:text-white"
       >
         {/* Header */}
-        <div className="flex items-center justify-between pb-4 border-b border-slate-200/80 dark:border-white/[0.10]">
+        <div className="flex items-center justify-between pb-4 border-b border-slate-300/70 dark:border-white/12">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0">
-              <Trash2 className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <Trash2 className="w-4 h-4" strokeWidth={2} />
             </div>
             <div>
               <h3 id="delete-almari-title" className="text-[16px] font-bold text-slate-900 dark:text-white leading-snug font-['Plus_Jakarta_Sans']">
@@ -123,14 +124,15 @@ export const DeleteAlmariModal: React.FC<DeleteAlmariModalProps> = ({
               </p>
             </div>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer"
             aria-label="Close"
           >
-            <X className="w-4 h-4 stroke-[2.5]" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
         {/* Scrollable Body */}
@@ -167,17 +169,17 @@ export const DeleteAlmariModal: React.FC<DeleteAlmariModalProps> = ({
           {/* Placement Choice (if books exist) */}
           {hasBooks ? (
             <div className="space-y-3 pt-1">
-              <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 tracking-wide">
+              <label className="block text-[10.5px] font-bold uppercase tracking-[0.06em] text-slate-700 dark:text-slate-200 mb-1.5">
                 Where should the {placedBooks.length} placed books go?
               </label>
 
               <div className="space-y-2.5">
                 {/* Option A: Move to another Almari */}
-                <label 
+                <label
                   className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex items-start gap-3 ${
                     action === 'move'
-                      ? 'bg-amber-500/10 border-amber-500/40'
-                      : 'bg-white/60 dark:bg-white/[0.03] border-slate-200/80 dark:border-white/[0.10]'
+                      ? 'bg-violet-500/10 border-violet-500/35 dark:bg-amber-400/10 dark:border-amber-400/35'
+                      : 'bg-white/60 dark:bg-white/[0.04] border-slate-300/80 dark:border-white/12'
                   }`}
                 >
                   <input
@@ -190,7 +192,7 @@ export const DeleteAlmariModal: React.FC<DeleteAlmariModalProps> = ({
                         setTargetAlmariId(availableAlmaris[0].id);
                       }
                     }}
-                    className="accent-amber-600 mt-1 cursor-pointer"
+                    className="accent-violet-700 dark:accent-amber-400 mt-1 cursor-pointer"
                   />
                   <div className="flex-1 min-w-0">
                     <span className="font-bold text-slate-900 dark:text-white block">Move the books to another almari</span>
@@ -203,7 +205,7 @@ export const DeleteAlmariModal: React.FC<DeleteAlmariModalProps> = ({
                         <select
                           value={targetAlmariId}
                           onChange={e => setTargetAlmariId(e.target.value)}
-                          className="w-full h-9 px-3 bg-white dark:bg-[#19112D] border border-amber-500/50 rounded-xl text-[12px] font-mono font-bold text-slate-900 dark:text-white focus:outline-none cursor-pointer"
+                          className="w-full h-10 px-3.5 rounded-xl text-[13px] font-mono font-medium outline-none transition-all bg-white/88 border border-slate-300/90 text-slate-900 focus:border-violet-600 focus:ring-4 focus:ring-violet-500/15 dark:bg-[#0b071b]/80 dark:border-white/15 dark:text-white dark:focus:border-amber-400/80 dark:focus:ring-4 dark:focus:ring-amber-400/15 cursor-pointer"
                         >
                           {availableAlmaris.map(a => (
                             <option key={a.id} value={a.id}>
@@ -217,11 +219,11 @@ export const DeleteAlmariModal: React.FC<DeleteAlmariModalProps> = ({
                 </label>
 
                 {/* Option B: Leave Unassigned */}
-                <label 
+                <label
                   className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex items-start gap-3 ${
                     action === 'unassign'
-                      ? 'bg-amber-500/10 border-amber-500/40'
-                      : 'bg-white/60 dark:bg-white/[0.03] border-slate-200/80 dark:border-white/[0.10]'
+                      ? 'bg-violet-500/10 border-violet-500/35 dark:bg-amber-400/10 dark:border-amber-400/35'
+                      : 'bg-white/60 dark:bg-white/[0.04] border-slate-300/80 dark:border-white/12'
                   }`}
                 >
                   <input
@@ -271,25 +273,17 @@ export const DeleteAlmariModal: React.FC<DeleteAlmariModalProps> = ({
           )}
 
           {/* Footer Actions */}
-          <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200/80 dark:border-white/[0.10]">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 h-10 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-700 dark:text-white text-xs font-bold transition-colors cursor-pointer"
-            >
+          <div className="mt-5 pt-4 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-end gap-2.5">
+            <Button type="button" variant="light-white" onClick={onClose}>
               Cancel
-            </button>
-            <button
+            </Button>
+            <Button
               type="submit"
-              className={`px-5 h-10 rounded-xl text-xs font-bold transition-all inline-flex items-center gap-2 cursor-pointer ${
-                canDelete
-                  ? 'bg-rose-600 hover:bg-rose-500 !text-white shadow-lg shadow-rose-600/30'
-                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
-              }`}
+              variant={canDelete ? 'destructive' : 'destructive-outline'}
             >
-              <Trash2 className="w-4 h-4" />
+              <Trash2 className="w-4 h-4" strokeWidth={2} />
               <span>Delete Almari</span>
-            </button>
+            </Button>
           </div>
         </form>
       </div>

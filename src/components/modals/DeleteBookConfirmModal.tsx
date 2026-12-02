@@ -11,6 +11,8 @@ import {
   Loader2,
 } from 'lucide-react';
 import { Book, Transaction } from '../../types/library';
+import { Button } from '../ui/cnippet-button';
+import { getSanitizedShortCode } from '../../utils/themeTransition';
 
 interface DeleteBookConfirmModalProps {
   book?: Book | null;
@@ -153,20 +155,20 @@ export const DeleteBookConfirmModal: React.FC<DeleteBookConfirmModalProps> = ({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 modal-backdrop ulm-modal-backdrop bg-slate-900/35 dark:bg-slate-950/78 backdrop-blur-md"
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
       onClick={() => {
         if (!isDeleting) onClose();
       }}
     >
       <div
-        className="ulm-modal-dialog ulm-preserve-glass w-full max-w-lg rounded-[24px] bg-gradient-to-br from-white/95 via-white/90 to-white/85 dark:from-[#1A102E]/95 dark:via-[#140C24]/95 dark:to-[#0F081C]/95 backdrop-blur-2xl border border-rose-300/70 dark:border-rose-500/40 shadow-[0_24px_70px_rgba(15,23,42,0.3)] dark:shadow-[0_24px_70px_rgba(0,0,0,0.82)] overflow-hidden flex flex-col max-h-[92vh] text-slate-900 dark:text-white"
+        className="ulm-glass-modal-65 w-full max-w-lg rounded-[26px] overflow-hidden flex flex-col max-h-[92vh] text-slate-900 dark:text-white"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Crisp Architectural Top Header (Zero Oval Clipping) */}
-        <div className="px-6 py-4 bg-rose-500/[0.09] dark:bg-rose-950/45 border-b border-rose-200/75 dark:border-rose-500/25 flex items-center justify-between gap-3 shrink-0">
+        {/* Crisp Architectural Top Header */}
+        <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center shrink-0">
-              <Trash2 className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <Trash2 className="w-4 h-4" strokeWidth={2} />
             </div>
             <div className="min-w-0">
               <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-tight truncate">
@@ -182,14 +184,15 @@ export const DeleteBookConfirmModal: React.FC<DeleteBookConfirmModalProps> = ({
             </div>
           </div>
 
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl bg-slate-900/[0.06] hover:bg-slate-900/[0.12] dark:bg-white/[0.08] dark:hover:bg-white/[0.16] border border-slate-200/80 dark:border-white/[0.12] text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer shrink-0"
             aria-label="Close dialog"
           >
-            <X className="w-4 h-4" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
         {/* Modal Body */}
@@ -214,7 +217,7 @@ export const DeleteBookConfirmModal: React.FC<DeleteBookConfirmModalProps> = ({
                 ) : null}
                 <div className="relative z-0 h-full flex flex-col justify-between text-[7px] leading-tight select-none">
                   <span className="font-mono text-[6.5px] text-[#FFD147] font-bold uppercase tracking-wider">
-                    ULM
+                    {getSanitizedShortCode() || 'LIB'}
                   </span>
                   <span
                     data-preserve-white="true"
@@ -293,7 +296,7 @@ export const DeleteBookConfirmModal: React.FC<DeleteBookConfirmModalProps> = ({
 
           {/* Active Loans Guard with Optional Force-Close Loan & Delete */}
           {hasActiveLoans && (
-            <div className="p-4 bg-amber-500/12 border border-amber-500/40 rounded-2xl space-y-3">
+            <div className="p-4 bg-amber-500/12 border border-amber-500/30 rounded-2xl space-y-3">
               <div className="flex items-start gap-2.5 text-amber-900 dark:text-amber-200">
                 <AlertOctagon className="w-5 h-5 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
                 <div className="space-y-1">
@@ -426,7 +429,7 @@ export const DeleteBookConfirmModal: React.FC<DeleteBookConfirmModalProps> = ({
                   onChange={(e) => setConfirmInput(e.target.value)}
                   placeholder="Type DELETE to confirm"
                   autoFocus
-                  className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white/90 dark:bg-[#110A20]/90 border border-rose-400/45 text-xs font-['JetBrains_Mono'] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-rose-500"
+                  className="w-full h-10 px-3.5 rounded-xl text-[13px] font-['JetBrains_Mono'] font-medium outline-none transition-all bg-white/88 border border-slate-300/90 text-slate-900 placeholder:text-slate-400 focus:border-violet-600 focus:ring-4 focus:ring-violet-500/15 dark:bg-[#0b071b]/80 dark:border-white/15 dark:text-white dark:placeholder:text-slate-400 dark:focus:border-amber-400/80 dark:focus:ring-4 dark:focus:ring-amber-400/15"
                 />
               </div>
             )}
@@ -434,31 +437,24 @@ export const DeleteBookConfirmModal: React.FC<DeleteBookConfirmModalProps> = ({
         </div>
 
         {/* Action Footer */}
-        <div className="px-6 py-4 bg-white/60 dark:bg-black/35 border-t border-slate-200/80 dark:border-white/10 flex items-center justify-between gap-3 shrink-0">
-          <button
+        <div className="px-6 pb-5 pt-4 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-end gap-2.5 shrink-0">
+          <Button
             type="button"
+            variant="light-white"
             onClick={onClose}
             disabled={isDeleting}
-            className="h-10 px-5 rounded-xl bg-slate-900/[0.06] hover:bg-slate-900/[0.11] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] border border-slate-200/80 dark:border-white/[0.12] text-slate-800 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
           >
             Cancel
-          </button>
+          </Button>
 
-          <button
+          <Button
             type="button"
+            variant="destructive"
+            loading={isDeleting}
             onClick={() => void handleDelete()}
             disabled={isDeleteDisabled}
-            className={`h-10 px-5 rounded-xl text-xs font-extrabold flex items-center gap-2 transition-all shadow-md ${
-              isDeleteDisabled
-                ? 'bg-slate-200 dark:bg-white/10 text-slate-400 dark:text-slate-500 cursor-not-allowed'
-                : 'bg-rose-600 hover:bg-rose-700 active:bg-rose-800 !text-white cursor-pointer shadow-rose-600/30'
-            }`}
           >
-            {isDeleting ? (
-              <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-            ) : (
-              <Trash2 className="w-4 h-4 shrink-0" />
-            )}
+            <Trash2 className="w-4 h-4 shrink-0" strokeWidth={2} />
             <span>
               {isDeleting
                 ? 'Deleting & Syncing...'
@@ -482,7 +478,7 @@ export const DeleteBookConfirmModal: React.FC<DeleteBookConfirmModalProps> = ({
                         ? `Confirm Delete (${targetList.length} Books)`
                         : 'Confirm Delete Book'}
             </span>
-          </button>
+          </Button>
         </div>
       </div>
     </div>,

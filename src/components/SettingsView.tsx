@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense } from 'react';
 import { 
   Settings, 
   Save, 
@@ -11,7 +11,6 @@ import {
   FolderOpen,
   Check,
   Sparkles,
-  Loader2,
   Copy,
   ArrowRightLeft,
   ShieldCheck,
@@ -28,8 +27,13 @@ import {
   Layers,
   Library,
   FileCode,
-  Palette
+  Palette,
+  PenTool,
+  Upload,
+  Lock
 } from 'lucide-react';
+import { Button } from './ui/cnippet-button';
+import { TwinOrbit } from './ui/twin-orbit';
 import { CoreSystemDocService } from '../services/coreSystemDocService';
 import { SystemSettings, LinkedSheetInfo } from '../types/library';
 import { LibraryStorage } from '../services/storage';
@@ -41,14 +45,29 @@ import { LibraryFolderService } from '../services/libraryFolderService';
 import { RealStorageService, StorageStatus } from '../services/realStorageService';
 import { ResetToZeroService, UndoResetMeta } from '../services/resetToZeroService';
 import { ResetToZeroModal } from './modals/ResetToZeroModal';
+import { AdminPinModal } from './modals/AdminPinModal';
+import { getLocalTodayIso, hashAdminPin, verifyAdminPin } from '../utils/circulationRules';
 import { syncMasterExcelRegister, downloadMasterExcelRegister } from '../services/libraryStorageAndMigration';
-import { ULM_OFFICIAL_CREST_SRC, syncAppDesktopAndFaviconIcon } from '../constants/ulmOfficialAssets';
-import { ButtonAuditPanel } from './ui/ButtonAuditPanel';
+import { syncAppDesktopAndFaviconIcon } from '../constants/ulmOfficialAssets';
+const ButtonAuditPanel = React.lazy(() =>
+  import('./ui/ButtonAuditPanel').then((m) => ({ default: m.ButtonAuditPanel }))
+);
 import { LiquidPillOverlay } from './ui/liquid-pill-physics';
 import { GroupsSettingsTab } from './settings/GroupsSettingsTab';
 import { AlmarisSettingsTab } from './settings/AlmarisSettingsTab';
 import { AppearanceSettingsTab } from './settings/AppearanceSettingsTab';
-import { saveInstitutionalIdentity } from '../utils/themeTransition';
+import { UniversityProfileTab } from './settings/UniversityProfileTab';
+import {
+  DEFAULT_UNIVERSITY_EMBLEM_DATA_URI,
+  getSanitizedShortCode,
+  normalizeUniversityLogoFile,
+  sanitizeShortCode,
+  saveInstitutionalIdentity,
+} from '../utils/themeTransition';
+import {
+  processSignatureToBlackAndWhite,
+  readSignatureFileAsDataUrl,
+} from '../utils/signatureProcessor';
 import { AlmariService } from '../services/almariService';
 import { syncMasterExcelToDisk } from '../services/masterExcelSync';
 import {
@@ -59,8 +78,16 @@ import {
   saveRepoDirHandle,
   changeLibraryLocationDetailed,
 } from '../services/desktopBridge';
-import { idbSet } from '../services/indexedDbStorage';
+import { idbDelete, idbSet } from '../services/indexedDbStorage';
 import { notifyGlassToast } from './ui/LiquidGlassToast';
+import { GradientOperationOverlay } from './ui/GradientOperationOverlay';
+import {
+  UnlimitedStorageDriver,
+  MAX_IN_MEMORY_RECORDS_THRESHOLD,
+  UNLIMITED_PAGE_SIZE,
+} from '../services/unlimitedStorageDriver';
+import { reconcileBooksWithLoans } from '../services/storage';
+import type { Book } from '../types/library';
 
 interface SettingsViewProps {
   settings: SystemSettings;
@@ -91,15 +118,98 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [copiedPath, setCopiedPath] = useState(false);
   const [moveNotice, setMoveNotice] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [activeSettingsTab, setActiveSettingsTab] = useState<'general' | 'groups' | 'almaris'>('general');
-  const [settingsSection, setSettingsSection] = useState<'branding' | 'hardware' | 'groups' | 'almaris'>('branding');
+  const [settingsSection, setSettingsSection] = useState<'university' | 'branding' | 'hardware' | 'groups' | 'almaris'>('university');
   const [settingsNavAnimTick, setSettingsNavAnimTick] = useState(1);
   const settingsNavRef = React.useRef<HTMLElement | null>(null);
   const settingsNavItemRefs = React.useRef<Record<string, HTMLElement | null>>({});
   const [taxonomyTick, setTaxonomyTick] = useState(0);
   const folderInputRef = React.useRef<HTMLInputElement | null>(null);
+  const brandingLogoInputRef = React.useRef<HTMLInputElement | null>(null);
+  const brandingSigInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [isProcessingBrandingSig, setIsProcessingBrandingSig] = useState(false);
 
-  const handleSelectSettingsSection = (section: 'branding' | 'hardware' | 'groups' | 'almaris') => {
+  // Admin PIN management & Reset-to-Zero security gate
+  const [pinCurrent, setPinCurrent] = useState('');
+  const [pinNew, setPinNew] = useState('');
+  const [pinConfirm, setPinConfirm] = useState('');
+  const [pinStatusMsg, setPinStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [showResetPinGate, setShowResetPinGate] = useState(false);
+
+  // Keep formData synchronized when settings prop updates externally (e.g., backup restore or reset)
+  useEffect(() => {
+    setFormData({ ...settings });
+  }, [settings]);
+
+  // Restore Backup (.zip) Animated Gradient Overlay (z-[120000])
+  const [restoreOverlay, setRestoreOverlay] = useState<{
+    visible: boolean;
+    pct: number;
+    stage: string;
+    startedAt: number;
+    filename: string;
+    recordCounterText?: string;
+  } | null>(null);
+
+  const handleSaveAdminPin = async () => {
+    setPinStatusMsg(null);
+    const hasExisting = Boolean(formData.admin_pin_hash);
+    if (hasExisting) {
+      const ok = await verifyAdminPin(pinCurrent.trim(), formData.admin_pin_hash);
+      if (!ok) {
+        setPinStatusMsg({ type: 'err', text: 'Current Admin PIN is incorrect.' });
+        return;
+      }
+    }
+    const cleanNew = pinNew.trim();
+    if (!/^\d{4,8}$/.test(cleanNew)) {
+      setPinStatusMsg({ type: 'err', text: 'New PIN must be 4 to 8 digits.' });
+      return;
+    }
+    if (cleanNew !== pinConfirm.trim()) {
+      setPinStatusMsg({ type: 'err', text: 'New PIN and confirmation do not match.' });
+      return;
+    }
+    const hashed = await hashAdminPin(cleanNew);
+    const updated: SystemSettings = { ...formData, admin_pin_hash: hashed };
+    setFormData(updated);
+    LibraryStorage.saveSettings(updated);
+    onUpdateSettings(updated);
+    setPinCurrent('');
+    setPinNew('');
+    setPinConfirm('');
+    setPinStatusMsg({ type: 'ok', text: hasExisting ? 'Admin PIN updated successfully.' : 'Admin Security PIN enabled.' });
+    notifyGlassToast({
+      type: 'success',
+      title: 'Admin Security PIN Active',
+      message: 'Destructive actions, fine waivers, and quota overrides now require PIN verification.',
+    });
+  };
+
+  const handleRemoveAdminPin = async () => {
+    setPinStatusMsg(null);
+    if (formData.admin_pin_hash) {
+      const ok = await verifyAdminPin(pinCurrent.trim(), formData.admin_pin_hash);
+      if (!ok) {
+        setPinStatusMsg({ type: 'err', text: 'Enter your current Admin PIN first to disable PIN protection.' });
+        return;
+      }
+    }
+    const updated: SystemSettings = { ...formData, admin_pin_hash: undefined };
+    setFormData(updated);
+    LibraryStorage.saveSettings(updated);
+    onUpdateSettings(updated);
+    setPinCurrent('');
+    setPinNew('');
+    setPinConfirm('');
+    setPinStatusMsg({ type: 'ok', text: 'Admin Security PIN removed.' });
+    notifyGlassToast({
+      type: 'info',
+      title: 'Admin PIN Removed',
+      message: 'Workstation PIN security gate has been disabled.',
+    });
+  };
+
+  const handleSelectSettingsSection = (section: 'university' | 'branding' | 'hardware' | 'groups' | 'almaris') => {
     setSettingsSection(section);
     setSettingsNavAnimTick((t) => t + 1);
   };
@@ -141,10 +251,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return loc.folderPath && loc.folderPath.trim() ? loc.folderPath.trim() : null;
   });
   const storageConfig = LibraryStorage.getStorageLocation();
-  const effectiveFolderPath = desktopRepoPath || storageConfig.folderPath || 'Documents\\ULM Library';
+  const effectiveFolderPath = desktopRepoPath || storageConfig.folderPath || 'Documents\\Digital Library Data';
   const currentDbPath = effectiveFolderPath
     ? `${effectiveFolderPath}\\Library.ulmlib`
-    : (formData.db_path || 'Documents\\ULM Library\\Library.ulmlib');
+    : (formData.db_path || 'Documents\\Digital Library Data\\Library.ulmlib');
 
   const [realStorageStatus, setRealStorageStatus] = useState<StorageStatus | null>(null);
   const [isCheckingLibraryFile, setIsCheckingLibraryFile] = useState<boolean>(false);
@@ -217,7 +327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, []);
 
   const applySelectedLocationPath = async (selectedPath: string, noticeSuffix?: string) => {
-    const cleanPath = (selectedPath || '').trim() || 'Documents\\ULM Library Data';
+    const cleanPath = (selectedPath || '').trim() || 'Documents\\Digital Library Data';
     setDesktopRepoPath(cleanPath);
     try {
       localStorage.setItem('ulm_library_repo_path_v1', cleanPath);
@@ -244,8 +354,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ).catch(() => {});
     setLocationNotice(
       noticeSuffix
-        ? `✓ Path updated · ${cleanPath} ${noticeSuffix}`
-        : `✓ Path updated · ${cleanPath}`
+        ? `Path updated · ${cleanPath} ${noticeSuffix}`
+        : `Path updated · ${cleanPath}`
     );
     await refreshRealStorageStatus();
     notifyGlassToast({
@@ -525,7 +635,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleOpenFolder = async () => {
-    const targetFolder = effectiveFolderPath || 'Documents\\ULM Library';
+    const targetFolder = effectiveFolderPath || 'Documents\\Digital Library Data';
     if (isDesktopRuntime()) {
       const opened = await openRepoFolder(targetFolder);
       if (opened) {
@@ -587,10 +697,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleOpenLibraryPackage = async (file: File) => {
+    const startedAt = Date.now();
+    const displayFilename = `${file.name} · ${(file.size / (1024 * 1024)).toFixed(1)} MB`;
     setPackageNotice('Validating package manifest and SHA-256 signatures...');
+    setRestoreOverlay({
+      visible: true,
+      pct: 3,
+      stage: 'Reading backup archive from disk...',
+      startedAt,
+      filename: displayFilename,
+    });
+
+    // Yield one animation frame so the animated gradient overlay paints BEFORE heavy ZIP/SHA-256 work
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => setTimeout(resolve, 50));
+    });
+
     try {
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
+      setRestoreOverlay((prev) =>
+        prev ? { ...prev, pct: 8, stage: 'Validating backup manifest and SHA-256 signatures...' } : prev
+      );
       const val = await UsbBackupService.validateBackupZip(bytes);
       if (!val.valid) {
         setPackageNotice(`Invalid package: ${val.errors.join(' | ')}`);
@@ -604,10 +732,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       const res = await UsbBackupService.importFromUsb(bytes, 'REPLACE', (pct, stage) => {
         setPackageNotice(`${stage} (${pct}%)`);
+        const countMatch = stage.match(/\(([0-9,]+(?:\s*\/\s*[0-9,]+)?)\)/);
+        setRestoreOverlay((prev) =>
+          prev
+            ? {
+                ...prev,
+                pct: Math.max(prev.pct, Math.min(97, pct)),
+                stage,
+                recordCounterText: countMatch ? `${countMatch[1]} books` : prev.recordCounterText,
+              }
+            : prev
+        );
       });
       if (res.success) {
-        await LibraryFolderService.saveDatabaseFile();
-        await LibraryFolderService.refreshDataFiles(true);
+        const freshStats = await UnlimitedStorageDriver.refreshStats().catch(() =>
+          UnlimitedStorageDriver.getStats().catch(() => null)
+        );
+        const freshTotal = Math.max(freshStats?.totalBooks || 0, res.booksImported || 0);
+        const activeLoans = LibraryStorage.getTransactions();
+
+        let syncBooks: Book[] = [];
+        if (freshTotal > MAX_IN_MEMORY_RECORDS_THRESHOLD) {
+          const page1 = await UnlimitedStorageDriver.queryPage<Book>(
+            'books',
+            { sortBy: 'newest' },
+            { offset: 0, limit: UNLIMITED_PAGE_SIZE }
+          ).catch(() => null);
+          syncBooks = reconcileBooksWithLoans(page1?.rows || [], activeLoans);
+        } else {
+          await LibraryFolderService.saveDatabaseFile();
+          await LibraryFolderService.refreshDataFiles(true);
+          syncBooks = reconcileBooksWithLoans(await LibraryStorage.loadAllBooksFromDb(), activeLoans);
+        }
+
+        const verifiedTotal = Math.max(freshTotal, syncBooks.length);
+        window.dispatchEvent(new CustomEvent('ulm-branding-sync'));
+        window.dispatchEvent(
+          new CustomEvent('ulm-library-sync', {
+            detail: {
+              books: syncBooks,
+              loans: activeLoans,
+              totalBooksInDb: verifiedTotal,
+              totalDbBooksCount: verifiedTotal,
+              reason: 'backup_restore',
+              timestamp: Date.now(),
+            },
+          })
+        );
+        window.dispatchEvent(new CustomEvent('ulm-library-data-changed'));
+
+        setRestoreOverlay((prev) =>
+          prev
+            ? {
+                ...prev,
+                pct: 100,
+                stage: `Restored ${verifiedTotal.toLocaleString()} books & ${res.membersImported.toLocaleString()} members`,
+                recordCounterText: `${verifiedTotal.toLocaleString()} books`,
+              }
+            : prev
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, 400));
+
         setPackageNotice(res.message);
         notifyGlassToast({
           type: 'success',
@@ -633,6 +818,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         meta: file.name,
       });
     } finally {
+      setRestoreOverlay(null);
       setTimeout(() => setPackageNotice(null), 5000);
     }
   };
@@ -695,19 +881,101 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleBrandingSignatureUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsProcessingBrandingSig(true);
+    try {
+      const rawDataUrl = await readSignatureFileAsDataUrl(file);
+      const processedPng = await processSignatureToBlackAndWhite(rawDataUrl, 185);
+      void idbSet('ulm_raw_signature_upload_v1', rawDataUrl).catch(() => {});
+      const shortCode = sanitizeShortCode(formData.short_code, formData.university_name);
+      const updated: SystemSettings = {
+        ...formData,
+        short_code: shortCode,
+        signatory_signature_data_uri: processedPng,
+      };
+      setFormData(updated);
+      saveInstitutionalIdentity(
+        {
+          universityName: updated.university_name,
+          shortCode,
+          libraryDepartmentName: updated.library_name || updated.library_department_name,
+          campusAddress: updated.campus_address,
+          phone: updated.phone,
+          email: updated.email,
+          signatoryTitle: updated.signatory_title || 'Chief Librarian',
+          signatory_signature_data_uri: processedPng,
+          customLogoDataUri: updated.custom_logo_data_uri || updated.customLogoDataUri || undefined,
+          customCrestUrl: updated.custom_logo_data_uri || updated.customLogoDataUri || null,
+        },
+        false
+      );
+      LibraryStorage.saveSettings(updated);
+      onUpdateSettings(updated);
+      notifyGlassToast({
+        type: 'success',
+        title: 'B&W Signature Synced',
+        message: 'Transparent Black & White signatory signature applied to CR80 ID Cards & PDFs.',
+      });
+    } catch (err: any) {
+      notifyGlassToast({
+        type: 'danger',
+        title: 'Signature Upload Failed',
+        message: err?.message || 'Could not process the selected signature file.',
+      });
+    } finally {
+      setIsProcessingBrandingSig(false);
+    }
+  };
+
+  const handleRemoveBrandingSignature = () => {
+    void idbDelete('ulm_raw_signature_upload_v1').catch(() => {});
+    const updated: SystemSettings = {
+      ...formData,
+      signatory_signature_data_uri: undefined,
+    };
+    setFormData(updated);
+    saveInstitutionalIdentity(
+      {
+        signatory_signature_data_uri: undefined,
+      },
+      false
+    );
+    LibraryStorage.saveSettings(updated);
+    onUpdateSettings(updated);
+    notifyGlassToast({
+      type: 'info',
+      title: 'Signature Removed',
+      message: 'Authorized signatory signature cleared from CR80 cards and certificates.',
+    });
+  };
+
   const handleSave = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setIsSaving(true);
-    const updated: SystemSettings = { ...formData };
+    const shortCode = sanitizeShortCode(formData.short_code, formData.university_name);
+    const updated: SystemSettings = {
+      ...formData,
+      short_code: shortCode,
+      library_department_name: formData.library_name || formData.library_department_name,
+    };
     LibraryStorage.saveSettings(updated);
     const syncedIdentity = saveInstitutionalIdentity({
       universityName: updated.university_name,
+      shortCode,
       libraryDepartmentName: updated.library_name,
       campusAddress: updated.campus_address,
+      phone: updated.phone,
+      email: updated.email,
+      signatoryTitle: updated.signatory_title || 'Chief Librarian',
+      signatory_signature_data_uri: updated.signatory_signature_data_uri,
       contactPhone: updated.phone,
       circulationEmail: updated.email,
       workstationNodeId: updated.station_id,
-      customCrestUrl: updated.customLogoDataUri || null,
+      customLogoDataUri: updated.custom_logo_data_uri || updated.customLogoDataUri || undefined,
+      customCrestUrl: updated.custom_logo_data_uri || updated.customLogoDataUri || null,
     });
     if (typeof document !== 'undefined') {
       document.title = `${syncedIdentity.universityName} — ${syncedIdentity.libraryDepartmentName}`;
@@ -717,7 +985,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       type: 'success',
       title: 'Preferences & Branding Saved',
       message: 'Workstation appearance, scaling, and institutional identity synchronized.',
-      meta: `${syncedIdentity.universityName} · Node ${updated.station_id || 'ULM-01'}`,
+      meta: `${syncedIdentity.universityName} · Node ${updated.station_id || 'LMS-WIN-01'}`,
     });
     setTimeout(() => {
       setIsSaving(false);
@@ -747,7 +1015,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    const fileName = `ULM_LMS_Database_Snapshot_${new Date().toISOString().split('T')[0]}.json`;
+    const prefix = getSanitizedShortCode();
+    const fileName = `${prefix}_LMS_Database_Snapshot_${getLocalTodayIso()}.json`;
     link.download = fileName;
     link.click();
     URL.revokeObjectURL(url);
@@ -796,15 +1065,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleDownloadLibraryData = async () => {
     try {
-      await LibraryDataFilesService.downloadLibraryDataXlsx();
-      setMoveNotice('Downloaded comprehensive LibraryData.xlsx workbook.');
+      const res = await LibraryDataFilesService.downloadLibraryDataXlsx();
+      setMoveNotice(res.message);
       notifyGlassToast({
-        type: 'success',
-        title: 'Library Workbook Exported',
-        message: 'Downloaded comprehensive LibraryData.xlsx workbook.',
-        meta: 'LibraryData.xlsx',
+        type: res.format === 'csv_fallback' ? 'warning' : 'success',
+        title: res.format === 'csv_fallback' ? 'Exported Full Lossless CSV' : 'Library Workbook Exported',
+        message: res.message,
+        meta: res.filename,
       });
-      setTimeout(() => setMoveNotice(null), 3500);
+      setTimeout(() => setMoveNotice(null), 5000);
     } catch (e: any) {
       setMoveNotice(`Failed to export LibraryData.xlsx: ${e.message}`);
       notifyGlassToast({
@@ -820,14 +1089,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setIsExportingZip(true);
     try {
       const res = await UsbBackupService.exportToUsb((pct, stage) => {
-        setMoveNotice(`Packaging Transfer ZIP (${pct}%)...`);
+        setMoveNotice(`Packaging Transfer ZIP (${pct}%): ${stage}`);
       });
       if (res.success) {
-        setMoveNotice(`ZIP Transfer Archive saved successfully (${res.filename}).`);
+        setMoveNotice(res.message || `ZIP Transfer Archive saved successfully (${res.filename}).`);
         notifyGlassToast({
           type: 'success',
           title: 'ZIP Archive Exported',
-          message: 'Saved full portable library transfer archive.',
+          message: res.message || 'Saved full portable library transfer archive.',
           meta: res.filename,
         });
       } else {
@@ -879,8 +1148,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* 1. Clean Minimal Top Header Banner — Frosted Crystal Shell */}
         <div className="ulm-preserve-glass rounded-[26px] px-6 py-4 bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-white/[0.08] dark:via-white/[0.035] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[180%] border border-slate-200/85 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.85),0_10px_28px_rgba(15,23,42,0.06)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_10px_28px_rgba(0,0,0,0.28)] flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-amber-500/20 to-purple-500/15 dark:from-amber-400/20 dark:to-purple-500/20 border border-amber-500/35 dark:border-amber-400/30 flex items-center justify-center text-amber-600 dark:text-amber-300 shrink-0 shadow-2xs">
-              <Settings className="w-5 h-5 stroke-[2]" />
+            <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+              <Settings className="w-[18px] h-[18px] stroke-[1.9]" />
             </div>
             <div className="min-w-0">
               <h2 className="font-['Plus_Jakarta_Sans'] text-[18px] font-bold text-slate-900 dark:text-white tracking-tight leading-tight">
@@ -892,38 +1161,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={isSaving}
-            className={`h-10 px-5 rounded-xl font-['Plus_Jakarta_Sans'] text-[12.5px] font-bold transition-all duration-150 inline-flex items-center justify-center gap-2 cursor-pointer shadow-md whitespace-nowrap shrink-0 ${
-              isSaved
-                ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                : 'bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 border border-amber-400/50'
-            } ${isSaving ? 'opacity-80 cursor-wait' : ''}`}
-          >
-            {isSaving ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
-                <span>Saving...</span>
-              </>
-            ) : isSaved ? (
-              <span className="inline-flex items-center gap-1.5 font-bold">
-                <Check className="w-4 h-4 stroke-[3]" />
-                <span>Saved</span>
-              </span>
-            ) : (
-              <>
-                <Save className="w-4 h-4" />
-                <span>Save Preferences</span>
-              </>
-            )}
-          </button>
+          {settingsSection !== 'university' && (
+            <Button
+              type="button"
+              variant={isSaved ? 'secondary' : 'default'}
+              size="default"
+              onClick={handleSave}
+              disabled={isSaving}
+              className="whitespace-nowrap shrink-0"
+            >
+              {isSaving ? (
+                <>
+                  <TwinOrbit size="xs" variant="inherit" aria-hidden="true" />
+                  <span>Saving...</span>
+                </>
+              ) : isSaved ? (
+                <>
+                  <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" strokeWidth={2.5} />
+                  <span>Saved</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-4 h-4" strokeWidth={2} />
+                  <span>Save Preferences</span>
+                </>
+              )}
+            </Button>
+          )}
         </div>
 
-        {/* Developer & QA Button Audit Panel */}
-        {showButtonAudit && (
-          <ButtonAuditPanel onClose={() => setShowButtonAudit(false)} />
+        {/* Developer & QA Button Audit Panel (DEV builds only, lazy-loaded) */}
+        {import.meta.env.DEV && showButtonAudit && (
+          <Suspense fallback={null}>
+            <ButtonAuditPanel onClose={() => setShowButtonAudit(false)} />
+          </Suspense>
         )}
 
         {/* 2. Executive 2-Column Settings Architecture */}
@@ -946,6 +1217,56 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 triggerTick={settingsNavAnimTick}
               />
 
+              {/* Category 0: University Profile & Rules (Universal White-Label Config) */}
+              <button
+                type="button"
+                ref={(el) => {
+                  settingsNavItemRefs.current['university'] = el;
+                }}
+                onClick={() => handleSelectSettingsSection('university')}
+                data-liquid-active={settingsSection === 'university' ? 'true' : undefined}
+                className={`group relative z-10 w-full px-3.5 py-3 !rounded-2xl text-left flex items-center gap-3 transition-colors duration-150 cursor-pointer border border-transparent ${
+                  settingsSection === 'university'
+                    ? '!text-white'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.05]'
+                }`}
+              >
+                {settingsSection === 'university' && (
+                  <span className="!absolute left-0 top-2 bottom-2 w-[3px] bg-[#FFD147] rounded-r-full pointer-events-none" />
+                )}
+                <div
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
+                    settingsSection === 'university'
+                      ? 'bg-white/92 text-violet-800 border-white/60 shadow-2xs dark:bg-amber-400/15 dark:text-amber-300 dark:border-amber-400/35'
+                      : 'bg-slate-100 text-slate-600 border-slate-200/80 dark:bg-white/[0.06] dark:text-slate-300 dark:border-white/10'
+                  }`}
+                >
+                  <span
+                    className="ulm-nv-ico"
+                    key={settingsSection === 'university' ? settingsNavAnimTick : 0}
+                    data-fx={settingsSection === 'university' ? 'pop' : undefined}
+                  >
+                    <Building2 className="w-4 h-4 stroke-[1.9]" />
+                  </span>
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={`font-['Plus_Jakarta_Sans'] text-[13px] font-bold leading-tight truncate ${
+                      settingsSection === 'university' ? '!text-white' : 'text-slate-900 dark:text-white'
+                    }`}
+                  >
+                    University Profile &amp; Rules
+                  </div>
+                  <div
+                    className={`text-[11px] leading-snug truncate mt-0.5 ${
+                      settingsSection === 'university' ? '!text-purple-100/90' : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    Logo, currency, fines &amp; roles
+                  </div>
+                </div>
+              </button>
+
               {/* Category 1: Appearance & Branding */}
               <button
                 type="button"
@@ -964,10 +1285,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span className="!absolute left-0 top-2 bottom-2 w-[3px] bg-[#FFD147] rounded-r-full pointer-events-none" />
                 )}
                 <div
-                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border transition-colors ${
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
                     settingsSection === 'branding'
-                      ? 'bg-white/15 border-white/25 text-[#FFD147]'
-                      : 'bg-slate-900/[0.04] dark:bg-white/[0.05] border-slate-200/80 dark:border-white/[0.10] text-amber-600 dark:text-amber-300'
+                      ? 'bg-white/92 text-violet-800 border-white/60 shadow-2xs dark:bg-amber-400/15 dark:text-amber-300 dark:border-amber-400/35'
+                      : 'bg-slate-100 text-slate-600 border-slate-200/80 dark:bg-white/[0.06] dark:text-slate-300 dark:border-white/10'
                   }`}
                 >
                   <span
@@ -975,7 +1296,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     key={settingsSection === 'branding' ? settingsNavAnimTick : 0}
                     data-fx={settingsSection === 'branding' ? 'pop' : undefined}
                   >
-                    <Palette className="w-4 h-4" />
+                    <Palette className="w-4 h-4 stroke-[1.9]" />
                   </span>
                 </div>
                 <div className="min-w-0 flex-1">
@@ -991,7 +1312,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       settingsSection === 'branding' ? '!text-purple-100/90' : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
-                    Theme, scaling, crest &amp; header
+                    Theme, scaling, logo &amp; header
                   </div>
                 </div>
               </button>
@@ -1014,10 +1335,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span className="!absolute left-0 top-2 bottom-2 w-[3px] bg-[#FFD147] rounded-r-full pointer-events-none" />
                 )}
                 <div
-                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border transition-colors ${
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
                     settingsSection === 'hardware'
-                      ? 'bg-white/15 border-white/25 text-[#FFD147]'
-                      : 'bg-slate-900/[0.04] dark:bg-white/[0.05] border-slate-200/80 dark:border-white/[0.10] text-sky-600 dark:text-sky-400'
+                      ? 'bg-white/92 text-violet-800 border-white/60 shadow-2xs dark:bg-amber-400/15 dark:text-amber-300 dark:border-amber-400/35'
+                      : 'bg-slate-100 text-slate-600 border-slate-200/80 dark:bg-white/[0.06] dark:text-slate-300 dark:border-white/10'
                   }`}
                 >
                   <span
@@ -1025,7 +1346,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     key={settingsSection === 'hardware' ? settingsNavAnimTick : 0}
                     data-fx={settingsSection === 'hardware' ? 'hop' : undefined}
                   >
-                    <HardDrive className="w-4 h-4" />
+                    <HardDrive className="w-4 h-4 stroke-[1.9]" />
                   </span>
                 </div>
                 <div className="min-w-0 flex-1">
@@ -1064,10 +1385,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span className="!absolute left-0 top-2 bottom-2 w-[3px] bg-[#FFD147] rounded-r-full pointer-events-none" />
                 )}
                 <div
-                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border transition-colors ${
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
                     settingsSection === 'groups'
-                      ? 'bg-white/15 border-white/25 text-[#FFD147]'
-                      : 'bg-slate-900/[0.04] dark:bg-white/[0.05] border-slate-200/80 dark:border-white/[0.10] text-purple-600 dark:text-purple-300'
+                      ? 'bg-white/92 text-violet-800 border-white/60 shadow-2xs dark:bg-amber-400/15 dark:text-amber-300 dark:border-amber-400/35'
+                      : 'bg-slate-100 text-slate-600 border-slate-200/80 dark:bg-white/[0.06] dark:text-slate-300 dark:border-white/10'
                   }`}
                 >
                   <span
@@ -1075,7 +1396,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     key={settingsSection === 'groups' ? settingsNavAnimTick : 0}
                     data-fx={settingsSection === 'groups' ? 'wave' : undefined}
                   >
-                    <Layers className="w-4 h-4" />
+                    <Layers className="w-4 h-4 stroke-[1.9]" />
                   </span>
                 </div>
                 <div className="min-w-0 flex-1">
@@ -1114,10 +1435,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span className="!absolute left-0 top-2 bottom-2 w-[3px] bg-[#FFD147] rounded-r-full pointer-events-none" />
                 )}
                 <div
-                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border transition-colors ${
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
                     settingsSection === 'almaris'
-                      ? 'bg-white/15 border-white/25 text-[#FFD147]'
-                      : 'bg-slate-900/[0.04] dark:bg-white/[0.05] border-slate-200/80 dark:border-white/[0.10] text-emerald-600 dark:text-emerald-400'
+                      ? 'bg-white/92 text-violet-800 border-white/60 shadow-2xs dark:bg-amber-400/15 dark:text-amber-300 dark:border-amber-400/35'
+                      : 'bg-slate-100 text-slate-600 border-slate-200/80 dark:bg-white/[0.06] dark:text-slate-300 dark:border-white/10'
                   }`}
                 >
                   <span
@@ -1125,7 +1446,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     key={settingsSection === 'almaris' ? settingsNavAnimTick : 0}
                     data-fx={settingsSection === 'almaris' ? 'spin' : undefined}
                   >
-                    <Archive className="w-4 h-4" />
+                    <Archive className="w-4 h-4 stroke-[1.9]" />
                   </span>
                 </div>
                 <div className="min-w-0 flex-1">
@@ -1151,93 +1472,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {/* B. Right Focused Content Pane */}
           <div key={settingsSection} className="ulm-page-enter lg:col-span-9 space-y-5 min-w-0">
 
+            {/* SECTION 0: Universal University Profile & Rules */}
+            {settingsSection === 'university' && (
+              <UniversityProfileTab
+                settings={formData}
+                onSaveSettings={(nextSettings) => {
+                  setFormData(nextSettings);
+                  onUpdateSettings(nextSettings);
+                }}
+                onToast={(message, tone) => {
+                  notifyGlassToast({
+                    type: tone === 'error' ? 'danger' : tone === 'info' ? 'info' : 'success',
+                    title: tone === 'error' ? 'Configuration Error' : 'Universal Settings Updated',
+                    message,
+                  });
+                }}
+              />
+            )}
+
             {/* SECTION 1: Appearance & Branding */}
             {settingsSection === 'branding' && (
               <form onSubmit={handleSave} className="space-y-5">
-                {/* Panel 1 — Appearance, Display Scaling & Official Crest */}
+                {/* Panel 1 — Appearance, Display Scaling & Universal University Logo */}
                 <div className="ulm-preserve-glass rounded-[24px] p-6 bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-white/[0.075] dark:via-white/[0.03] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[180%] border border-slate-200/85 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.85),0_8px_24px_rgba(15,23,42,0.05)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_8px_24px_rgba(0,0,0,0.22)]">
                   <AppearanceSettingsTab />
 
-                  {/* Official ULM Crest Row */}
+                  {/* Universal White-Label University Logo Row */}
                   <div className="border-t border-slate-200/70 dark:border-white/[0.09] pt-5 mt-5 flex flex-wrap items-center justify-between gap-4">
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="relative shrink-0 w-12 h-12 rounded-2xl p-1.5 bg-white/85 dark:bg-white/[0.06] border border-amber-500/40 ring-1 ring-amber-500/20 flex items-center justify-center shadow-2xs">
-                        <img
-                          src={formData.customLogoDataUri || ULM_OFFICIAL_CREST_SRC}
-                          alt={formData.university_name || 'University of Lakki Marwat Official 2017 Crest'}
-                          width={44}
-                          height={44}
-                          className="w-10 h-10 object-contain select-none"
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h4 className="font-['Plus_Jakarta_Sans'] text-[13.5px] font-bold text-slate-900 dark:text-white truncate">
-                            {formData.university_name || 'University of Lakki Marwat'} LMS
-                          </h4>
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-400/35 font-['JetBrains_Mono'] ulm-kpi-label text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300">
-                            {formData.customLogoDataUri ? 'Custom Crest Active' : 'Official 2017 Crest'}
-                          </span>
-                        </div>
-                        <p className="text-[11.5px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                          Synced across Splash Gate, App Header, CR80 ID Cards &amp; Watermark.
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                      <label className="!inline-flex !mb-0 items-center justify-center gap-2 h-9 px-4 !rounded-xl bg-white/85 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-200/90 dark:border-white/[0.14] text-slate-800 dark:text-slate-100 text-[12px] font-semibold transition-all cursor-pointer whitespace-nowrap">
-                        <span>Upload Custom Crest PNG</span>
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          className="hidden"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              const dataUri = typeof reader.result === 'string' ? reader.result : undefined;
-                              if (dataUri) {
-                                const updated: SystemSettings = { ...formData, customLogoDataUri: dataUri };
-                                setFormData(updated);
-                                LibraryStorage.saveSettings(updated);
-                                saveInstitutionalIdentity({ customCrestUrl: dataUri });
-                                onUpdateSettings(updated);
-                                syncAppDesktopAndFaviconIcon(dataUri);
-                                notifyGlassToast({
-                                  type: 'success',
-                                  title: 'Institutional Crest Updated',
-                                  message: 'Custom institutional crest applied across Header, Splash, and ID Cards.',
-                                  meta: file.name,
-                                });
-                                setSaveSuccess(true);
-                                setInstitutionalSaved(true);
-                                setTimeout(() => {
-                                  setSaveSuccess(false);
-                                  setInstitutionalSaved(false);
-                                }, 2600);
-                              }
-                            };
-                            reader.readAsDataURL(file);
-                            e.target.value = '';
-                          }}
-                        />
-                      </label>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const updated: SystemSettings = { ...formData, customLogoDataUri: undefined };
+                    <input
+                      ref={brandingLogoInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        try {
+                          const dataUri = await normalizeUniversityLogoFile(file);
+                          const updated: SystemSettings = {
+                            ...formData,
+                            customLogoDataUri: dataUri,
+                            custom_logo_data_uri: dataUri,
+                          };
                           setFormData(updated);
                           LibraryStorage.saveSettings(updated);
-                          saveInstitutionalIdentity({ customCrestUrl: null });
+                          saveInstitutionalIdentity({
+                            customLogoDataUri: dataUri,
+                            customCrestUrl: dataUri,
+                          });
                           onUpdateSettings(updated);
-                          syncAppDesktopAndFaviconIcon(ULM_OFFICIAL_CREST_SRC);
+                          syncAppDesktopAndFaviconIcon(dataUri);
                           notifyGlassToast({
                             type: 'success',
-                            title: 'Institutional Crest Reset',
-                            message: 'Restored official ULM 2017 institutional crest.',
+                            title: 'University Logo Updated',
+                            message: 'Custom university logo applied live across Splash, Header, CR80 ID Cards, Watermarks, and PDFs.',
+                            meta: file.name,
                           });
                           setSaveSuccess(true);
                           setInstitutionalSaved(true);
@@ -1245,12 +1535,95 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             setSaveSuccess(false);
                             setInstitutionalSaved(false);
                           }, 2600);
-                        }}
-                        className="ulm-btn-tactile inline-flex items-center justify-center gap-2 h-9 px-4 !rounded-xl bg-amber-500/12 hover:bg-amber-500/22 border border-amber-400/40 text-amber-800 dark:text-amber-300 text-[12px] font-semibold transition-all cursor-pointer whitespace-nowrap"
+                        } catch (err) {
+                          notifyGlassToast({
+                            type: 'danger',
+                            title: 'Logo Upload Failed',
+                            message: err instanceof Error ? err.message : 'Unable to load the selected image.',
+                          });
+                        }
+                      }}
+                    />
+
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="relative shrink-0 w-12 h-12 rounded-xl p-1.5 bg-white/90 dark:bg-white/[0.06] border border-slate-200/90 dark:border-white/15 flex items-center justify-center shadow-2xs">
+                        <img
+                          src={formData.customLogoDataUri || DEFAULT_UNIVERSITY_EMBLEM_DATA_URI}
+                          alt={formData.university_name || 'University Library Management System'}
+                          width={44}
+                          height={44}
+                          className="w-9 h-9 object-contain select-none"
+                        />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="font-['Plus_Jakarta_Sans'] text-[13.5px] font-bold text-slate-900 dark:text-white truncate">
+                            {formData.university_name || 'University Library Management System'}
+                          </h4>
+                          {formData.customLogoDataUri ? (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/30 font-['JetBrains_Mono'] ulm-kpi-label text-[10px] font-bold uppercase tracking-[0.06em] text-emerald-700 dark:text-emerald-300">
+                              <span className="w-1.5 h-1.5 rounded-[2px] bg-emerald-500 shrink-0" />
+                              CUSTOM UNIVERSITY LOGO
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-violet-600/10 border border-violet-600/20 font-['JetBrains_Mono'] ulm-kpi-label text-[10px] font-bold uppercase tracking-[0.06em] text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+                              <span className="w-1.5 h-1.5 rounded-[2px] bg-violet-600 dark:bg-amber-400 shrink-0" />
+                              DEFAULT EMBLEM
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11.5px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          Synced live across Splash Gate, App Header, CR80 ID Cards, Watermarks, Reports &amp; Exports.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <Button
+                        type="button"
+                        variant="light-white"
+                        size="lg"
+                        onClick={() => brandingLogoInputRef.current?.click()}
+                        className="h-10 whitespace-nowrap"
                       >
-                        <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                        <span>Reset to Official ULM 2017 Crest</span>
-                      </button>
+                        <Upload className="w-4 h-4 shrink-0" strokeWidth={2} />
+                        <span>Upload University Logo</span>
+                      </Button>
+
+                      {formData.customLogoDataUri && (
+                        <Button
+                          type="button"
+                          variant="light-white"
+                          size="lg"
+                          onClick={() => {
+                            const updated: SystemSettings = {
+                              ...formData,
+                              customLogoDataUri: undefined,
+                              custom_logo_data_uri: undefined,
+                            };
+                            setFormData(updated);
+                            LibraryStorage.saveSettings(updated);
+                            saveInstitutionalIdentity({ customLogoDataUri: undefined, customCrestUrl: null });
+                            onUpdateSettings(updated);
+                            syncAppDesktopAndFaviconIcon(DEFAULT_UNIVERSITY_EMBLEM_DATA_URI);
+                            notifyGlassToast({
+                              type: 'success',
+                              title: 'University Logo Reset',
+                              message: 'Restored neutral default academic emblem across the application.',
+                            });
+                            setSaveSuccess(true);
+                            setInstitutionalSaved(true);
+                            setTimeout(() => {
+                              setSaveSuccess(false);
+                              setInstitutionalSaved(false);
+                            }, 2600);
+                          }}
+                          className="h-10 whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-4 h-4 shrink-0" strokeWidth={2} />
+                          <span>Reset to Default Emblem</span>
+                        </Button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1258,15 +1631,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {/* Panel 2 — Institutional Identity & Header Details */}
                 <div className="ulm-preserve-glass rounded-[24px] p-6 bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-white/[0.075] dark:via-white/[0.03] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[180%] border border-slate-200/85 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.85),0_8px_24px_rgba(15,23,42,0.05)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_8px_24px_rgba(0,0,0,0.22)] space-y-5">
                   <div className="flex items-center gap-3 pb-4 border-b border-slate-200/70 dark:border-white/[0.09]">
-                    <div className="w-9 h-9 rounded-xl bg-amber-500/12 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0">
-                      <Building2 className="w-4 h-4" />
+                    <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+                      <Building2 className="w-[18px] h-[18px] stroke-[1.9]" />
                     </div>
                     <div>
                       <h3 className="font-['Plus_Jakarta_Sans'] text-[15px] font-bold text-slate-900 dark:text-white leading-tight">
                         Institutional Identity &amp; Header Details
                       </h3>
                       <p className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5">
-                        University name, library sub-header, and live contact credentials.
+                        University name, short code, library sub-header, and live contact credentials.
                       </p>
                     </div>
                   </div>
@@ -1281,22 +1654,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="text"
                         value={formData.university_name}
                         onChange={(e) => setFormData({ ...formData, university_name: e.target.value })}
-                        placeholder="e.g. University of Lakki Marwat"
+                        placeholder="e.g. Central Campus University"
                         className="ulm-compact-control w-full h-10 py-0 px-3.5 !rounded-xl bg-white/85 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] leading-normal focus:border-amber-500/60 outline-none transition-colors"
                       />
                     </div>
 
-                    <div>
-                      <label className="ulm-kpi-label text-[10.5px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 block">
-                        Library Facility / Department <span className="text-amber-500">*</span>
-                      </label>
-                      <input
-                        type="text"
-                        value={formData.library_name}
-                        onChange={(e) => setFormData({ ...formData, library_name: e.target.value })}
-                        placeholder="e.g. Central Campus Library"
-                        className="ulm-compact-control w-full h-10 py-0 px-3.5 !rounded-xl bg-white/85 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] leading-normal focus:border-amber-500/60 outline-none transition-colors"
-                      />
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <div className="col-span-2">
+                        <label className="ulm-kpi-label text-[10.5px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 block">
+                          Library Department <span className="text-amber-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={formData.library_name}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              library_name: e.target.value,
+                              library_department_name: e.target.value,
+                            })
+                          }
+                          placeholder="e.g. Central Campus Library"
+                          className="ulm-compact-control w-full h-10 py-0 px-3.5 !rounded-xl bg-white/85 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] leading-normal focus:border-amber-500/60 outline-none transition-colors"
+                        />
+                      </div>
+                      <div>
+                        <label className="ulm-kpi-label text-[10.5px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 block">
+                          Short Code
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={8}
+                          value={formData.short_code || ''}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              short_code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8),
+                            })
+                          }
+                          placeholder="UCL"
+                          className="ulm-compact-control font-mono uppercase w-full h-10 py-0 px-3 !rounded-xl bg-white/85 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] leading-normal focus:border-amber-500/60 outline-none transition-colors"
+                        />
+                      </div>
                     </div>
 
                     <div className="sm:col-span-2">
@@ -1307,7 +1706,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="text"
                         value={formData.campus_address}
                         onChange={(e) => setFormData({ ...formData, campus_address: e.target.value })}
-                        placeholder="e.g. Main Campus, Bannu-Mianwali Road, Lakki Marwat, KPK, Pakistan"
+                        placeholder="e.g. Main Campus, Academic Block"
                         className="ulm-compact-control w-full h-10 py-0 px-3.5 !rounded-xl bg-white/85 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] leading-normal focus:border-amber-500/60 outline-none transition-colors"
                       />
                     </div>
@@ -1333,22 +1732,95 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="email"
                         value={formData.email}
                         onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                        placeholder="e.g. library@ulm.edu.pk"
+                        placeholder="e.g. library@university.edu"
                         className="ulm-compact-control font-mono w-full h-10 py-0 px-3.5 !rounded-xl bg-white/85 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] leading-normal focus:border-amber-500/60 outline-none transition-colors"
                       />
+                    </div>
+
+                    <div className="sm:col-span-2 p-4 rounded-xl border border-slate-200/80 dark:border-white/[0.10] bg-white/65 dark:bg-white/[0.03] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                      <input
+                        ref={brandingSigInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        onChange={handleBrandingSignatureUpload}
+                      />
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300 mt-0.5">
+                          <PenTool className="w-[18px] h-[18px] stroke-[1.9]" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[12.5px] font-bold text-slate-900 dark:text-white">
+                              Authorized Signatory &amp; B&amp;W Signature
+                            </span>
+                            {formData.signatory_signature_data_uri && (
+                              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-['JetBrains_Mono'] ulm-kpi-label text-[10px] font-bold uppercase tracking-[0.06em] bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                                <span className="w-1.5 h-1.5 rounded-[2px] bg-emerald-500 shrink-0" />
+                                B&amp;W Active
+                              </span>
+                            )}
+                          </div>
+                          <input
+                            type="text"
+                            value={formData.signatory_title || ''}
+                            onChange={(e) => setFormData({ ...formData, signatory_title: e.target.value })}
+                            placeholder="e.g. Chief Librarian / Head of Library"
+                            className="mt-2 ulm-compact-control w-full max-w-sm h-10 py-0 px-3.5 !rounded-xl bg-white/90 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] focus:border-violet-600 dark:focus:border-amber-400/70 outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        {formData.signatory_signature_data_uri && (
+                          <div className="h-10 px-2.5 py-1 rounded-xl bg-[#F8FAFC] border border-slate-300/80 flex flex-col justify-center items-end">
+                            <img
+                              src={formData.signatory_signature_data_uri}
+                              alt="Signatory signature"
+                              className="h-6 max-w-[84px] object-contain object-right"
+                              style={{ filter: 'grayscale(100%) contrast(140%)' }}
+                            />
+                            <div className="w-full border-t border-slate-400/70 mt-0.5" />
+                          </div>
+                        )}
+                        <Button
+                          type="button"
+                          variant="light-white"
+                          size="lg"
+                          disabled={isProcessingBrandingSig}
+                          onClick={() => brandingSigInputRef.current?.click()}
+                          className="h-10 whitespace-nowrap"
+                        >
+                          <Upload className="w-4 h-4 shrink-0" strokeWidth={2} />
+                          <span>{isProcessingBrandingSig ? 'Processing...' : formData.signatory_signature_data_uri ? 'Replace Signature' : 'Upload Signature'}</span>
+                        </Button>
+                        {formData.signatory_signature_data_uri && (
+                          <Button
+                            type="button"
+                            variant="destructive-outline"
+                            size="icon"
+                            onClick={handleRemoveBrandingSignature}
+                            className="h-10 w-10"
+                            title="Remove Signature"
+                            aria-label="Remove Signature"
+                          >
+                            <Trash2 className="w-4 h-4" strokeWidth={2} />
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   </div>
 
                   {/* Sleek Live Title Bar & Header Preview Strip */}
                   <div className="px-4 py-3 rounded-xl border border-slate-200/80 dark:border-white/[0.10] bg-white/60 dark:bg-white/[0.035] flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[10.5px] font-['JetBrains_Mono'] uppercase tracking-wider text-amber-700 dark:text-amber-300 font-semibold">
+                    <span className="text-[10.5px] font-['JetBrains_Mono'] uppercase tracking-wider text-violet-800 dark:text-amber-300 font-semibold">
                       Live Title Bar &amp; Header Preview
                     </span>
                     <div className="flex items-center gap-2 text-[12.5px] text-slate-900 dark:text-white truncate">
                       <span className="font-bold font-cinzel tracking-wide text-slate-900 dark:text-white truncate">
-                        {formData.university_name.trim() || 'University of Lakki Marwat'}
+                        {formData.university_name.trim() || 'University Library Management System'}
                       </span>
-                      <span className="text-amber-500 font-sans">|</span>
+                      <span className="text-violet-500 dark:text-amber-400 font-sans">|</span>
                       <span className="text-slate-700 dark:text-amber-300 font-cinzel text-[11.5px] truncate">
                         {formData.library_name.trim() || 'Central Campus Library'}
                       </span>
@@ -1368,14 +1840,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <span>Synchronized</span>
                         </span>
                       )}
-                      <button
+                      <Button
                         type="button"
+                        variant="default"
+                        size="lg"
                         onClick={handleSave}
-                        className="ulm-btn-tactile h-9 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-[12px] inline-flex items-center gap-1.5 cursor-pointer shadow-sm transition-all whitespace-nowrap"
+                        className="h-10 whitespace-nowrap"
                       >
-                        <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                        <Check className="w-4 h-4" strokeWidth={2} />
                         <span>Apply Details to App</span>
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 </div>
@@ -1388,8 +1862,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {/* Panel 1 — Barcode Scanner & Peripherals */}
                 <div className="ulm-preserve-glass rounded-[24px] p-6 bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-white/[0.075] dark:via-white/[0.03] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[180%] border border-slate-200/85 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.85),0_8px_24px_rgba(15,23,42,0.05)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_8px_24px_rgba(0,0,0,0.22)] space-y-5">
                   <div className="flex items-center gap-3 pb-4 border-b border-slate-200/70 dark:border-white/[0.09]">
-                    <div className="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-600 dark:text-sky-400 shrink-0">
-                      <Volume2 className="w-4 h-4" />
+                    <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+                      <Volume2 className="w-[18px] h-[18px] stroke-[1.9]" />
                     </div>
                     <div>
                       <h3 className="font-['Plus_Jakarta_Sans'] text-[15px] font-bold text-slate-900 dark:text-white leading-tight">
@@ -1463,16 +1937,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <input
                         type="text"
                         maxLength={6}
-                        value={formData.barcode_prefix || 'ULM'}
+                        value={formData.barcode_prefix || getSanitizedShortCode() || 'LIB'}
                         onChange={(e) => {
                           const clean = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
                           setFormData({ ...formData, barcode_prefix: clean });
                         }}
-                        placeholder="ULM"
+                        placeholder={getSanitizedShortCode() || 'LIB'}
                         className="w-full h-10 px-3.5 rounded-xl bg-white/75 dark:bg-white/[0.045] border border-slate-300/85 dark:border-white/[0.14] font-['JetBrains_Mono'] text-slate-900 dark:text-amber-300 font-bold text-[12.5px] focus:border-amber-500/60 outline-none transition-colors uppercase"
                       />
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                        Format: <span className="font-['JetBrains_Mono'] text-slate-800 dark:text-white">{formData.barcode_prefix || 'ULM'}-00123</span>
+                        Format: <span className="font-['JetBrains_Mono'] text-slate-800 dark:text-white">{formData.barcode_prefix || getSanitizedShortCode() || 'LIB'}-00123</span>
                       </p>
                     </div>
 
@@ -1498,20 +1972,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                   {/* Full-width Auto-Backfill Barcodes Button */}
                   <div className="pt-1">
-                    <button
+                    <Button
                       type="button"
+                      variant="secondary"
+                      size="default"
                       onClick={handleBackfillBarcodes}
                       disabled={isBackfilling}
-                      className="ulm-btn-tactile w-full h-10 px-4 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 dark:bg-purple-500/20 dark:hover:bg-purple-500/30 text-purple-900 dark:text-purple-200 border border-purple-500/35 text-[12px] font-bold flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60 shadow-2xs"
+                      className="w-full"
                       title="Generate institutional barcodes for any volumes missing a barcode"
                     >
                       {isBackfilling ? (
-                        <Loader2 className="w-4 h-4 animate-spin text-amber-500" />
+                        <TwinOrbit size="xs" variant="inherit" aria-hidden="true" />
                       ) : (
-                        <Barcode className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                        <Barcode className="w-4 h-4" strokeWidth={2} />
                       )}
                       <span>{isBackfilling ? 'Assigning Barcodes...' : 'Auto-Backfill Barcodes'}</span>
-                    </button>
+                    </Button>
                     {backfillMessage && (
                       <p className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-2 font-['JetBrains_Mono'] text-center">
                         {backfillMessage}
@@ -1520,12 +1996,199 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
 
+                {/* Panel 1B — Circulation Policy, Desk Operator & Admin Security PIN */}
+                <div className="ulm-preserve-glass rounded-[24px] p-6 bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-white/[0.075] dark:via-white/[0.03] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[180%] border border-slate-200/85 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.85),0_8px_24px_rgba(15,23,42,0.05)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_8px_24px_rgba(0,0,0,0.22)] space-y-5">
+                  <div className="flex flex-wrap items-start justify-between gap-2 pb-4 border-b border-slate-200/70 dark:border-white/[0.09]">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+                        <ShieldCheck className="w-[18px] h-[18px] stroke-[1.9]" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <h3 className="font-['Plus_Jakarta_Sans'] text-[15px] font-bold text-slate-900 dark:text-white leading-tight">
+                          Circulation Policy, Operator &amp; Admin Security PIN
+                        </h3>
+                        <p className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5">
+                          Configure fine rules, renewal caps, desk operator attribution, and optional PIN gate for protected actions.
+                        </p>
+                      </div>
+                    </div>
+                    <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[10px] font-['JetBrains_Mono'] font-bold uppercase tracking-wider border ${
+                      formData.admin_pin_hash
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                        : 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-300/60 dark:border-white/15'
+                    }`}>
+                      {formData.admin_pin_hash ? 'PIN PROTECTED' : 'PIN NOT SET'}
+                    </span>
+                  </div>
+
+                  {/* Circulation Rules 2x2 Grid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 block">
+                        Overdue Fine Rate ({formData.currency_code || 'PKR'} / Day)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={5000}
+                        value={formData.fine_per_day ?? formData.fine_per_day_pkr ?? 10}
+                        onChange={(e) => {
+                          const v = Math.max(0, parseInt(e.target.value, 10) || 0);
+                          setFormData({ ...formData, fine_per_day: v, fine_per_day_pkr: v });
+                        }}
+                        className="w-full h-10 px-3.5 rounded-xl bg-white/75 dark:bg-white/[0.045] border border-slate-300/85 dark:border-white/[0.14] font-['JetBrains_Mono'] text-slate-900 dark:text-white text-[12.5px] focus:border-amber-500/60 outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 block">
+                        Max Unpaid Fine Before Blocking ({formData.currency_code || 'PKR'})
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={formData.max_unpaid_fine ?? formData.max_unpaid_fine_pkr ?? 500}
+                        onChange={(e) => {
+                          const v = Math.max(0, parseInt(e.target.value, 10) || 0);
+                          setFormData({ ...formData, max_unpaid_fine: v, max_unpaid_fine_pkr: v });
+                        }}
+                        className="w-full h-10 px-3.5 rounded-xl bg-white/75 dark:bg-white/[0.045] border border-slate-300/85 dark:border-white/[0.14] font-['JetBrains_Mono'] text-slate-900 dark:text-white text-[12.5px] focus:border-amber-500/60 outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 block">
+                        Max Loan Renewals Per Checkout
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10}
+                        value={formData.max_renewals ?? 2}
+                        onChange={(e) => {
+                          const v = Math.min(10, Math.max(0, parseInt(e.target.value, 10) || 0));
+                          setFormData({ ...formData, max_renewals: v });
+                        }}
+                        className="w-full h-10 px-3.5 rounded-xl bg-white/75 dark:bg-white/[0.045] border border-slate-300/85 dark:border-white/[0.14] font-['JetBrains_Mono'] text-slate-900 dark:text-white text-[12.5px] focus:border-amber-500/60 outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5 block">
+                        Active Desk Operator / Librarian Name
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={60}
+                        value={formData.operator_name || ''}
+                        onChange={(e) => setFormData({ ...formData, operator_name: e.target.value })}
+                        placeholder="e.g. Chief Librarian / Desk Officer"
+                        className="w-full h-10 px-3.5 rounded-xl bg-white/75 dark:bg-white/[0.045] border border-slate-300/85 dark:border-white/[0.14] text-slate-900 dark:text-white text-[12.5px] focus:border-amber-500/60 outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Admin Security PIN Setup / Update */}
+                  <div className="p-4 rounded-2xl bg-slate-900/[0.03] dark:bg-white/[0.03] border border-slate-200/80 dark:border-white/[0.10] space-y-3">
+                    <div>
+                      <div className="text-xs font-bold text-slate-900 dark:text-white">
+                        {formData.admin_pin_hash ? 'Update or Disable Admin Security PIN' : 'Enable Optional Librarian Admin PIN (4–8 digits)'}
+                      </div>
+                      <p className="text-[11.5px] text-slate-600 dark:text-slate-400 mt-0.5">
+                        Protects Reset-to-Zero, Bulk Book Deletion, Fine Waivers, and Borrowing Quota Overrides. Stored locally as a salted SHA-256 hash.
+                      </p>
+                    </div>
+                    <div
+                      className={
+                        formData.admin_pin_hash
+                          ? 'grid grid-cols-1 sm:grid-cols-[1fr_1fr_1fr_auto] gap-3 items-end'
+                          : 'grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-3 items-end'
+                      }
+                    >
+                      {formData.admin_pin_hash && (
+                        <div>
+                          <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5 block">
+                            Current PIN
+                          </label>
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={8}
+                            value={pinCurrent}
+                            onChange={(e) => setPinCurrent(e.target.value)}
+                            placeholder="Current PIN"
+                            className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-white/[0.06] border border-slate-300/85 dark:border-white/[0.14] text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-violet-600 dark:focus:border-amber-400/70"
+                          />
+                        </div>
+                      )}
+                      <div>
+                        <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5 block">
+                          New PIN (4–8 digits)
+                        </label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={8}
+                          value={pinNew}
+                          onChange={(e) => setPinNew(e.target.value)}
+                          placeholder="New PIN (4–8 digits)"
+                          className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-white/[0.06] border border-slate-300/85 dark:border-white/[0.14] text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-violet-600 dark:focus:border-amber-400/70"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5 block">
+                          Confirm New PIN
+                        </label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={8}
+                          value={pinConfirm}
+                          onChange={(e) => setPinConfirm(e.target.value)}
+                          placeholder="Confirm New PIN"
+                          className="ulm-compact-control w-full h-10 px-3.5 rounded-xl bg-white dark:bg-white/[0.06] border border-slate-300/85 dark:border-white/[0.14] text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-violet-600 dark:focus:border-amber-400/70"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="default"
+                        size="lg"
+                        onClick={() => void handleSaveAdminPin()}
+                        className="h-10 whitespace-nowrap"
+                      >
+                        <Lock className="w-4 h-4" strokeWidth={2} />
+                        <span>{formData.admin_pin_hash ? 'Update Admin PIN' : 'Set Admin PIN'}</span>
+                      </Button>
+                    </div>
+                    {(formData.admin_pin_hash || pinStatusMsg) && (
+                      <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                        {formData.admin_pin_hash && (
+                          <Button
+                            type="button"
+                            variant="destructive-outline"
+                            size="sm"
+                            onClick={() => void handleRemoveAdminPin()}
+                          >
+                            Remove PIN
+                          </Button>
+                        )}
+                        {pinStatusMsg && (
+                          <span className={`text-[11.5px] font-semibold ${pinStatusMsg.type === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                            {pinStatusMsg.text}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
                 {/* Panel 2 — Library Folder Storage & Data Maintenance */}
                 <div className="ulm-preserve-glass rounded-[24px] p-6 bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-white/[0.075] dark:via-white/[0.03] dark:to-white/[0.015] backdrop-blur-xl backdrop-saturate-[180%] border border-slate-200/85 dark:border-white/[0.14] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.85),0_8px_24px_rgba(15,23,42,0.05)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_8px_24px_rgba(0,0,0,0.22)] space-y-5 overflow-hidden">
                   <div className="flex flex-wrap items-start justify-between gap-2 pb-4 border-b border-slate-200/70 dark:border-white/[0.09]">
                     <div className="flex items-start gap-3 min-w-0 flex-1">
-                      <div className="w-9 h-9 rounded-xl bg-amber-500/12 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0">
-                        <HardDrive className="w-4 h-4" />
+                      <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+                        <HardDrive className="w-[18px] h-[18px] stroke-[1.9]" />
                       </div>
                       <div className="min-w-0 flex-1">
                         <h3 className="font-['Plus_Jakarta_Sans'] text-[15px] font-bold text-slate-900 dark:text-white leading-tight">
@@ -1580,64 +2243,74 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
 
                   {/* Single-Row Calm Frosted Action Buttons */}
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
                       type="button"
+                      variant="light-white"
+                      size="sm"
                       onClick={handleOpenFolder}
-                      className="h-9 px-3.5 rounded-xl text-[11.5px] font-semibold border border-slate-200/90 dark:border-white/[0.12] bg-white/75 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-800 dark:text-slate-200 transition-all cursor-pointer inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                      className="shrink-0 whitespace-nowrap"
                     >
-                      <Folder className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                      <Folder className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300" strokeWidth={2} />
                       <span>Open Folder</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="light-white"
+                      size="sm"
                       onClick={() => void handleChangeLibraryLocation()}
                       disabled={isChangingLocation}
-                      className="h-9 px-3.5 !rounded-xl ulm-kpi-label text-[11.5px] font-semibold border border-amber-500/35 dark:border-amber-400/30 bg-amber-500/[0.08] hover:bg-amber-500/[0.16] dark:bg-amber-500/[0.10] dark:hover:bg-amber-500/[0.20] text-slate-900 dark:text-amber-200 transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap disabled:opacity-50"
+                      className="shrink-0 whitespace-nowrap"
                     >
                       {isChangingLocation ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500 shrink-0" />
+                        <TwinOrbit size="xs" aria-hidden="true" />
                       ) : (
-                        <ArrowRightLeft className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <ArrowRightLeft className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300 shrink-0" strokeWidth={2} />
                       )}
                       <span>{isChangingLocation ? 'Selecting...' : 'Change Location'}</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="light-white"
+                      size="sm"
                       onClick={handleCheckLibraryFile}
                       disabled={isCheckingLibraryFile}
-                      className="h-9 px-3.5 rounded-xl text-[11.5px] font-semibold border border-slate-200/90 dark:border-white/[0.12] bg-white/75 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-800 dark:text-slate-200 transition-all cursor-pointer inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap disabled:opacity-50"
+                      className="shrink-0 whitespace-nowrap"
                     >
                       {isCheckingLibraryFile ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                        <TwinOrbit size="xs" aria-hidden="true" />
                       ) : (
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <ShieldCheck className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300" strokeWidth={2} />
                       )}
                       <span>Check Library File</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="light-white"
+                      size="sm"
                       onClick={handleCopyPath}
-                      className="h-9 px-3.5 rounded-xl text-[11.5px] font-semibold border border-slate-200/90 dark:border-white/[0.12] bg-white/75 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-800 dark:text-slate-200 transition-all cursor-pointer inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                      className="shrink-0 whitespace-nowrap"
                     >
                       {copiedPath ? (
                         <>
-                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 stroke-[2.5]" />
+                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={2.5} />
                           <span className="text-emerald-700 dark:text-emerald-300 font-bold">Copied!</span>
                         </>
                       ) : (
                         <>
-                          <Copy className="w-3.5 h-3.5 text-slate-500" />
+                          <Copy className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300" strokeWidth={2} />
                           <span>Copy Path</span>
                         </>
                       )}
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="light-white"
+                      size="sm"
                       onClick={async () => {
                         try {
                           await syncMasterExcelRegister();
@@ -1656,11 +2329,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           });
                         }
                       }}
-                      className="h-9 px-3.5 rounded-xl text-[11.5px] font-semibold border border-slate-200/90 dark:border-white/[0.12] bg-white/75 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-800 dark:text-slate-200 transition-all cursor-pointer inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                      className="shrink-0 whitespace-nowrap"
                     >
-                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300" strokeWidth={2} />
                       <span>Sync Master Excel</span>
-                    </button>
+                    </Button>
                   </div>
 
                   {/* Quick Check Result Banner */}
@@ -1689,29 +2362,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   )}
 
-                  {/* Bottom Full-Width Horizontal Danger Strip */}
+                  {/* Danger Zone — Reset App / Clear All Data */}
                   <div className="pt-5 border-t border-slate-200/70 dark:border-white/[0.09]">
-                    <div className="rounded-2xl p-4 bg-rose-500/[0.07] border border-rose-500/30 flex flex-wrap items-center justify-between gap-4">
-                      <div className="space-y-1 min-w-0 flex-1">
-                        <div className="flex items-center gap-2 text-rose-900 dark:text-rose-300">
-                          <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                          <h5 className="text-[12px] font-bold">
-                            Reset App / Clear All Data
-                          </h5>
+                    <div className="rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 bg-rose-50/90 border border-rose-200/90 dark:bg-rose-950/25 dark:border-rose-500/30">
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-400">
+                          <ShieldAlert className="w-[18px] h-[18px] stroke-[1.9]" />
                         </div>
-                        <p className="text-[11.5px] text-rose-900/85 dark:text-rose-200/80 leading-relaxed">
-                          Permanently clears all books, borrowers, and loans back to 0 records and launches Workstation Setup.
-                        </p>
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-rose-800 dark:text-rose-200">
+                            Reset App / Clear All Data
+                          </div>
+                          <p className="text-xs text-rose-700/80 dark:text-rose-200/75 mt-0.5 leading-relaxed">
+                            Permanently clears all books, borrowers, and loans back to 0 records and launches Workstation Setup.
+                          </p>
+                        </div>
                       </div>
 
-                      <button
+                      <Button
                         type="button"
-                        onClick={() => setIsResetToZeroModalOpen(true)}
-                        className="ulm-btn-tactile h-9 px-4 rounded-xl border border-rose-500/45 bg-white/85 hover:bg-rose-50 dark:bg-rose-500/20 dark:hover:bg-rose-500/30 text-rose-900 dark:text-rose-200 text-[11.5px] font-bold transition-all cursor-pointer inline-flex items-center gap-2 shrink-0 whitespace-nowrap"
+                        variant="destructive"
+                        size="lg"
+                        onClick={() => {
+                          if (formData.admin_pin_hash) {
+                            setShowResetPinGate(true);
+                          } else {
+                            setIsResetToZeroModalOpen(true);
+                          }
+                        }}
+                        className="shrink-0 whitespace-nowrap"
                       >
-                        <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                        <Trash2 className="w-4 h-4" strokeWidth={2} />
                         <span>Reset App / Clear All Data</span>
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 </div>
@@ -1761,6 +2444,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             }}
           />
         )}
+
+        {/* Admin PIN Gate for Reset App / Clear All Data */}
+        <AdminPinModal
+          isOpen={showResetPinGate}
+          title="Authorize Factory Reset"
+          description="Enter your Librarian Admin PIN to open the Reset App / Clear All Data workflow."
+          expectedPinHash={formData.admin_pin_hash || ''}
+          confirmLabel="Continue to Reset"
+          onVerified={() => {
+            setShowResetPinGate(false);
+            setIsResetToZeroModalOpen(true);
+          }}
+          onCancel={() => setShowResetPinGate(false)}
+        />
+
+        {/* Restore Backup (.zip) Animated Gradient Loading Screen */}
+        <GradientOperationOverlay
+          visible={Boolean(restoreOverlay?.visible)}
+          variant="default"
+          title="Restoring Library Backup..."
+          doneTitle="Backup Restored Successfully"
+          filename={restoreOverlay?.filename}
+          stage={restoreOverlay?.stage}
+          pct={restoreOverlay?.pct ?? 0}
+          startedAt={restoreOverlay?.startedAt ?? Date.now()}
+          recordCounterText={restoreOverlay?.recordCounterText}
+        />
 
       </div>
     </div>

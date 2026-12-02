@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { NavigationTab, Book } from '../types/library';
 import { LiquidPillOverlay, LiquidIconFx } from './ui/liquid-pill-physics';
+import { getSanitizedShortCode, useInstitutionalIdentity } from '../utils/themeTransition';
 
 export type LmsNavItemData = {
   id: NavigationTab | 'search';
@@ -60,6 +61,8 @@ export function Sidebar({
   catalogBooks = [],
   onSelectBook,
 }: LmsSidebarProps) {
+  const identity = useInstitutionalIdentity();
+  const shortCode = getSanitizedShortCode(identity);
   const [internalIsSearchOpen, setInternalIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const sidebarNavRef = useRef<HTMLElement | null>(null);
@@ -573,7 +576,9 @@ export function Sidebar({
                 <Command className="w-3.5 h-3.5 text-[#C8963E]" />
                 <span>Tip: Press <strong>⌘1</strong> - <strong>⌘6</strong> or <strong>⌘A</strong> for instant tab switches</span>
               </div>
-              <span className="font-mono text-[11px] font-bold text-slate-500">ULM LMS</span>
+              <span className="font-mono text-[11px] font-bold text-slate-500">
+                {shortCode} LMS
+              </span>
             </div>
           </div>
         </div>

@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>University of Lakki Marwat — Central Campus Library</title>
-    <meta name="description" content="Ultra-HD enterprise Windows 11 Fluent dark-mode Library Management System with barcode scanning, circulation desk, SQLite engine, C++20 architecture, and reports." />
-    <meta property="og:title" content="University of Lakki Marwat — Central Campus Library" />
-    <meta property="og:description" content="Ultra-HD enterprise Windows 11 Fluent dark-mode Library Management System with barcode scanning, circulation desk, SQLite engine, C++20 architecture, and reports." />
+    <title>University Library Management System — Central Campus Library</title>
+    <meta name="description" content="Enterprise desktop-grade University Library Management System with barcode scanning, circulation desk, smart CR80 ID cards, SQLite/IndexedDB storage, and analytics." />
+    <meta property="og:title" content="University Library Management System — Central Campus Library" />
+    <meta property="og:description" content="Enterprise desktop-grade University Library Management System with barcode scanning, circulation desk, smart CR80 ID cards, SQLite/IndexedDB storage, and analytics." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/png" href="/assets/aistudio/863417491_2133473440593759_7550028921333764276_n_01e05516.png" />
@@ -312,7 +312,7 @@
       }
 
       /* Fix ALL white/light text classes on White Glass surfaces so nothing is invisible white-on-white */
-      html.light-theme .text-white:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *):not([class*="bg-purple-"]):not([class*="bg-[#541A72]"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-amber-6"]):not([class*="from-[#541A72]"]):not([class*="from-[#1C0F2B]"]):not([class*="from-[#2D124D]"]),
+      html.light-theme .text-white:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *):not([class*="bg-[#4c1d95]"]):not([class*="bg-[#5b21b6]"]):not([class*="bg-violet-"]):not([class*="bg-purple-"]):not([class*="bg-[#541A72]"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-amber-6"]):not([class*="from-[#541A72]"]):not([class*="from-[#1C0F2B]"]):not([class*="from-[#2D124D]"]),
       html.light-theme .text-slate-50:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
       html.light-theme .text-slate-100:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
       html.light-theme .text-slate-200:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
@@ -378,6 +378,32 @@
       .ulm-dark-plaque,
       html.light-theme .ulm-dark-plaque {
         color: #FFFFFF !important;
+      }
+
+      /* Protect solid Primary & Destructive buttons from Light/White Mode dark-text overrides */
+      html:not(.dark) [data-slot="button"][data-variant="default"],
+      html:not(.dark) [data-slot="button"][data-variant="default"] *,
+      html:not(.dark) [data-slot="button"][data-variant="destructive"],
+      html:not(.dark) [data-slot="button"][data-variant="destructive"] *,
+      html:not(.dark) button[class*="bg-[#4c1d95]"]:not([class*="bg-[#4c1d95]/"]),
+      html:not(.dark) button[class*="bg-[#4c1d95]"]:not([class*="bg-[#4c1d95]/"]) *,
+      html:not(.dark) button[class*="bg-violet-600"]:not([class*="bg-violet-600/"]),
+      html:not(.dark) button[class*="bg-violet-600"]:not([class*="bg-violet-600/"]) *,
+      html:not(.dark) button[class*="bg-violet-700"]:not([class*="bg-violet-700/"]),
+      html:not(.dark) button[class*="bg-violet-700"]:not([class*="bg-violet-700/"]) *,
+      html:not(.dark) button[class*="bg-purple-600"]:not([class*="bg-purple-600/"]),
+      html:not(.dark) button[class*="bg-purple-600"]:not([class*="bg-purple-600/"]) *,
+      html:not(.dark) button[class*="bg-purple-700"]:not([class*="bg-purple-700/"]),
+      html:not(.dark) button[class*="bg-purple-700"]:not([class*="bg-purple-700/"]) *,
+      html:not(.dark) button[class*="bg-rose-600"]:not([class*="bg-rose-600/"]),
+      html:not(.dark) button[class*="bg-rose-600"]:not([class*="bg-rose-600/"]) * {
+        color: #ffffff !important;
+      }
+
+      html:not(.dark) [data-slot="button"][data-variant="default"] svg,
+      html:not(.dark) [data-slot="button"][data-variant="destructive"] svg {
+        color: #ffffff !important;
+        stroke: currentColor !important;
       }
     </style>
   </head>

@@ -12,7 +12,19 @@ export default defineConfig(({ command }) => {
       assetsDir: 'assets',
       emptyOutDir: true,
       sourcemap: false,
-      chunkSizeWarningLimit: 2500,
+      chunkSizeWarningLimit: 1800,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-exceljs', test: /node_modules[\\/]exceljs/ },
+              { name: 'vendor-pdf', test: /node_modules[\\/](jspdf|html2canvas)/ },
+              { name: 'vendor-charts', test: /node_modules[\\/]recharts/ },
+              { name: 'vendor-sqljs', test: /node_modules[\\/]sql\.js/ },
+            ],
+          },
+        },
+      },
     },
     resolve: {
       alias: [

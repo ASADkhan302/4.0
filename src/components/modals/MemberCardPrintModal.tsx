@@ -8,12 +8,14 @@ import {
   FileDown,
   Loader2,
   AlertTriangle,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Info,
   Sliders,
   RotateCcw,
   Sparkles,
+  ExternalLink,
 } from 'lucide-react';
 import { Borrower } from '../../types/library';
 import {
@@ -24,7 +26,6 @@ import {
   borrowerToCardMemberData,
   resolveCardRoleBadge,
 } from '../library/UlmSmartIdCard';
-import { ULM_OFFICIAL_CREST_SRC } from '../../constants/ulmOfficialAssets';
 import { PdfGeneratorService, CardPdfLayout } from '../../services/pdfGeneratorService';
 import {
   buildCr80CardsPrintHtml,
@@ -32,12 +33,18 @@ import {
   openPrintablePdfDocument,
   printIsolatedHtml,
   renderCr80SideToDataUrl,
-  saveJsPdfDocument,
+  saveJsPdfDocumentDetailed,
   type RenderedCr80CardImages,
 } from '../../services/printAndPdfEngine';
-import { useInstitutionalIdentity } from '../../utils/themeTransition';
+import {
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  useInstitutionalIdentity,
+} from '../../utils/themeTransition';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
 import { resolveMemberCardStanding } from '../../utils/memberStanding';
+import { Button } from '../ui/cnippet-button';
+import { CustomSelect, type SelectOption } from '../ui/CustomSelect';
 
 interface MemberCardPrintModalProps {
   borrower: Borrower | null;
@@ -79,7 +86,10 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
   const [showFieldEditor, setShowFieldEditor] = useState<boolean>(true);
   const [watermarkAlpha, setWatermarkAlpha] = useState<number>(6.5);
   const [editorFields, setEditorFields] = useState<CardMemberData>(DEFAULT_STUDENT);
-  const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [activeAction, setActiveAction] = useState<'pdf' | 'print' | null>(null);
+  const isGenerating = activeAction !== null;
+  const [lastGeneratedPdf, setLastGeneratedPdf] = useState<{ url: string; filename: string } | null>(null);
+  const [renderProgress, setRenderProgress] = useState<{ done: number; total: number } | null>(null);
   const [statusNotification, setStatusNotification] = useState<{
     type: 'info' | 'success' | 'warn';
     message: string;
@@ -132,6 +142,17 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
         : { ...DEFAULT_STUDENT }
     );
     setStatusNotification(null);
+    setActiveAction(null);
+    setLastGeneratedPdf((prev) => {
+      if (prev?.url) {
+        try {
+          URL.revokeObjectURL(prev.url);
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    });
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -141,6 +162,95 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, memberList, onClose]);
+
+  // Clean up any active PDF Blob URL when modal unmounts or closes
+  useEffect(() => {
+    return () => {
+      if (lastGeneratedPdf?.url) {
+        try {
+          URL.revokeObjectURL(lastGeneratedPdf.url);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [lastGeneratedPdf]);
+
+  const presetOptions = useMemo<SelectOption[]>(() => {
+    const opts: SelectOption[] = [];
+
+    if (memberList[0]) {
+      const m = memberList[0];
+      opts.push({
+        value: 'selected',
+        label: `Selected: ${m.name}`,
+        sublabel: `${m.university_id || m.student_id || 'Active Member'} · Current Selection`,
+        badge: resolveCardRoleBadge(m),
+      });
+    }
+
+    if (directoryMembers.length > 1) {
+      opts.push({
+        value: 'all_members',
+        label: `All Members Batch (${directoryMembers.length} Cards)`,
+        sublabel: 'Preserves each member’s real role badge',
+        badge: 'BATCH',
+      });
+    }
+
+    opts.push(
+      { value: 'role_faculty', label: 'Role Override: Faculty', sublabel: 'Apply FACULTY CARD header badge', badge: 'FACULTY' },
+      { value: 'role_teacher', label: 'Role Override: Teacher', sublabel: 'Apply TEACHER CARD header badge', badge: 'TEACHER' },
+      { value: 'role_staff', label: 'Role Override: Staff', sublabel: 'Apply STAFF CARD header badge', badge: 'STAFF' },
+      { value: 'role_student', label: 'Role Override: Student', sublabel: 'Apply STUDENT CARD header badge', badge: 'STUDENT' },
+      { value: 'role_scholar', label: 'Role Override: Scholar', sublabel: 'Apply RESEARCH SCHOLAR header badge', badge: 'SCHOLAR' }
+    );
+
+    if (directoryMembers.length > 0) {
+      for (const m of directoryMembers.slice(0, 100)) {
+        opts.push({
+          value: `member:${m.id}`,
+          label: m.name,
+          sublabel: m.university_id || m.student_id || m.department || 'Registered Member',
+          badge: resolveCardRoleBadge(m),
+        });
+      }
+    }
+
+    opts.push(
+      { value: 'student_default', label: 'Sample Student: Asad Zeb', sublabel: 'BSCS-23-42 · Template', badge: 'SAMPLE' },
+      { value: 'faculty_sample', label: 'Sample Faculty: Dr. Kamran Ullah Marwat', sublabel: 'Faculty Template', badge: 'SAMPLE' },
+      { value: 'teacher_sample', label: 'Sample Teacher: Prof. Rehmat Ullah Khan', sublabel: 'Teacher Template', badge: 'SAMPLE' },
+      { value: 'staff_sample', label: 'Sample Staff: Tariq Mahmood Khan', sublabel: 'Staff Template', badge: 'SAMPLE' },
+      { value: 'scholar_sample', label: 'Sample Scholar: Ayesha Gul Marwat', sublabel: 'Research Scholar Template', badge: 'SAMPLE' }
+    );
+
+    return opts;
+  }, [memberList, directoryMembers]);
+
+  const sheetOptions = useMemo<SelectOption[]>(
+    () => [
+      {
+        value: 'cr80_single',
+        label: 'Exact CR80 Pages',
+        sublabel: '85.60 × 53.98 mm · Direct PVC card printer',
+        badge: 'CR80',
+      },
+      {
+        value: 'a4_sheet_10',
+        label: 'A4 Sheet (Front + Back Side-by-Side)',
+        sublabel: 'Up to 10 slots per sheet · With crop marks',
+        badge: 'A4',
+      },
+      {
+        value: 'a4_duplex',
+        label: 'Double-Sided A4 Duplex',
+        sublabel: 'Fronts on p1 · Mirrored backs on p2',
+        badge: 'DUPLEX',
+      },
+    ],
+    []
+  );
 
   if (!isOpen) return null;
 
@@ -254,9 +364,10 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
       ? activeNavList.length
       : 1;
 
-  // Handle Save as PDF (uses exact 300-DPI CR80 Master Canvas Renderer)
+  // Handle Save as PDF (uses exact 300-DPI CR80 Master Canvas Renderer — always fresh Blob & unique filename)
   const handleSaveAsPdf = async () => {
-    setIsGenerating(true);
+    if (activeAction !== null) return;
+    setActiveAction('pdf');
     setStatusNotification({
       type: 'info',
       message: 'Rendering 300-DPI CR80 master cards for PDF export...',
@@ -264,6 +375,18 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
 
     try {
       const outputCards = getCardsForOutput();
+      const shortCode = getSanitizedShortCode(identity);
+      const rawMemberId =
+        outputCards.length === 1
+          ? outputCards[0]?.memberId || 'Member'
+          : `Batch_${outputCards.length}`;
+      const safeMemberId =
+        String(rawMemberId)
+          .replace(/[^A-Za-z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'Member';
+      const uniqueFilename = `${shortCode}_ID_Card_${safeMemberId}_${Date.now().toString().slice(-4)}.pdf`;
+
+      setRenderProgress({ done: 0, total: outputCards.length });
       const result = await PdfGeneratorService.generateMemberCardsPdf(
         selectedPresetKey === 'all_members' ? activeNavList : currentMember ? [currentMember] : [],
         {
@@ -274,17 +397,28 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
           identity,
         }
       );
+      setRenderProgress({ done: outputCards.length, total: outputCards.length });
 
-      await saveJsPdfDocument(result.doc, result.filename);
+      const saved = await saveJsPdfDocumentDetailed(result.doc, uniqueFilename, {
+        keepBlobUrl: true,
+      });
+      if (!saved.ok) {
+        throw new Error('Browser blocked the PDF download. Please allow downloads and try again.');
+      }
+
+      if (saved.blobUrl) {
+        setLastGeneratedPdf({ url: saved.blobUrl, filename: saved.filename });
+      }
+
       setStatusNotification({
         type: 'success',
-        message: `Saved ${result.cardCount} CR80 card(s) across ${result.pageCount} page(s) to ${result.filename}`,
+        message: `Saved ${result.cardCount} CR80 card(s) across ${result.pageCount} page(s) to ${saved.filename}`,
       });
       notifyGlassToast({
         type: 'success',
         title: 'ID Card PDF Saved',
         message: `Saved ${result.cardCount} CR80 card(s) across ${result.pageCount} page(s).`,
-        meta: result.filename,
+        meta: saved.filename,
       });
     } catch (err: any) {
       setStatusNotification({
@@ -297,13 +431,15 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
         message: err?.message || 'Failed to generate CR80 ID card PDF.',
       });
     } finally {
-      setIsGenerating(false);
+      setActiveAction(null);
+      setRenderProgress(null);
     }
   };
 
   // Handle Print CR80 Card (uses the EXACT SAME 300-DPI CR80 Master Canvas Renderer)
   const handlePrint = async () => {
-    setIsGenerating(true);
+    if (activeAction !== null) return;
+    setActiveAction('print');
     setStatusNotification({
       type: 'info',
       message: 'Rendering pixel-perfect 300-DPI CR80 print sheet...',
@@ -336,7 +472,9 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
       let pageCss = '';
       if (!willUseIframeFallback) {
         const renderedCards: RenderedCr80CardImages[] = [];
-        for (const card of outputCards) {
+        setRenderProgress({ done: 0, total: outputCards.length });
+        for (let i = 0; i < outputCards.length; i++) {
+          const card = outputCards[i];
           const [frontUrl, backUrl] = await Promise.all([
             activeSide === 'both' || activeSide === 'front'
               ? renderCr80SideToDataUrl(card, 'front', { watermarkAlpha, identity })
@@ -351,6 +489,10 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
             frontUrl,
             backUrl,
           });
+          setRenderProgress({ done: i + 1, total: outputCards.length });
+          if (i % 5 === 4) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
         }
         const built = buildCr80CardsPrintHtml(renderedCards, {
           layout: cardLayout,
@@ -412,7 +554,8 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
         message: 'Use "Save as PDF" to export your CR80 cards.',
       });
     } finally {
-      setIsGenerating(false);
+      setActiveAction(null);
+      setRenderProgress(null);
     }
   };
 
@@ -427,74 +570,152 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
 
   return createPortal(
     <div
-      className="ulm-modal-backdrop fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-md overflow-y-auto print:p-0 print:bg-white print:fixed print:inset-0 print:overflow-visible"
+      className="ulm-glass-backdrop fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-3 sm:p-5 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md overflow-y-auto print:p-0 print:bg-white print:fixed print:inset-0 print:overflow-visible"
       onClick={onClose}
     >
       <div
-        className="ulm-modal-dialog ulm-preserve-glass w-full max-w-5xl my-auto bg-gradient-to-br from-white/95 via-white/90 to-white/85 dark:from-[#1B1130]/95 dark:via-[#130B24]/95 dark:to-[#0D071A]/95 backdrop-blur-2xl backdrop-saturate-[180%] border border-white/80 dark:border-white/[0.14] rounded-[26px] shadow-[0_28px_80px_rgba(15,23,42,0.32)] dark:shadow-[0_28px_80px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col max-h-[94vh] transition-all text-slate-900 dark:text-slate-100 print:border-none print:shadow-none print:w-auto print:max-w-none print:max-h-none print:bg-white print:rounded-none"
+        className="ulm-glass-modal-65 w-full max-w-5xl my-auto rounded-[26px] overflow-hidden flex flex-col max-h-[94vh] transition-all text-slate-900 dark:text-slate-100 print:border-none print:shadow-none print:w-auto print:max-w-none print:max-h-none print:bg-white print:rounded-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="px-6 py-4 bg-white/70 dark:bg-white/[0.03] border-b border-slate-200/80 dark:border-white/[0.10] flex items-center justify-between gap-3 shrink-0 print:hidden no-print">
+        <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-3 shrink-0 print:hidden no-print">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-amber-500/[0.14] border border-amber-500/35 flex items-center justify-center text-amber-700 dark:text-[#FFD147] shrink-0">
-              <IdCard className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <IdCard className="w-4 h-4" strokeWidth={2} />
             </div>
             <div className="min-w-0">
               <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white font-cinzel leading-tight flex items-center gap-2 flex-wrap">
-                <span>ULM Smart Library ID Card Studio (CR80 ISO/IEC 7810 ID-1)</span>
+                <span>{getSanitizedShortCode(identity)} Smart Library ID Card Studio (CR80 ISO/IEC 7810 ID-1)</span>
                 {cardsOutputCount > 1 && (
-                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-lg bg-amber-500/[0.14] text-amber-800 dark:text-[#FFD147] border border-amber-500/35">
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-lg bg-violet-600/12 text-violet-800 dark:bg-amber-400/15 dark:text-amber-300 border border-violet-600/20 dark:border-amber-400/30">
                     Batch: {cardsOutputCount} Cards
                   </span>
                 )}
               </h3>
-              <p className="text-[11px] font-mono text-slate-500 dark:text-[#B3AABD] truncate">
+              <p className="text-[11px] font-mono text-slate-600 dark:text-slate-300 truncate">
                 85.60 × 53.98 mm · 300-DPI Print &amp; PDF Master · Code-128B &amp; Verification QR
               </p>
             </div>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
-            className="ulm-btn-tactile w-8 h-8 rounded-xl flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white bg-slate-100/80 hover:bg-slate-200/80 dark:bg-white/[0.05] dark:hover:bg-white/[0.12] border border-slate-200/80 dark:border-white/[0.10] transition-colors cursor-pointer shrink-0"
             aria-label="Close dialog"
           >
-            <X className="w-4 h-4 stroke-[2.5]" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
-        {/* Status Notification */}
+        {/* Studio Inline Notification Banner (65% Frosted Crystal Glass) */}
         {statusNotification && (
-          <div
-            className={`px-6 py-2.5 border-b flex items-center justify-between text-xs shrink-0 print:hidden no-print ${
-              statusNotification.type === 'warn'
-                ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-600/30 text-amber-900 dark:text-amber-200'
-                : statusNotification.type === 'success'
-                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-600/30 text-emerald-900 dark:text-emerald-200'
-                : 'bg-sky-50 dark:bg-blue-950/40 border-sky-200 dark:border-blue-600/30 text-sky-900 dark:text-blue-200'
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              {statusNotification.type === 'warn' ? (
-                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-              ) : (
-                <Info className="w-4 h-4 shrink-0" />
-              )}
-              <span className="truncate">{statusNotification.message}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setStatusNotification(null)}
-              className="text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer shrink-0 ml-2"
+          <div className="px-5 sm:px-6 pt-3 shrink-0 print:hidden no-print">
+            <div
+              role={statusNotification.type === 'warn' ? 'alert' : 'status'}
+              className="ulm-glass-modal-65 relative overflow-hidden rounded-2xl px-4 py-3 flex items-center justify-between gap-3"
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
+                    statusNotification.type === 'warn'
+                      ? 'bg-amber-500/15 border-amber-400/35 text-amber-700 dark:text-amber-300'
+                      : statusNotification.type === 'success'
+                      ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-sky-500/15 border-sky-400/35 text-sky-700 dark:text-sky-300'
+                  }`}
+                >
+                  {statusNotification.type === 'warn' ? (
+                    <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                  ) : statusNotification.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                  ) : (
+                    <Info className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[12px] font-bold text-slate-900 dark:text-white leading-tight">
+                    {statusNotification.type === 'warn'
+                      ? 'Export Notice'
+                      : statusNotification.type === 'success'
+                      ? 'CR80 Output Ready'
+                      : 'Studio Processing'}
+                  </div>
+                  <p className="text-[11.5px] text-slate-600 dark:text-slate-300 leading-snug truncate mt-0.5">
+                    {statusNotification.message}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {statusNotification.type === 'success' && lastGeneratedPdf && (
+                  <>
+                    <a
+                      href={lastGeneratedPdf.url}
+                      download={lastGeneratedPdf.filename}
+                      className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs transition-colors whitespace-nowrap"
+                    >
+                      <FileDown className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
+                      <span>Download PDF</span>
+                    </a>
+                    <a
+                      href={lastGeneratedPdf.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-white/80 hover:bg-white text-slate-800 border border-slate-300/80 dark:bg-white/10 dark:hover:bg-white/16 dark:text-white dark:border-white/15 transition-colors whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3 h-3 shrink-0" strokeWidth={2.2} />
+                      <span>Open</span>
+                    </a>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setStatusNotification(null)}
+                  aria-label="Dismiss status notice"
+                  className="w-7 h-7 min-h-0! rounded-lg flex items-center justify-center shrink-0 text-slate-500 hover:text-slate-900 hover:bg-slate-900/8 dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" strokeWidth={2.2} />
+                </button>
+              </div>
+              <div
+                className={`absolute bottom-0 left-0 right-0 h-[2px] ${
+                  statusNotification.type === 'warn'
+                    ? 'bg-gradient-to-r from-amber-400 to-orange-400'
+                    : statusNotification.type === 'success'
+                    ? 'bg-gradient-to-r from-emerald-400 to-teal-400'
+                    : 'bg-gradient-to-r from-violet-400 to-sky-400'
+                }`}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Large Batch (>50 Cards) Guidance Banner & Live Rendering Progress */}
+        {cardsOutputCount > 50 && (
+          <div className="px-6 py-2 bg-amber-500/10 border-b border-amber-500/30 text-amber-900 dark:text-amber-200 text-xs flex items-center gap-2 shrink-0 print:hidden no-print">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              Large batch selected (<strong>{cardsOutputCount} cards</strong> at 300-DPI). For fastest printing and lower memory usage, consider exporting batches of up to 50 cards via &ldquo;Save as PDF&rdquo;.
+            </span>
+          </div>
+        )}
+        {renderProgress && renderProgress.total > 1 && (
+          <div className="px-6 py-2 bg-purple-500/10 border-b border-purple-500/25 shrink-0 print:hidden no-print space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-mono text-purple-900 dark:text-purple-200">
+              <span>Rendering 300-DPI CR80 Cards...</span>
+              <span>{renderProgress.done} / {renderProgress.total} ({Math.round((renderProgress.done / Math.max(1, renderProgress.total)) * 100)}%)</span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-white/10 overflow-hidden">
+              <div
+                className="h-full bg-violet-700 dark:bg-amber-400 transition-all duration-150"
+                style={{ width: `${Math.min(100, Math.round((renderProgress.done / Math.max(1, renderProgress.total)) * 100))}%` }}
+              />
+            </div>
           </div>
         )}
 
         {/* Balanced 2-Row Frosted Crystal Liquid-Glass Studio Toolbar */}
-        <div className="px-5 sm:px-6 py-3 bg-gradient-to-b from-white/65 to-slate-50/75 dark:from-white/[0.04] dark:to-white/[0.015] backdrop-blur-xl border-b border-slate-200/80 dark:border-white/[0.10] space-y-2.5 shrink-0 print:hidden no-print">
+        <div className="px-5 sm:px-6 py-3.5 bg-white/55 dark:bg-white/[0.03] backdrop-blur-xl border-b border-slate-300/65 dark:border-white/[0.10] space-y-3 shrink-0 print:hidden no-print">
           {/* Row 1: Side Switcher + Batch Navigator (left) | Field Editor Toggle (right) */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -510,11 +731,12 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
                   <button
                     key={opt.id}
                     type="button"
+                    aria-pressed={activeSide === opt.id}
                     onClick={() => setActiveSide(opt.id)}
-                    className={`ulm-btn-tactile px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+                    className={`ulm-btn-tactile h-8 min-h-0! px-3 text-xs font-semibold rounded-lg! transition-all cursor-pointer whitespace-nowrap ${
                       activeSide === opt.id
-                        ? 'bg-[#BC881B] text-[#1A1A1A] shadow-xs'
-                        : 'text-slate-600 dark:text-[#B3AABD] hover:text-slate-900 dark:hover:text-white'
+                        ? 'bg-violet-700 text-white dark:bg-amber-400 dark:text-slate-950 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/[0.06]'
                     }`}
                   >
                     {opt.label}
@@ -524,24 +746,24 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
 
               {/* Batch Member Navigator when multiple members are active */}
               {selectedPresetKey === 'all_members' && activeNavList.length > 1 && (
-                <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl bg-white/80 dark:bg-white/[0.05] border border-slate-300/80 dark:border-white/[0.12] text-xs font-mono text-slate-700 dark:text-slate-200">
+                <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-xl bg-white/85 dark:bg-white/[0.05] border border-slate-300/85 dark:border-white/[0.14] text-xs font-mono text-slate-700 dark:text-slate-200">
                   <button
                     type="button"
                     disabled={selectedMemberIndex <= 0}
                     onClick={() => handleNavigateMember(selectedMemberIndex - 1)}
-                    className="p-1 rounded-lg hover:bg-slate-200/70 dark:hover:bg-white/[0.12] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                    className="w-7 h-7 min-h-0! rounded-lg! inline-flex items-center justify-center hover:bg-slate-200/70 dark:hover:bg-white/[0.12] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
                     aria-label="Previous member card"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                   </button>
-                  <span className="whitespace-nowrap px-1 font-semibold">
+                  <span className="whitespace-nowrap px-1.5 font-semibold tabular-nums">
                     {selectedMemberIndex + 1} / {activeNavList.length}
                   </span>
                   <button
                     type="button"
                     disabled={selectedMemberIndex >= activeNavList.length - 1}
                     onClick={() => handleNavigateMember(selectedMemberIndex + 1)}
-                    className="p-1 rounded-lg hover:bg-slate-200/70 dark:hover:bg-white/[0.12] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                    className="w-7 h-7 min-h-0! rounded-lg! inline-flex items-center justify-center hover:bg-slate-200/70 dark:hover:bg-white/[0.12] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
                     aria-label="Next member card"
                   >
                     <ChevronRight className="w-3.5 h-3.5" />
@@ -551,97 +773,57 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
             </div>
 
             {/* Hide / Show Field Editor Toggle */}
-            <button
+            <Button
               type="button"
+              variant={showFieldEditor ? 'secondary' : 'light-white'}
+              size="sm"
               onClick={() => setShowFieldEditor((prev) => !prev)}
-              className={`ulm-btn-tactile h-9 px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                showFieldEditor
-                  ? 'bg-purple-500/20 border-purple-400/50 text-purple-900 dark:text-purple-200'
-                  : 'bg-white/85 dark:bg-white/[0.06] border-slate-300/90 dark:border-white/[0.14] text-slate-700 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white'
-              }`}
             >
-              <Sliders className="w-3.5 h-3.5 shrink-0" />
+              <Sliders className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
               <span>{showFieldEditor ? 'Hide Field Editor' : 'Show Field Editor'}</span>
-            </button>
+            </Button>
           </div>
 
-          {/* Row 2: Balanced 2-Column Preset & Sheet Dropdowns */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {/* Row 2: Balanced 2-Column Preset & Sheet Glass Dropdowns */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {/* Preset Selector */}
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
               <label
                 htmlFor="ulm-card-preset-select"
-                className="text-slate-600 dark:text-[#B3AABD] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                className="text-slate-700 dark:text-slate-300 text-[11px] font-bold uppercase tracking-wider inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-[#FFD147] shrink-0" />
-                <span>Preset:</span>
+                <Sparkles className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300 shrink-0" />
+                <span>Preset</span>
               </label>
-              <select
+              <CustomSelect
                 id="ulm-card-preset-select"
                 value={selectedPresetKey}
-                onChange={(e) => handlePresetChange(e.target.value)}
-                className="ulm-compact-control flex-1 min-w-0 h-9 bg-white dark:bg-[#110A20]/90 border border-slate-300/90 dark:border-white/[0.14] text-slate-900 dark:text-white text-xs rounded-xl px-3 outline-hidden focus:border-[#BC881B] cursor-pointer truncate"
-              >
-                <optgroup label="Active Selection & Batch">
-                  {memberList[0] && (
-                    <option value="selected">
-                      Selected Member: {memberList[0].name} ({memberList[0].university_id || memberList[0].student_id}) — {resolveCardRoleBadge(memberList[0])}
-                    </option>
-                  )}
-                  {directoryMembers.length > 1 && (
-                    <option value="all_members">
-                      All Members Batch ({directoryMembers.length} Cards — Keep Real Role Badges)
-                    </option>
-                  )}
-                </optgroup>
-
-                <optgroup label="Quick Role Badge Override">
-                  <option value="role_faculty">Apply Role Badge: FACULTY CARD</option>
-                  <option value="role_teacher">Apply Role Badge: TEACHER CARD</option>
-                  <option value="role_staff">Apply Role Badge: STAFF CARD</option>
-                  <option value="role_student">Apply Role Badge: STUDENT CARD</option>
-                  <option value="role_scholar">Apply Role Badge: RESEARCH SCHOLAR</option>
-                </optgroup>
-
-                {directoryMembers.length > 0 && (
-                  <optgroup label={`Registered Members (${directoryMembers.length})`}>
-                    {directoryMembers.slice(0, 100).map((m) => (
-                      <option key={m.id} value={`member:${m.id}`}>
-                        {m.name} ({m.university_id || m.student_id}) · {resolveCardRoleBadge(m)}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-
-                <optgroup label="Sample Card Templates">
-                  <option value="student_default">Sample Student: Asad Zeb (BSCS-23-42)</option>
-                  <option value="faculty_sample">Sample Faculty: Dr. Kamran Ullah Marwat</option>
-                  <option value="teacher_sample">Sample Teacher: Prof. Rehmat Ullah Khan</option>
-                  <option value="staff_sample">Sample Staff: Tariq Mahmood Khan</option>
-                  <option value="scholar_sample">Sample Research Scholar: Ayesha Gul Marwat</option>
-                </optgroup>
-              </select>
+                onChange={(val) => handlePresetChange(String(val))}
+                options={presetOptions}
+                searchable
+                compact
+                className="flex-1 min-w-0"
+              />
             </div>
 
             {/* Print / PDF Sheet Layout Selector */}
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
               <label
                 htmlFor="ulm-card-sheet-select"
-                className="text-slate-600 dark:text-[#B3AABD] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                className="text-slate-700 dark:text-slate-300 text-[11px] font-bold uppercase tracking-wider inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <Layers className="w-3.5 h-3.5 text-amber-600 dark:text-[#FFD147] shrink-0" />
-                <span>Sheet:</span>
+                <Layers className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300 shrink-0" />
+                <span>Sheet</span>
               </label>
-              <select
+              <CustomSelect
                 id="ulm-card-sheet-select"
                 value={cardLayout}
-                onChange={(e) => setCardLayout(e.target.value as CardPdfLayout)}
-                className="ulm-compact-control flex-1 min-w-0 h-9 bg-white dark:bg-[#110A20]/90 border border-slate-300/90 dark:border-white/[0.14] text-slate-900 dark:text-white text-xs rounded-xl px-3 outline-hidden focus:border-[#BC881B] cursor-pointer truncate"
-              >
-                <option value="cr80_single">Exact CR80 Pages (85.60 × 53.98 mm)</option>
-                <option value="a4_sheet_10">A4 Sheet (Front + Back Side-by-Side · Cut Marks)</option>
-                <option value="a4_duplex">Double-Sided A4 (Fronts p1 · Mirrored Backs p2)</option>
-              </select>
+                onChange={(val) => setCardLayout(val as CardPdfLayout)}
+                options={sheetOptions}
+                searchable={false}
+                compact
+                className="flex-1 min-w-0"
+              />
             </div>
           </div>
         </div>
@@ -653,7 +835,7 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
             <div className="p-4 sm:p-5 rounded-2xl bg-white/65 dark:bg-white/[0.03] border border-slate-200/85 dark:border-white/[0.10] shadow-inner flex items-center justify-center overflow-x-auto max-w-full ulm-preserve-dark print:p-0 print:bg-transparent print:border-none print:shadow-none">
               <UlmSmartIdCard
                 data={resolvedPreviewData}
-                crestUrl={ULM_OFFICIAL_CREST_SRC}
+                crestUrl={getActiveUniversityLogo(identity)}
                 watermarkAlpha={watermarkAlpha}
                 side={activeSide}
               />
@@ -666,19 +848,23 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
               <span>•</span>
               {(() => {
                 const liveStanding = resolveMemberCardStanding(resolvedPreviewData, resolvedPreviewData.validTill);
+                const tagTone =
+                  liveStanding.state === 'EXPIRING_SOON'
+                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-800 dark:text-amber-300'
+                    : liveStanding.state === 'EXPIRED' || liveStanding.state === 'SUSPENDED'
+                    ? 'bg-rose-500/15 border-rose-400/35 text-rose-700 dark:text-rose-300'
+                    : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-700 dark:text-emerald-300';
+                const dotTone =
+                  liveStanding.state === 'EXPIRING_SOON'
+                    ? 'bg-amber-500 dark:bg-amber-400'
+                    : liveStanding.state === 'EXPIRED' || liveStanding.state === 'SUSPENDED'
+                    ? 'bg-rose-500 dark:bg-rose-400'
+                    : 'bg-emerald-500 dark:bg-emerald-400';
                 return (
                   <span
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-extrabold uppercase tracking-wider"
-                    style={{
-                      backgroundColor: liveStanding.bgColor,
-                      border: `1px solid ${liveStanding.borderColor}`,
-                      color: liveStanding.textColor,
-                    }}
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[10px] font-sans font-bold uppercase tracking-wider ${tagTone}`}
                   >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ backgroundColor: liveStanding.dotColor }}
-                    />
+                    <span className={`w-1.5 h-1.5 rounded-[2px] shrink-0 ${dotTone}`} />
                     <span>{liveStanding.label}</span>
                   </span>
                 );
@@ -702,14 +888,15 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
                     Live Card Field Editor &amp; Watermark Calibration
                   </h4>
                 </div>
-                <button
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="xs"
                   onClick={handleResetFields}
-                  className="ulm-btn-tactile px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.07] dark:hover:bg-white/[0.12] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/[0.12] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
-                  <RotateCcw className="w-3 h-3" />
+                  <RotateCcw className="w-3 h-3" strokeWidth={2} />
                   <span>Reset Fields</span>
-                </button>
+                </Button>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 items-end text-xs">
@@ -729,20 +916,22 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
                   <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap truncate mb-1.5">
                     Card Role Badge
                   </label>
-                  <select
+                  <CustomSelect
                     value={resolvedPreviewData.role}
-                    onChange={(e) => handleFieldChange('role', e.target.value)}
-                    className="ulm-compact-control w-full h-10 px-3 rounded-xl bg-white dark:bg-[#110A20]/85 border border-slate-300/90 dark:border-white/[0.14] text-slate-900 dark:text-white text-xs cursor-pointer"
-                  >
-                    {ROLE_BADGE_OPTIONS.map((badge) => (
-                      <option key={badge} value={badge}>
-                        {badge}
-                      </option>
-                    ))}
-                    {!isKnownBadge && (
-                      <option value={resolvedPreviewData.role}>{resolvedPreviewData.role}</option>
-                    )}
-                  </select>
+                    onChange={(val) => handleFieldChange('role', String(val))}
+                    options={[
+                      ...ROLE_BADGE_OPTIONS.map((badge) => ({
+                        value: badge,
+                        label: badge,
+                      })),
+                      ...(!isKnownBadge
+                        ? [{ value: resolvedPreviewData.role, label: resolvedPreviewData.role }]
+                        : []),
+                    ]}
+                    searchable={false}
+                    className="w-full"
+                    triggerClassName="h-10 px-3 text-xs font-semibold"
+                  />
                 </div>
 
                 <div>
@@ -878,57 +1067,54 @@ export const MemberCardPrintModal: React.FC<MemberCardPrintModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-6 py-4 bg-white/80 dark:bg-white/[0.03] border-t border-slate-200/80 dark:border-white/[0.10] flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden no-print">
-          <span className="text-xs text-slate-600 dark:text-[#B3AABD] font-mono">
+        <div className="px-6 py-4 border-t border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden no-print">
+          <span className="text-xs text-slate-600 dark:text-slate-300 font-mono">
             Output:{' '}
             <strong className="text-emerald-700 dark:text-emerald-400">
               {cardsOutputCount > 1 ? `${cardsOutputCount} Cards (Batch)` : resolvedPreviewData.name}
             </strong>{' '}
             ·{' '}
-            <span className="text-amber-800 dark:text-[#FFD147] font-semibold">
+            <span className="text-violet-800 dark:text-amber-300 font-semibold">
               {resolvedPreviewData.role}
             </span>
           </span>
 
           <div className="flex items-center gap-2.5">
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="sm"
               onClick={onClose}
-              className="ulm-btn-tactile h-9 px-4 rounded-xl bg-slate-200/85 hover:bg-slate-300/85 dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-slate-800 dark:text-slate-100 border border-slate-300/80 dark:border-white/[0.14] text-xs font-semibold transition-colors cursor-pointer"
             >
               Close
-            </button>
+            </Button>
 
             {/* Save as PDF Button */}
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="sm"
               disabled={isGenerating}
+              loading={activeAction === 'pdf'}
               onClick={handleSaveAsPdf}
-              className="ulm-btn-tactile h-9 px-4 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:brightness-110 text-[#1A1A1A] font-bold text-xs inline-flex items-center gap-1.5 shadow-md border border-[#FFD147]/50 transition-all cursor-pointer whitespace-nowrap disabled:opacity-60"
               title="Save exact 300-DPI CR80 PDF matching the live preview"
             >
-              {isGenerating ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <FileDown className="w-3.5 h-3.5" />
-              )}
-              <span>Save as PDF</span>
-            </button>
+              {activeAction !== 'pdf' && <FileDown className="w-3.5 h-3.5 text-violet-700 dark:text-amber-300" strokeWidth={2.2} />}
+              <span>{activeAction === 'pdf' ? 'Saving PDF...' : 'Save as PDF'}</span>
+            </Button>
 
             {/* Direct Print Button */}
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="sm"
               disabled={isGenerating}
+              loading={activeAction === 'print'}
               onClick={handlePrint}
-              className="ulm-btn-tactile h-9 px-4 rounded-xl bg-gradient-to-r from-[#541A72] to-[#6B21A8] hover:brightness-110 !text-white font-bold text-xs inline-flex items-center gap-1.5 border border-[#FFD147]/45 shadow-md transition-all cursor-pointer whitespace-nowrap disabled:opacity-60"
             >
-              {isGenerating ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FFD147]" />
-              ) : (
-                <Printer className="w-3.5 h-3.5 text-[#FFD147]" />
-              )}
-              <span className="!text-white">Print CR80 Card</span>
-            </button>
+              {activeAction !== 'print' && <Printer className="w-3.5 h-3.5" strokeWidth={2} />}
+              <span>{activeAction === 'print' ? 'Preparing Print...' : 'Print CR80 Card'}</span>
+            </Button>
           </div>
         </div>
       </div>

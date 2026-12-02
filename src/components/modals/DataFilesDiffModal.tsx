@@ -14,6 +14,7 @@ import {
   PlusCircle
 } from 'lucide-react';
 import { ExternalChangesSummary } from '../../services/libraryDataFilesService';
+import { Button } from '../ui/cnippet-button';
 
 interface DataFilesDiffModalProps {
   isOpen: boolean;
@@ -47,43 +48,44 @@ export const DataFilesDiffModal: React.FC<DataFilesDiffModalProps> = ({
   const { booksDiff, isConflict } = summary;
 
   return createPortal(
-    <div 
-      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 bg-black/85 backdrop-blur-md ulm-modal-backdrop"
+    <div
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
       onClick={onClose}
     >
-      <div 
-        className="w-full max-w-3xl max-h-[90vh] bg-gradient-to-b from-[#221F26] to-[#1A1A1A] border border-white/10 rounded-[16px] shadow-2xl overflow-hidden flex flex-col relative ulm-modal-dialog"
+      <div
+        className="ulm-glass-modal-65 w-full max-w-3xl max-h-[90vh] rounded-[26px] overflow-hidden flex flex-col relative text-slate-900 dark:text-white"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="absolute top-0 left-0 right-0 h-[2.5px] bg-[#BC881B]" />
-
         {/* Modal Header */}
-        <div className="px-6 py-4 border-b border-white/[0.08] flex items-center justify-between shrink-0 bg-[#1A1A1A]">
+        <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-[10px] bg-[#BC881B]/15 border border-[#BC881B]/30 flex items-center justify-center text-[#E0B450]">
-              <FolderSync className="w-5 h-5 stroke-[2]" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <FolderSync className="w-5 h-5" strokeWidth={2} />
             </div>
             <div>
-              <h2 className="text-sm sm:text-base font-bold text-white tracking-tight flex items-center gap-2">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white tracking-tight flex items-center gap-2">
                 <span>External Library Data File Changes Detected</span>
                 {isConflict && (
-                  <span className="px-2 py-0.5 rounded-[6px] text-[10px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                  <span className="px-2 py-0.5 rounded-[6px] text-[10px] font-mono font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
                     File Conflict
                   </span>
                 )}
               </h2>
-              <p className="text-xs text-[#B3AABD] mt-0.5">
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                 The data files in your library folder were modified outside this workstation session.
               </p>
             </div>
           </div>
 
-          <button
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
-            className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[#B3AABD] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+            aria-label="Close"
           >
-            <X className="w-5 h-5" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
         {/* Modal Body */}
@@ -202,29 +204,31 @@ export const DataFilesDiffModal: React.FC<DataFilesDiffModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="px-6 py-4 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0 bg-[#1A1A1A]">
-          <button
+        <div className="px-6 pb-5 pt-4 border-t border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+          <Button
+            type="button"
+            variant="outline"
             onClick={onIgnoreAndRewrite}
-            className="px-4 py-2 rounded-[8px] bg-white/[0.04] hover:bg-white/[0.08] text-[#B3AABD] hover:text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer"
-            title="Overwrites files with the current database state"
           >
             Ignore &amp; Rewrite Files from App
-          </button>
+          </Button>
 
           <div className="flex items-center gap-2.5">
-            <button
+            <Button
+              type="button"
+              variant="light-white"
               onClick={onClose}
-              className="px-4 py-2 rounded-[8px] bg-white/[0.08] hover:bg-white/[0.12] text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer"
             >
               Cancel
-            </button>
-            <button
+            </Button>
+            <Button
+              type="button"
+              variant="default"
               onClick={() => onImportChanges(applyDeletions, preferredSource)}
-              className="px-5 py-2.5 rounded-[10px] bg-gradient-to-b from-[#BC881B] to-[#9E7216] hover:from-[#CD9520] hover:to-[#B07F19] text-white font-bold text-xs uppercase tracking-wider shadow-md hover:-translate-y-0.5 active:scale-[0.98] transition-all flex items-center gap-2 cursor-pointer"
             >
-              <CheckCircle2 className="w-4 h-4 stroke-[2.5]" />
+              <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
               <span>Import Changes to Database</span>
-            </button>
+            </Button>
           </div>
         </div>
       </div>

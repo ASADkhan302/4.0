@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
@@ -6,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Media.Imaging;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 
@@ -21,7 +23,8 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
         private const string LocalDevUrl = "http://localhost:3000";
         private const string VirtualHostName = "app.local";
         private const string LibraryDbFileName = "Library.ulmlib";
-        private const string MasterExcelFileName = "ULM_Master_Books_Register.xlsx";
+        private const string MasterExcelSearchPattern = "*_Master_Books_Register.xlsx";
+        private const long MaxAppIconBytes = 5L * 1024L * 1024L; // 5 MB safety cap
 
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
@@ -35,26 +38,49 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
         }
 
         private string _activeLibraryFolder = string.Empty;
+        private DatabaseService? _dbService;
 
         public MainWindow()
         {
             InitializeComponent();
+            Title = "Digital Library System";
             _activeLibraryFolder = LoadOrInitializeLibraryFolder();
+            _dbService = new DatabaseService(_activeLibraryFolder);
             Loaded += MainWindow_Loaded;
+            Closed += MainWindow_Closed;
+        }
+
+        private void MainWindow_Closed(object? sender, EventArgs e)
+        {
+            try
+            {
+                _dbService?.Dispose();
+                _dbService = null;
+            }
+            catch
+            {
+                // Ignore dispose errors on shutdown
+            }
         }
 
         private static string GetConfigFilePath()
         {
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string configDir = Path.Combine(localAppData, "ULM_Central_Library");
+            string configDir = Path.Combine(localAppData, "Digital_Library_System");
             Directory.CreateDirectory(configDir);
             return Path.Combine(configDir, "config.json");
+        }
+
+        private static string GetLegacyConfigFilePath()
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(localAppData, "ULM_Central_Library", "config.json");
         }
 
         private static string GetDefaultLibraryFolder()
         {
             string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-            string fallback = Path.Combine(docs, "ULM Library Data");
+            string fallback = Path.Combine(docs, "Digital Library Data");
             Directory.CreateDirectory(fallback);
             return fallback;
         }
@@ -64,6 +90,14 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
             try
             {
                 string configPath = GetConfigFilePath();
+                if (!File.Exists(configPath))
+                {
+                    string legacyPath = GetLegacyConfigFilePath();
+                    if (File.Exists(legacyPath))
+                    {
+                        configPath = legacyPath;
+                    }
+                }
                 if (File.Exists(configPath))
                 {
                     string json = File.ReadAllText(configPath, Encoding.UTF8);
@@ -103,7 +137,7 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
             {
                 MessageBox.Show(
                     $"Failed to initialize Microsoft Edge WebView2 runtime.\n\nError: {ex.Message}\n\nPlease install the Evergreen WebView2 Runtime from Microsoft.",
-                    "ULM LMS Desktop Startup Error",
+                    "Digital Library System — Startup Error",
                     MessageBoxButton.OK,
                     MessageBoxImage.Error
                 );
@@ -174,7 +208,7 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
                     webView.CoreWebView2.NavigateToString(
                         "<html><body style='font-family:sans-serif;background:#0B1120;color:#F8FAFC;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'>" +
                         "<div style='text-align:center;padding:40px;border:1px solid #334155;border-radius:16px;background:#0F172A;'>" +
-                        "<h2 style='color:#F59E0B;'>University of Lakki Marwat — Central Campus Library</h2>" +
+                        "<h2 style='color:#F59E0B;'>Digital Library System</h2>" +
                         "<p>Frontend assets not found. Please run <code>npm run build</code> in the project directory, then rebuild in Visual Studio.</p>" +
                         "<p style='color:#94A3B8;'>Or start the dev server with <code>npm run dev</code> for live reload debugging.</p>" +
                         "</div></body></html>"
@@ -249,10 +283,33 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
     saveBinaryFile: function (defaultName, base64Data) {
       return invoke('saveBinaryFile', { defaultName: defaultName || 'export.bin', base64Data: base64Data || '' });
     },
+    setAppIcon: function (dataUri) {
+      return invoke('setAppIcon', { dataUri: dataUri || '' });
+    },
     printCurrentView: function () { return invoke('printCurrentView'); },
     windowControl: function (action) {
       if (window.chrome && window.chrome.webview) {
         window.chrome.webview.postMessage({ type: 'WINDOW_CONTROL', action: action });
+      }
+    },
+    db: {
+      queryPage: function (table, filters, cursor) {
+        return invoke('db.queryPage', { table: table || 'books', filters: filters || {}, cursor: cursor || {} });
+      },
+      getByIndex: function (table, indexName, value) {
+        return invoke('db.getByIndex', { table: table || 'books', indexName: indexName || 'id', value: value == null ? '' : String(value) });
+      },
+      upsertBatch: function (table, records) {
+        return invoke('db.upsertBatch', { table: table || 'books', records: Array.isArray(records) ? records : [] });
+      },
+      deleteByIds: function (table, ids) {
+        return invoke('db.deleteByIds', { table: table || 'books', ids: Array.isArray(ids) ? ids : [] });
+      },
+      getStats: function () {
+        return invoke('db.getStats', {});
+      },
+      wipeAll: function () {
+        return invoke('db.wipeAll', {});
       }
     }
   };
@@ -320,6 +377,30 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
                     ? pEl
                     : default;
 
+                if (method.StartsWith("db.", StringComparison.Ordinal))
+                {
+                    JsonElement clonedParams = parameters.ValueKind == JsonValueKind.Object ? parameters.Clone() : default;
+                    _ = Task.Run(() =>
+                    {
+                        object? dbResult = null;
+                        string? dbError = null;
+                        try
+                        {
+                            dbResult = HandleDatabaseRpc(method, clonedParams);
+                        }
+                        catch (Exception ex)
+                        {
+                            dbError = ex.Message;
+                        }
+
+                        if (!string.IsNullOrEmpty(id))
+                        {
+                            PostRpcResponse(id, dbResult, dbError);
+                        }
+                    });
+                    return;
+                }
+
                 object? result = null;
                 string? error = null;
 
@@ -364,6 +445,9 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
                                 GetStringParam(parameters, "defaultName", "export.pdf"),
                                 GetStringParam(parameters, "base64Data")
                             );
+                            break;
+                        case "setAppIcon":
+                            result = HandleSetAppIcon(GetStringParam(parameters, "dataUri"));
                             break;
                         case "printCurrentView":
                             Dispatcher.Invoke(() => webView.CoreWebView2?.ShowPrintUI());
@@ -446,7 +530,7 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
             {
                 var dialog = new OpenFolderDialog
                 {
-                    Title = "Select ULM Library Data Folder",
+                    Title = "Select Library Data Folder",
                     InitialDirectory = Directory.Exists(currentFolder)
                         ? currentFolder
                         : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
@@ -467,7 +551,7 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
                 Directory.CreateDirectory(normalizedTarget);
 
                 // Verify write permissions with a temporary probe file
-                string probePath = Path.Combine(normalizedTarget, $".ulm_write_probe_{Guid.NewGuid():N}.tmp");
+                string probePath = Path.Combine(normalizedTarget, $".lms_write_probe_{Guid.NewGuid():N}.tmp");
                 File.WriteAllText(probePath, "ok", Encoding.UTF8);
                 File.Delete(probePath);
 
@@ -477,6 +561,9 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
 
                 if (!string.Equals(normalizedTarget, normalizedCurrent, StringComparison.OrdinalIgnoreCase))
                 {
+                    // Flush WAL and release SQLite file handles before copying Library.ulmlib
+                    _dbService?.CheckpointAndCloseForMigration();
+
                     // Migrate Library.ulmlib only if destination does not already contain one
                     string sourceDb = Path.Combine(normalizedCurrent, LibraryDbFileName);
                     string targetDb = Path.Combine(normalizedTarget, LibraryDbFileName);
@@ -485,17 +572,31 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
                         File.Copy(sourceDb, targetDb, overwrite: false);
                     }
 
-                    // Migrate Master Excel register if present and not already in destination
-                    string sourceExcel = Path.Combine(normalizedCurrent, MasterExcelFileName);
-                    string targetExcel = Path.Combine(normalizedTarget, MasterExcelFileName);
-                    if (File.Exists(sourceExcel) && !File.Exists(targetExcel))
+                    // Migrate any institutional *_Master_Books_Register.xlsx files if present
+                    if (Directory.Exists(normalizedCurrent))
                     {
-                        File.Copy(sourceExcel, targetExcel, overwrite: false);
+                        foreach (string sourceExcel in Directory.GetFiles(normalizedCurrent, MasterExcelSearchPattern))
+                        {
+                            string fileName = Path.GetFileName(sourceExcel);
+                            string targetExcel = Path.Combine(normalizedTarget, fileName);
+                            if (!File.Exists(targetExcel))
+                            {
+                                File.Copy(sourceExcel, targetExcel, overwrite: false);
+                            }
+                        }
                     }
                 }
 
                 SaveLibraryFolderConfig(normalizedTarget);
                 _activeLibraryFolder = normalizedTarget;
+                if (_dbService == null)
+                {
+                    _dbService = new DatabaseService(normalizedTarget);
+                }
+                else
+                {
+                    _dbService.OpenOrCreate(normalizedTarget);
+                }
 
                 return new ChangeLocationResult
                 {
@@ -506,6 +607,17 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
             }
             catch (Exception ex)
             {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(_activeLibraryFolder))
+                    {
+                        _dbService?.OpenOrCreate(_activeLibraryFolder);
+                    }
+                }
+                catch
+                {
+                    // Ignore reopen error
+                }
                 return new ChangeLocationResult
                 {
                     Ok = false,
@@ -515,18 +627,45 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
             }
         }
 
+        private static readonly HashSet<string> AllowedWriteExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".json", ".xlsx", ".csv", ".pdf", ".zip", ".ulmlib", ".txt"
+        };
+
+        private const long MaxLibraryWriteBytes = 250L * 1024L * 1024L; // 250 MB safety cap
+
         private bool HandleOpenFolderInExplorer(string? folderPath)
         {
             try
             {
-                string target = !string.IsNullOrWhiteSpace(folderPath) && Directory.Exists(folderPath)
-                    ? folderPath
-                    : _activeLibraryFolder;
+                string rootFull = Path.GetFullPath(_activeLibraryFolder)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string candidate = !string.IsNullOrWhiteSpace(folderPath)
+                    ? folderPath.Trim()
+                    : rootFull;
+
+                // Reject quotes, control characters, or UNC/network shares
+                if (candidate.Contains('"') || candidate.StartsWith(@"\\", StringComparison.Ordinal))
+                {
+                    candidate = rootFull;
+                }
+
+                string target = Path.GetFullPath(candidate)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+                bool isRootOrChild =
+                    string.Equals(target, rootFull, StringComparison.OrdinalIgnoreCase) ||
+                    target.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+                if (!isRootOrChild || !Directory.Exists(target))
+                {
+                    target = rootFull;
+                }
+
                 Directory.CreateDirectory(target);
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = "explorer.exe",
-                    Arguments = $"\"{target}\"",
+                    FileName = target,
                     UseShellExecute = true
                 });
                 return true;
@@ -569,11 +708,17 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
         {
             if (string.IsNullOrWhiteSpace(filename))
             {
-                return new { ok = false };
+                return new { ok = false, error = "Filename is required." };
+            }
+
+            string safeName = Path.GetFileName(filename);
+            string ext = Path.GetExtension(safeName);
+            if (string.IsNullOrWhiteSpace(ext) || !AllowedWriteExtensions.Contains(ext))
+            {
+                return new { ok = false, error = $"Disallowed file extension: {ext}" };
             }
 
             Directory.CreateDirectory(_activeLibraryFolder);
-            string safeName = Path.GetFileName(filename);
             string fullPath = Path.Combine(_activeLibraryFolder, safeName);
 
             if (string.Equals(encoding, "base64", StringComparison.OrdinalIgnoreCase) ||
@@ -581,20 +726,87 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
             {
                 int commaIdx = content.IndexOf(',');
                 string cleanBase64 = commaIdx >= 0 ? content[(commaIdx + 1)..] : content;
+                long estimatedBytes = (cleanBase64.Length * 3L) / 4L;
+                if (estimatedBytes > MaxLibraryWriteBytes)
+                {
+                    return new { ok = false, error = "Payload exceeds 250 MB maximum write limit." };
+                }
                 byte[] bytes = Convert.FromBase64String(cleanBase64);
+                if (bytes.LongLength > MaxLibraryWriteBytes)
+                {
+                    return new { ok = false, error = "Payload exceeds 250 MB maximum write limit." };
+                }
                 File.WriteAllBytes(fullPath, bytes);
             }
             else
             {
-                File.WriteAllText(fullPath, content, Encoding.UTF8);
+                long byteCount = Encoding.UTF8.GetByteCount(content ?? string.Empty);
+                if (byteCount > MaxLibraryWriteBytes)
+                {
+                    return new { ok = false, error = "Payload exceeds 250 MB maximum write limit." };
+                }
+                File.WriteAllText(fullPath, content ?? string.Empty, Encoding.UTF8);
             }
 
             return new { ok = true, fullPath };
         }
 
+        private bool HandleSetAppIcon(string dataUri)
+        {
+            if (string.IsNullOrWhiteSpace(dataUri)) return false;
+
+            try
+            {
+                int commaIdx = dataUri.IndexOf(',');
+                string cleanBase64 = commaIdx >= 0 ? dataUri[(commaIdx + 1)..].Trim() : dataUri.Trim();
+                long maxBase64Len = ((MaxAppIconBytes * 4L) / 3L) + 16L;
+                if (cleanBase64.Length == 0 || cleanBase64.Length > maxBase64Len)
+                {
+                    return false;
+                }
+
+                byte[] bytes = Convert.FromBase64String(cleanBase64);
+                if (bytes.LongLength == 0 || bytes.LongLength > MaxAppIconBytes)
+                {
+                    return false;
+                }
+
+                return Application.Current.Dispatcher.Invoke(() =>
+                {
+                    using var ms = new MemoryStream(bytes);
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = ms;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    this.Icon = bmp;
+                    return true;
+                });
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private bool HandleSaveBinaryFile(string defaultName, string base64Data)
         {
             if (string.IsNullOrWhiteSpace(base64Data)) return false;
+
+            int commaIdx = base64Data.IndexOf(',');
+            string cleanBase64 = commaIdx >= 0 ? base64Data[(commaIdx + 1)..] : base64Data;
+            long maxBase64Length = ((MaxLibraryWriteBytes * 4L) / 3L) + 16L;
+            if (cleanBase64.Length > maxBase64Length)
+            {
+                throw new InvalidOperationException("Binary file exceeds 250 MB maximum write limit.");
+            }
+
+            byte[] bytes = Convert.FromBase64String(cleanBase64);
+            if (bytes.LongLength > MaxLibraryWriteBytes)
+            {
+                throw new InvalidOperationException("Binary file exceeds 250 MB maximum write limit.");
+            }
 
             string? savePath = Application.Current.Dispatcher.Invoke(() =>
             {
@@ -611,11 +823,68 @@ namespace UniversityOfLakkiMarwatLMS.Desktop
 
             if (string.IsNullOrWhiteSpace(savePath)) return false;
 
-            int commaIdx = base64Data.IndexOf(',');
-            string cleanBase64 = commaIdx >= 0 ? base64Data[(commaIdx + 1)..] : base64Data;
-            byte[] bytes = Convert.FromBase64String(cleanBase64);
             File.WriteAllBytes(savePath, bytes);
             return true;
+        }
+
+        private object? HandleDatabaseRpc(string method, JsonElement parameters)
+        {
+            var db = _dbService ??= new DatabaseService(_activeLibraryFolder);
+
+            switch (method)
+            {
+                case "db.queryPage":
+                {
+                    string table = GetStringParam(parameters, "table", "books");
+                    JsonElement filters = parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("filters", out var fEl)
+                        ? fEl
+                        : default;
+                    JsonElement cursor = parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("cursor", out var cEl)
+                        ? cEl
+                        : default;
+                    return db.QueryPage(table, filters, cursor);
+                }
+                case "db.getByIndex":
+                {
+                    string table = GetStringParam(parameters, "table", "books");
+                    string indexName = GetStringParam(parameters, "indexName", "id");
+                    string value = GetStringParam(parameters, "value", string.Empty);
+                    return db.GetByIndex(table, indexName, value);
+                }
+                case "db.upsertBatch":
+                {
+                    string table = GetStringParam(parameters, "table", "books");
+                    JsonElement records = parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("records", out var rEl)
+                        ? rEl
+                        : default;
+                    return db.UpsertBatch(table, records);
+                }
+                case "db.deleteByIds":
+                {
+                    string table = GetStringParam(parameters, "table", "books");
+                    var ids = new List<string>();
+                    if (parameters.ValueKind == JsonValueKind.Object &&
+                        parameters.TryGetProperty("ids", out var idsEl) &&
+                        idsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in idsEl.EnumerateArray())
+                        {
+                            if (el.ValueKind == JsonValueKind.String)
+                            {
+                                string s = el.GetString() ?? string.Empty;
+                                if (!string.IsNullOrWhiteSpace(s)) ids.Add(s);
+                            }
+                        }
+                    }
+                    return db.DeleteByIds(table, ids);
+                }
+                case "db.getStats":
+                    return db.GetStats();
+                case "db.wipeAll":
+                    return db.WipeAll();
+                default:
+                    throw new InvalidOperationException($"Unsupported database RPC method: {method}");
+            }
         }
 
         private void PostRpcResponse(string id, object? result, string? error)

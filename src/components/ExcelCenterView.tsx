@@ -17,7 +17,6 @@ import {
   ArrowRight,
   ShieldCheck,
   Check,
-  Loader2,
   ChevronDown,
   ChevronRight,
   FileText,
@@ -27,6 +26,8 @@ import {
   Trash2,
   X
 } from 'lucide-react';
+import { Button } from './ui/cnippet-button';
+import { TwinOrbit } from './ui/twin-orbit';
 import { Book, Borrower, Transaction, HistoryEntry } from '../types/library';
 import { LibraryStorage } from '../services/storage';
 import { ImporterEngine } from '../services/importerEngine';
@@ -35,6 +36,7 @@ import { UsbBackupService } from '../services/usbBackupService';
 import { SharedCsvWriter } from '../utils/csvWriter';
 import { generateAndInsert25000TestBooks } from '../services/excel';
 import { getTrueDatabaseBookCount } from '../services/libraryStorageAndMigration';
+import { UnlimitedStorageDriver } from '../services/unlimitedStorageDriver';
 import {
   startHeavyTask,
   updateHeavyTaskProgress,
@@ -46,6 +48,12 @@ import { TabCards, TabCardItem } from './shared/TabCards';
 import { PanelCard } from './shared/SharedCards';
 import { StatusPill } from './shared/StatusPill';
 import { notifyGlassToast } from './ui/LiquidGlassToast';
+import {
+  formatLocalDateTimeDisplay,
+  formatLocalTime12h,
+} from '../utils/circulationRules';
+import { useLocalTodayIso } from '../hooks/useLiveLocalClock';
+import { getInstitutionalIdentity, getSanitizedShortCode } from '../utils/themeTransition';
 
 export type MigrationTabId = 'import' | 'move' | 'export';
 
@@ -54,7 +62,7 @@ interface ExcelCenterProps {
   borrowers: Borrower[];
   transactions: Transaction[];
   history: HistoryEntry[];
-  onRefreshData: () => void;
+  onRefreshData: () => void | Promise<void>;
   onOpenImportEntrySheet?: () => void;
   onOpenTransferZipModal?: () => void;
 }
@@ -82,7 +90,7 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
   const [isDevToolsOpen, setIsDevToolsOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = useLocalTodayIso();
 
   // High-Scale +25,000 Test Books & Sync State
   const [isGeneratingTestBooks, setIsGeneratingTestBooks] = useState(false);
@@ -125,7 +133,7 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
         setImportStatus(`Successfully added +25,000 volumes! Database total is now ${res.newTotal.toLocaleString()} books.`);
         setIsSuccessMorph(true);
         setTimeout(() => setIsSuccessMorph(false), 1500);
-        onRefreshData();
+        await onRefreshData();
         notifyGlassToast({
           type: 'success',
           title: 'Test Catalog Ready',
@@ -150,7 +158,7 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
   const handleRecountDbBooks = async () => {
     try {
       const count = await getTrueDatabaseBookCount();
-      onRefreshData();
+      await onRefreshData();
       setImportStatus(`Database sync verified: Total verified active books across SQLite / IndexedDB = ${count.toLocaleString()}.`);
       setIsSuccessMorph(true);
       setTimeout(() => setIsSuccessMorph(false), 1200);
@@ -192,7 +200,7 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
       } catch (_) {}
       await LibraryStorage.clearAllDatabaseStores();
       LibraryStorage.saveBooks([]);
-      onRefreshData();
+      await onRefreshData();
       setImportStatus('Library completely wiped to 0 books. Database reset to zero.');
       notifyGlassToast({
         type: 'danger',
@@ -239,16 +247,30 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
     }
   };
 
-  // TAB 3: Comprehensive LibraryData.xlsx
+  // TAB 3: Comprehensive LibraryData.xlsx (or automatic lossless CSV for > 100,000 books)
   const handleDownloadLibraryData = async () => {
+    setIsProcessing(true);
+    setImportError(null);
+    await startHeavyTask(
+      'Exporting Library Data Workbook',
+      'Reading full catalog from persistent database...',
+      100
+    );
     try {
-      await LibraryDataFilesService.downloadLibraryDataXlsx();
-      setImportStatus('Generated and downloaded comprehensive LibraryData.xlsx workbook.');
+      const res = await LibraryDataFilesService.downloadLibraryDataXlsx((exported, total) => {
+        const pct = total > 0 ? Math.min(99, Math.round((exported / total) * 100)) : 50;
+        updateHeavyTaskProgress(
+          pct,
+          100,
+          `Exported ${exported.toLocaleString()} / ${total.toLocaleString()} books...`
+        );
+      });
+      setImportStatus(res.message);
       notifyGlassToast({
-        type: 'success',
-        title: 'Export Saved',
-        message: 'Comprehensive LibraryData.xlsx workbook downloaded.',
-        meta: 'LibraryData.xlsx',
+        type: res.format === 'csv_fallback' ? 'warning' : 'success',
+        title: res.format === 'csv_fallback' ? 'Exported Full Lossless CSV' : 'Export Saved',
+        message: res.message,
+        meta: res.filename,
       });
     } catch (e: any) {
       setImportError(`Failed to download LibraryData.xlsx: ${e.message}`);
@@ -257,15 +279,19 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
         title: 'Export Failed',
         message: e.message || 'Failed to download LibraryData.xlsx.',
       });
+    } finally {
+      finishHeavyTask();
+      setIsProcessing(false);
     }
   };
 
   // TAB 2: Transfer ZIP
   const handleExportZipArchive = async () => {
     setIsProcessing(true);
+    setImportError(null);
     await startHeavyTask(
       'Packaging Workstation Transfer ZIP',
-      'Bundling catalog, borrowers, active loans, and Almari placements...',
+      'Bundling full catalog, borrowers, active loans, and Almari placements...',
       100
     );
     try {
@@ -274,11 +300,11 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
         setImportStatus(`Creating ZIP Transfer Archive (${pct}%): ${stage}`);
       });
       if (res.success) {
-        setImportStatus(`ZIP Transfer Archive saved successfully (${res.filename}).`);
+        setImportStatus(res.message || `ZIP Transfer Archive saved successfully (${res.filename}).`);
         notifyGlassToast({
           type: 'success',
           title: 'Transfer ZIP Saved',
-          message: 'Workstation backup ZIP archive packaged cleanly.',
+          message: res.message || 'Workstation backup ZIP archive packaged cleanly.',
           meta: res.filename,
         });
         setIsSuccessMorph(true);
@@ -327,35 +353,82 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
     });
   };
 
-  // TAB 3: Dedicated Departmental Sheet Exports using SharedCsvWriter
-  const handleExportBooks = () => {
-    const data = books.filter(b => b.is_active).map(b => ({
-      Barcode: b.barcode,
-      AccessionNo: b.accession_no || '',
-      ISBN: b.isbn,
-      BookTitle: b.book_name,
-      Author: b.author,
-      Category: b.category,
-      Language: b.language || 'English',
-      TitleRoman: b.title_roman || '',
-      AuthorRoman: b.author_roman || '',
-      Publisher: b.publisher,
-      TotalCopies: b.total_quantity,
-      AvailableCopies: b.available_quantity,
-      IssuedCopies: Math.max(0, b.total_quantity - b.available_quantity),
-      Shelf: b.shelf,
-      Row: b.row,
-      CallNumber: b.dewey_call_number,
-      DateAdded: b.date_added || (b.created_at ? b.created_at.split(' ')[0] : todayStr),
-    }));
-    const filename = `ULM_Books_Catalog_${todayStr}.csv`;
-    SharedCsvWriter.downloadCsv(data, filename);
-    notifyGlassToast({
-      type: 'success',
-      title: 'Export Saved',
-      message: `Exported ${data.length.toLocaleString()} book record(s).`,
-      meta: filename,
-    });
+  // TAB 3: Dedicated Departmental Sheet Exports (streamed from UnlimitedStorageDriver in paged mode)
+  const handleExportBooks = async () => {
+    setImportError(null);
+    try {
+      const stats = await UnlimitedStorageDriver.refreshStats().catch(() =>
+        UnlimitedStorageDriver.getStats().catch(() => null)
+      );
+      const totalDbBooks = stats?.totalBooks || 0;
+
+      if (totalDbBooks > books.length) {
+        setIsProcessing(true);
+        await startHeavyTask(
+          'Exporting Full Books & Copies CSV',
+          `Streaming ${totalDbBooks.toLocaleString()} book records in 5,000-row chunks...`,
+          100
+        );
+        try {
+          const { exportedCount, filename } = await LibraryDataFilesService.exportBooksCatalogCsvStreamed(
+            (exported, total) => {
+              const pct = total > 0 ? Math.min(99, Math.round((exported / total) * 100)) : 50;
+              updateHeavyTaskProgress(
+                pct,
+                100,
+                `Exporting Books CSV (${exported.toLocaleString()} / ${total.toLocaleString()})...`
+              );
+            }
+          );
+          setImportStatus(`Exported ${exportedCount.toLocaleString()} book record(s) to ${filename}.`);
+          notifyGlassToast({
+            type: 'success',
+            title: 'Full Catalog CSV Exported',
+            message: `Exported ${exportedCount.toLocaleString()} book record(s).`,
+            meta: filename,
+          });
+        } finally {
+          finishHeavyTask();
+          setIsProcessing(false);
+        }
+        return;
+      }
+
+      const data = books.filter(b => b.is_active).map(b => ({
+        Barcode: b.barcode,
+        AccessionNo: b.accession_no || '',
+        ISBN: b.isbn,
+        BookTitle: b.book_name,
+        Author: b.author,
+        Category: b.category,
+        Language: b.language || 'English',
+        TitleRoman: b.title_roman || '',
+        AuthorRoman: b.author_roman || '',
+        Publisher: b.publisher,
+        TotalCopies: b.total_quantity,
+        AvailableCopies: b.available_quantity,
+        IssuedCopies: Math.max(0, b.total_quantity - b.available_quantity),
+        Shelf: b.shelf,
+        Row: b.row,
+        CallNumber: b.dewey_call_number,
+        DateAdded: b.date_added || (b.created_at ? b.created_at.split(' ')[0] : todayStr),
+      }));
+      const filename = `ULM_Books_Catalog_${todayStr}.csv`;
+      SharedCsvWriter.downloadCsv(data, filename);
+      notifyGlassToast({
+        type: 'success',
+        title: 'Export Saved',
+        message: `Exported ${data.length.toLocaleString()} book record(s).`,
+        meta: filename,
+      });
+    } catch (e: any) {
+      setImportError(`Failed to export Books CSV: ${e?.message || 'Unknown error'}`);
+      notifyGlassToast({
+        type: 'danger',
+        title: 'CSV Export Failed',
+        message: e?.message || 'Could not export books CSV.',
+      });
+    }
   };
 
   const handleExportBorrowers = () => {
@@ -388,8 +461,10 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
       UniversityID: t.student_id,
       Action: t.action,
       IssueDate: t.issue_date,
+      IssueTime: formatLocalTime12h(t.issue_time) || 'N/A',
       DueDate: t.due_date,
       ReturnDate: t.return_date || 'N/A',
+      ReturnTime: formatLocalTime12h(t.return_time || t.returned_at) || 'N/A',
       Status: t.status,
     }));
     const filename = `ULM_Circulation_Ledger_${todayStr}.csv`;
@@ -410,6 +485,7 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
       Barcode: h.barcode,
       User: h.user,
       Timestamp: h.created_at,
+      LocalTime: formatLocalDateTimeDisplay(h.created_at) || h.created_at,
     }));
     const filename = `ULM_Audit_Log_${todayStr}.csv`;
     SharedCsvWriter.downloadCsv(data, filename);
@@ -489,7 +565,7 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
             setMigrationStats(res.stats);
             setIsSuccessMorph(true);
             setTimeout(() => setIsSuccessMorph(false), 1200);
-            onRefreshData();
+            await onRefreshData();
             notifyGlassToast({
               type: 'success',
               title: 'Backup Restored',
@@ -519,33 +595,48 @@ export const ExcelCenterView: React.FC<ExcelCenterProps> = ({
     );
   };
 
-  const loadSampleMigrationFile = () => {
-    const sample = `# ====================================================================
-# UNIVERSITY OF LAKKI MARWAT - LIBRARY MANAGEMENT SYSTEM (LMS)
+  const buildSampleMigrationCsv = (compact = false) => {
+    const identity = getInstitutionalIdentity();
+    const shortCode = getSanitizedShortCode(identity);
+    const uniName = identity.universityName || 'University Central Library';
+    const libName = identity.libraryDepartmentName || 'Central Campus Library';
+    const domain = `${shortCode.toLowerCase()}.edu`;
+    const borrowerRows = compact
+      ? `"${shortCode}-2026-CS-0101","Muhammad Tariq Khan","Computer Science","BS Computer Science","BS-CS-7A","0345-9876543","tariq.khan@${domain}",1`
+      : `"${shortCode}-2026-CS-0101","Muhammad Tariq Khan","Computer Science","BS Computer Science","BS-CS-7A","0345-9876543","tariq.khan@${domain}",1
+"${shortCode}-2026-ENG-0202","Ayesha Bibi","Electrical Engineering","BS Electrical","BSEE-5B","0333-1234567","ayesha.bibi@${domain}",1
+"${shortCode}-2026-ISL-0303","Hafiz Bilal Ahmad","Islamic Studies","MPhil Islamic Studies","MPHIL-1","0300-5551234","bilal.ahmad@${domain}",1`;
+    const bookRows = compact
+      ? `"9780262033848","978-0262033848","Introduction to Algorithms","Thomas H. Cormen","Computer Science",8,7,"CS-Rack-05","2","518.1 COR","MIT Press","4th Edition",2022,"English",1`
+      : `"9780262033848","978-0262033848","Introduction to Algorithms","Thomas H. Cormen","Computer Science",8,7,"CS-Rack-05","2","518.1 COR","MIT Press","4th Edition",2022,"English",1
+"9789694151014","978-9694151014","بانگِ درا","علامہ محمد اقبال","Urdu Literature",6,5,"URDU-Rack-01","1","891.4391 IQB","اقبال اکادمی پاکستان","1st Edition",2021,"Urdu",1
+"9780134685991","978-0134685991","Effective Java","Joshua Bloch","Computer Science",5,5,"CS-Rack-06","1","005.133 BLO","Addison-Wesley","3rd Edition",2018,"English",1
+"9780199535569","978-0199535569","Principles of Islamic Jurisprudence","Mohammad Hashim Kamali","Islamic Studies",7,6,"IS-Rack-01","1","297.14 KAM","Islamic Texts","3rd Edition",2021,"English",1`;
+
+    return `# ====================================================================
+# ${uniName.toUpperCase()} - LIBRARY MANAGEMENT SYSTEM (LMS)
 # MASTER PC-TO-PC DATA MIGRATION PACKAGE (SAMPLE TEST FILE)
 # ====================================================================
 
 # === SECTION: SETTINGS ===
 StationID,LibraryName,UniversityName,CampusAddress,Phone,Email,ScannerSound,ErrorSound,WalMode
-"LMS-WIN-02","Central Campus Library","University of Lakki Marwat","Lakki Marwat, KPK","+92-969-510015","library@ulm.edu.pk",true,true,true
+"LMS-WIN-02","${libName}","${uniName}","Main Campus","${identity.phone || '+00-000-000000'}","${identity.email || `library@${domain}`}",true,true,true
 
 # === SECTION: BOOKS ===
 Barcode,ISBN,BookTitle,Author,Category,TotalCopies,AvailableCopies,Shelf,Row,DeweyCallNumber,Publisher,Edition,Year,Language,IsActive
-"9780262033848","978-0262033848","Introduction to Algorithms","Thomas H. Cormen","Computer Science",8,7,"CS-Rack-05","2","518.1 COR","MIT Press","4th Edition",2022,"English",1
-"9789694151014","978-9694151014","بانگِ درا","علامہ محمد اقبال","Urdu Literature",6,5,"URDU-Rack-01","1","891.4391 IQB","اقبال اکادمی پاکستان","1st Edition",2021,"Urdu",1
-"9780134685991","978-0134685991","Effective Java","Joshua Bloch","Computer Science",5,5,"CS-Rack-06","1","005.133 BLO","Addison-Wesley","3rd Edition",2018,"English",1
-"9780199535569","978-0199535569","Principles of Islamic Jurisprudence","Mohammad Hashim Kamali","Islamic Studies",7,6,"IS-Rack-01","1","297.14 KAM","Islamic Texts","3rd Edition",2021,"English",1
+${bookRows}
 
 # === SECTION: BORROWERS ===
 StudentID,FullName,Department,Program,ClassName,Phone,Email,IsActive
-"ULM-2023-CS-0101","Muhammad Tariq Khan","Computer Science","BS Computer Science","BS-CS-7A","0345-9876543","tariq.khan@ulm.edu.pk",1
-"ULM-2023-ENG-0202","Ayesha Bibi","Electrical Engineering","BS Electrical","BSEE-5B","0333-1234567","ayesha.bibi@ulm.edu.pk",1
-"ULM-2022-ISL-0303","Hafiz Bilal Ahmad","Islamic Studies","MPhil Islamic Studies","MPHIL-1","0300-5551234","bilal.ahmad@ulm.edu.pk",1
+${borrowerRows}
 
 # === SECTION: TRANSACTIONS ===
 TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,ReturnDate,Quantity,Status
-"tx-sample-001","9780262033848","Introduction to Algorithms","Muhammad Tariq Khan","ULM-2023-CS-0101","ISSUE","${todayStr}","2026-10-10","N/A",1,"ACTIVE"`;
-    setCsvText(sample);
+"tx-sample-001","9780262033848","Introduction to Algorithms","Muhammad Tariq Khan","${shortCode}-2026-CS-0101","ISSUE","${todayStr}","2026-10-10","N/A",1,"ACTIVE"`;
+  };
+
+  const loadSampleMigrationFile = () => {
+    setCsvText(buildSampleMigrationCsv(false));
   };
 
   const tabs: TabCardItem<MigrationTabId>[] = [
@@ -646,34 +737,27 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
 
             {/* Calm Button Hierarchy */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {onOpenImportEntrySheet ? (
-                <button
-                  type="button"
-                  onClick={onOpenImportEntrySheet}
-                  className="ulm-btn-tactile h-10 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-[12px] inline-flex items-center justify-center gap-2 whitespace-nowrap shadow-sm transition-all cursor-pointer"
-                >
-                  <Upload className="w-4 h-4 stroke-[2.5] shrink-0" />
-                  <span className="truncate">Import Book Entry Sheet (.xlsx)</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="ulm-btn-tactile h-10 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-[12px] inline-flex items-center justify-center gap-2 whitespace-nowrap shadow-sm transition-all cursor-pointer"
-                >
-                  <Upload className="w-4 h-4 stroke-[2.5] shrink-0" />
-                  <span className="truncate">Import Book Entry Sheet (.xlsx)</span>
-                </button>
-              )}
-
-              <button
+              <Button
                 type="button"
-                onClick={handleDownloadBlankEntrySheet}
-                className="ulm-btn-tactile h-10 px-4 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] hover:bg-slate-900/[0.09] dark:hover:bg-white/[0.11] border border-slate-300/80 dark:border-white/[0.14] text-slate-800 dark:text-white font-semibold text-[12px] inline-flex items-center justify-center gap-2 whitespace-nowrap transition-all cursor-pointer"
+                variant="default"
+                size="default"
+                onClick={onOpenImportEntrySheet || (() => fileInputRef.current?.click())}
+                className="w-full"
               >
-                <Download className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
+                <Upload className="w-4 h-4 shrink-0" strokeWidth={2} />
+                <span className="truncate">Import Book Entry Sheet (.xlsx)</span>
+              </Button>
+
+              <Button
+                type="button"
+                variant="outline"
+                size="default"
+                onClick={handleDownloadBlankEntrySheet}
+                className="w-full"
+              >
+                <Download className="w-4 h-4 shrink-0" strokeWidth={2} />
                 <span className="truncate">Blank Entry Sheet (.xlsx)</span>
-              </button>
+              </Button>
             </div>
           </div>
 
@@ -715,15 +799,17 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                   </p>
                 </div>
 
-                <button
+                <Button
                   type="button"
+                  variant="default"
+                  size="sm"
                   onClick={handleExportZipArchive}
                   disabled={isProcessing}
-                  className="ulm-btn-tactile w-full h-9 px-3 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-[12px] shadow-sm transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="w-full whitespace-nowrap"
                 >
-                  <Download className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
+                  <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                   <span>Export Transfer ZIP</span>
-                </button>
+                </Button>
               </div>
 
               {/* Step 2: Copy to New PC */}
@@ -763,25 +849,16 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                   </p>
                 </div>
 
-                {onOpenTransferZipModal ? (
-                  <button
-                    type="button"
-                    onClick={onOpenTransferZipModal}
-                    className="ulm-btn-tactile w-full h-9 px-3 rounded-xl bg-purple-500/18 hover:bg-purple-500/28 border border-purple-400/40 text-purple-700 dark:text-purple-200 font-semibold text-[12px] transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5 shrink-0" />
-                    <span>Restore Transfer ZIP</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="ulm-btn-tactile w-full h-9 px-3 rounded-xl bg-purple-500/18 hover:bg-purple-500/28 border border-purple-400/40 text-purple-700 dark:text-purple-200 font-semibold text-[12px] transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5 shrink-0" />
-                    <span>Restore Transfer ZIP</span>
-                  </button>
-                )}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={onOpenTransferZipModal || (() => fileInputRef.current?.click())}
+                  className="w-full whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                  <span>Restore Transfer ZIP</span>
+                </Button>
               </div>
             </div>
           </div>
@@ -831,15 +908,16 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
               </div>
             </div>
 
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="default"
               onClick={handleDownloadLibraryData}
-              style={{ color: '#FFFFFF' }}
-              className="ulm-btn-tactile h-10 px-5 rounded-xl bg-gradient-to-r from-[#581C87] to-[#7E22CE] hover:opacity-95 text-white font-semibold text-[12px] whitespace-nowrap shadow-sm inline-flex items-center justify-center gap-2 transition-all cursor-pointer shrink-0"
+              className="whitespace-nowrap shrink-0"
             >
-              <Download className="w-4 h-4 shrink-0" />
+              <Download className="w-4 h-4 shrink-0" strokeWidth={2} />
               <span>Download LibraryData.xlsx</span>
-            </button>
+            </Button>
           </div>
 
           {/* Clean 2x2 Grid for the 4 Individual CSV Ledgers */}
@@ -860,14 +938,16 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                 </div>
               </div>
 
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={handleExportBooks}
-                className="h-8 px-3.5 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] hover:bg-purple-500/20 border border-slate-300/75 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[11.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+                className="shrink-0 whitespace-nowrap"
               >
-                <Download className="w-3.5 h-3.5 shrink-0" />
+                <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Export CSV</span>
-              </button>
+              </Button>
             </div>
 
             {/* 2. Campus Members */}
@@ -886,14 +966,16 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                 </div>
               </div>
 
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={handleExportBorrowers}
-                className="h-8 px-3.5 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] hover:bg-purple-500/20 border border-slate-300/75 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[11.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+                className="shrink-0 whitespace-nowrap"
               >
-                <Download className="w-3.5 h-3.5 shrink-0" />
+                <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Export CSV</span>
-              </button>
+              </Button>
             </div>
 
             {/* 3. Circulation Ledger */}
@@ -912,14 +994,16 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                 </div>
               </div>
 
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={handleExportTransactions}
-                className="h-8 px-3.5 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] hover:bg-purple-500/20 border border-slate-300/75 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[11.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+                className="shrink-0 whitespace-nowrap"
               >
-                <Download className="w-3.5 h-3.5 shrink-0" />
+                <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Export CSV</span>
-              </button>
+              </Button>
             </div>
 
             {/* 4. System Audit Trail */}
@@ -938,14 +1022,16 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                 </div>
               </div>
 
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={handleExportHistory}
-                className="h-8 px-3.5 rounded-xl bg-slate-900/[0.05] dark:bg-white/[0.06] hover:bg-purple-500/20 border border-slate-300/75 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[11.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+                className="shrink-0 whitespace-nowrap"
               >
-                <Download className="w-3.5 h-3.5 shrink-0" />
+                <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                 <span>Export CSV</span>
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -992,24 +1078,25 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
             >
               {/* Master Export Buttons */}
               <div className="flex flex-wrap items-center gap-3">
-                <button
+                <Button
                   type="button"
+                  variant="default"
+                  size="default"
                   onClick={handleExportMasterCsv}
-                  style={{ color: '#FFFFFF' }}
-                  className="h-10 px-4 rounded-xl bg-gradient-to-r from-[#581C87] to-[#6B21A8] hover:from-[#6B21A8] hover:to-[#7E22CE] text-white font-semibold text-[12px] border border-purple-400/30 transition-all inline-flex items-center gap-2 cursor-pointer shadow-sm"
                 >
-                  <Download className="w-4 h-4 text-purple-200" />
+                  <Download className="w-4 h-4" strokeWidth={2} />
                   <span>Export Master Migration Excel/CSV</span>
-                </button>
+                </Button>
 
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  size="default"
                   onClick={handleExportMasterJson}
-                  className="h-10 px-4 rounded-xl bg-white/80 dark:bg-white/[0.06] hover:bg-white dark:hover:bg-white/[0.12] text-slate-800 dark:text-white font-semibold text-[12px] border border-slate-200/90 dark:border-white/[0.14] transition-all inline-flex items-center gap-2 cursor-pointer shadow-xs"
                 >
-                  <Database className="w-4 h-4 text-amber-600 dark:text-[#E0B450]" />
+                  <Database className="w-4 h-4" strokeWidth={2} />
                   <span>Export System Database Clone (.JSON)</span>
-                </button>
+                </Button>
               </div>
 
               {/* Mode Selector Toggle: Safe Merge vs Full Clone & Overwrite */}
@@ -1095,31 +1182,35 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                 {/* Toolbar Actions: Choose Migration File, Clear Buffer, Incorporate Data */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                   <div className="flex items-center gap-2">
-                    <button
+                    <Button
                       type="button"
+                      variant="outline"
+                      size="sm"
                       onClick={() => fileInputRef.current?.click()}
-                      className="h-9 px-3.5 rounded-xl bg-white/80 dark:bg-white/[0.06] hover:bg-white dark:hover:bg-white/[0.12] text-slate-800 dark:text-white text-[12px] font-semibold border border-slate-200/90 dark:border-white/[0.12] transition-colors cursor-pointer inline-flex items-center gap-1.5"
                     >
-                      <Upload className="w-3.5 h-3.5 text-amber-600 dark:text-[#E0B450]" />
+                      <Upload className="w-3.5 h-3.5" strokeWidth={2} />
                       <span>Choose Migration File</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="sm"
                       onClick={() => {
                         setCsvText('');
                         setImportStatus(null);
                         setImportError(null);
                       }}
-                      className="h-9 px-3 rounded-xl bg-slate-100 dark:bg-white/[0.04] hover:bg-slate-200/80 dark:hover:bg-white/[0.08] text-slate-600 dark:text-[#B3AABD] text-[12px] font-medium transition-colors cursor-pointer"
                     >
                       Clear Buffer
-                    </button>
+                    </Button>
                   </div>
 
                   {/* Incorporate Data button follows mode color */}
-                  <button
+                  <Button
                     type="button"
+                    variant={importMode === 'overwrite' ? 'destructive' : 'default'}
+                    size="default"
                     onClick={() => {
                       if (csvText.trim()) {
                         executeMigration(csvText);
@@ -1128,29 +1219,24 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                       }
                     }}
                     disabled={isProcessing}
-                    className={`h-10 px-5 rounded-xl text-[12px] font-bold transition-all cursor-pointer inline-flex items-center gap-2 shadow-sm ${
-                      importMode === 'overwrite'
-                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
-                        : 'bg-[#BC881B] hover:bg-[#D4A02A] text-[#1A1A1A]'
-                    }`}
                   >
                     {isProcessing ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <TwinOrbit size="xs" variant="inherit" aria-hidden="true" />
                         <span>Incorporate Data...</span>
                       </>
                     ) : isSuccessMorph ? (
                       <>
-                        <Check className="w-4 h-4 stroke-[3]" />
+                        <Check className="w-4 h-4" strokeWidth={2} />
                         <span>Incorporate Data (Success)</span>
                       </>
                     ) : (
                       <>
-                        <ArrowDownToLine className="w-4 h-4" />
+                        <ArrowDownToLine className="w-4 h-4" strokeWidth={2} />
                         <span>Incorporate Data</span>
                       </>
                     )}
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -1185,27 +1271,7 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
                           type="button"
                           onClick={() => {
                             loadSampleMigrationFile();
-                            const sample = `# ====================================================================
-# UNIVERSITY OF LAKKI MARWAT - LIBRARY MANAGEMENT SYSTEM (LMS)
-# MASTER PC-TO-PC DATA MIGRATION PACKAGE (SAMPLE TEST FILE)
-# ====================================================================
-
-# === SECTION: SETTINGS ===
-StationID,LibraryName,UniversityName,CampusAddress,Phone,Email,ScannerSound,ErrorSound,WalMode
-"LMS-WIN-02","Central Campus Library","University of Lakki Marwat","Lakki Marwat, KPK","+92-969-510015","library@ulm.edu.pk",true,true,true
-
-# === SECTION: BOOKS ===
-Barcode,ISBN,BookTitle,Author,Category,TotalCopies,AvailableCopies,Shelf,Row,DeweyCallNumber,Publisher,Edition,Year,Language,IsActive
-"9780262033848","978-0262033848","Introduction to Algorithms","Thomas H. Cormen","Computer Science",8,7,"CS-Rack-05","2","518.1 COR","MIT Press","4th Edition",2022,"English",1
-
-# === SECTION: BORROWERS ===
-StudentID,FullName,Department,Program,ClassName,Phone,Email,IsActive
-"ULM-2023-CS-0101","Muhammad Tariq Khan","Computer Science","BS Computer Science","BS-CS-7A","0345-9876543","tariq.khan@ulm.edu.pk",1
-
-# === SECTION: TRANSACTIONS ===
-TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,ReturnDate,Quantity,Status
-"tx-sample-001","9780262033848","Introduction to Algorithms","Muhammad Tariq Khan","ULM-2023-CS-0101","ISSUE","${todayStr}","2026-10-10","N/A",1,"ACTIVE"`;
-                            executeMigration(sample);
+                            executeMigration(buildSampleMigrationCsv(true));
                           }}
                           className="text-emerald-600 dark:text-emerald-400 hover:underline font-bold cursor-pointer"
                         >
@@ -1249,54 +1315,58 @@ TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,
         }}
       />
 
-      {/* Portaled Frosted Crystal Confirmation Dialog for Reset All Books to 0 */}
+      {/* Portaled 65% Frosted Crystal Confirmation Dialog for Reset All Books to 0 */}
       {showResetZeroModal && typeof document !== 'undefined' && createPortal(
         <div
-          className="ulm-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/75 backdrop-blur-xl"
+          className="ulm-modal-backdrop ulm-glass-backdrop fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md"
           onClick={() => !isProcessing && setShowResetZeroModal(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="ulm-modal-dialog ulm-preserve-glass ulm-dark-plaque w-full max-w-md rounded-[26px] bg-gradient-to-br from-[#23173D]/95 via-[#18102B]/95 to-[#120B22]/98 backdrop-blur-2xl border border-rose-400/35 shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.20),0_32px_90px_rgba(0,0,0,0.65)] overflow-hidden"
+            className="ulm-modal-dialog ulm-glass-modal-65 w-full max-w-md rounded-[26px] overflow-hidden"
           >
-            <div className="px-6 py-4 border-b border-white/[0.12] flex items-center justify-between bg-rose-500/12">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-400/40 flex items-center justify-center text-rose-300">
-                  <AlertTriangle className="w-5 h-5" />
+            <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-rose-600/12 border border-rose-600/25 text-rose-700 dark:bg-rose-500/20 dark:border-rose-400/35 dark:text-rose-300 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-4 h-4" strokeWidth={2} />
                 </div>
                 <div>
-                  <h3 className="text-[15px] font-bold text-white">Clear All Books to Zero?</h3>
-                  <p className="text-[11px] text-rose-200/80">Irreversible catalog wipe operation</p>
+                  <h3 className="text-[15px] font-bold text-slate-900 dark:text-white">Clear All Books to Zero?</h3>
+                  <p className="text-[11px] text-rose-700 dark:text-rose-300">Irreversible catalog wipe operation</p>
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon-sm"
                 onClick={() => setShowResetZeroModal(false)}
-                className="w-8 h-8 rounded-xl bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.12] flex items-center justify-center text-white/80 hover:text-white transition-colors cursor-pointer"
+                aria-label="Close"
               >
-                <X className="w-4 h-4" />
-              </button>
+                <X className="w-4 h-4" strokeWidth={2} />
+              </Button>
             </div>
-            <div className="p-6 space-y-4">
-              <p className="text-[13px] text-slate-200 leading-relaxed">
-                This will completely wipe all book volumes from SQLite, IndexedDB, and local storage and reset the catalog count to <strong className="text-white font-mono">0</strong>. Export a Transfer ZIP backup first if you need to preserve your catalog.
+            <div className="p-6 space-y-5">
+              <p className="text-[13px] text-slate-700 dark:text-slate-200 leading-relaxed">
+                This will completely wipe all book volumes from SQLite, IndexedDB, and local storage and reset the catalog count to <strong className="text-slate-900 dark:text-white font-mono">0</strong>. Export a Transfer ZIP backup first if you need to preserve your catalog.
               </p>
-              <div className="flex items-center justify-end gap-2.5 pt-2">
-                <button
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-300/70 dark:border-white/12">
+                <Button
                   type="button"
+                  variant="outline"
+                  size="default"
                   onClick={() => setShowResetZeroModal(false)}
-                  className="ulm-btn-tactile px-4 py-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.14] text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
                 >
                   Cancel
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
+                  variant="destructive"
+                  size="default"
                   onClick={executeResetAllBooksToZero}
-                  className="ulm-btn-tactile px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-md transition-colors cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Wipe Catalog to 0</span>
-                </button>
+                </Button>
               </div>
             </div>
           </div>

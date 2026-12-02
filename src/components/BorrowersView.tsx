@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   Users, 
   UserPlus, 
@@ -23,7 +23,9 @@ import {
   Plus, 
   RefreshCw, 
   Clock,
-  ArrowRightLeft
+  ArrowRightLeft,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 import { Borrower, Transaction, BorrowerRole, BorrowerStatus } from '../types/library';
 import { AddEditBorrowerModal } from './modals/AddEditBorrowerModal';
@@ -35,11 +37,18 @@ import { StatusPill } from './shared/StatusPill';
 import CustomSelect from './ui/CustomSelect';
 import { SharedCsvWriter } from '../utils/csvWriter';
 import { matchesUrduSearch } from '../utils/urduUtils';
-import { ULM_OFFICIAL_CREST_SRC } from '../constants/ulmOfficialAssets';
+import {
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  useInstitutionalIdentity,
+  useSystemSettings,
+} from '../utils/themeTransition';
 import { LiquidPillOverlay, LiquidIconFx } from './ui/liquid-pill-physics';
 import { notifyGlassToast } from './ui/LiquidGlassToast';
 import { AnimatedCounter } from './ui/MotionPrimitives';
 import { resolveMemberCardStanding } from '../utils/memberStanding';
+import { getLocalTodayIso, computeOverdueDays, getRolePolicy } from '../utils/circulationRules';
+import { Button } from './ui/cnippet-button';
 
 export interface BorrowersViewProps {
   borrowers: Borrower[];
@@ -68,6 +77,11 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
   onBatchImportBorrowers,
   onReloadData,
 }) => {
+  const identity = useInstitutionalIdentity();
+  const liveSettings = useSystemSettings();
+  const activeLogoSrc = getActiveUniversityLogo(identity);
+  const shortCode = getSanitizedShortCode(identity);
+
   // Filters & Search
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRole, setSelectedRole] = useState<'ALL' | BorrowerRole>('ALL');
@@ -105,16 +119,19 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [borrowers]);
 
-  // Active loan transactions map: borrower_id -> count
+  const [currentPage, setCurrentPage] = useState(1);
+  const PAGE_SIZE = 30;
+
+  // Active loan transactions map: borrower_id -> count (using local calendar ISO date)
   const activeLoansMap = useMemo(() => {
     const map = new Map<string, number>();
     const overdueMap = new Map<string, number>();
-    const now = new Date();
+    const todayIso = getLocalTodayIso();
 
     transactions.forEach((tx) => {
-      if (tx.status !== 'RETURNED') {
+      if (tx.status !== 'RETURNED' && !tx.return_date) {
         map.set(tx.borrower_id, (map.get(tx.borrower_id) || 0) + 1);
-        if (new Date(tx.due_date) < now) {
+        if (computeOverdueDays(tx.due_date, todayIso) > 0) {
           overdueMap.set(tx.borrower_id, (overdueMap.get(tx.borrower_id) || 0) + 1);
         }
       }
@@ -184,6 +201,17 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
     });
   }, [borrowers, selectedRole, selectedStatus, selectedDepartment, searchQuery]);
 
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [selectedRole, selectedStatus, selectedDepartment, searchQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredBorrowers.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedBorrowers = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return filteredBorrowers.slice(start, start + PAGE_SIZE);
+  }, [filteredBorrowers, safePage]);
+
   // Quick suspend/activate toggle
   const handleToggleStatus = (borrower: Borrower) => {
     const nextStatus: BorrowerStatus = borrower.status === 'active' ? 'suspended' : 'active';
@@ -223,23 +251,30 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
       { header: 'Status', key: 'status' },
       { header: 'Enrollment Date', key: 'joined_date' },
     ];
-    SharedCsvWriter.downloadCsv(filteredBorrowers, 'ULM_Borrowers_Export.csv', cols);
+    const exportFilename = `${shortCode}_Borrowers_Export.csv`;
+    SharedCsvWriter.downloadCsv(filteredBorrowers, exportFilename, cols);
     notifyGlassToast({
       type: 'success',
       title: 'Export Saved',
       message: `Exported ${filteredBorrowers.length.toLocaleString()} member profile(s) to CSV.`,
-      meta: 'ULM_Borrowers_Export.csv',
+      meta: exportFilename,
     });
   };
 
   // CSV Template download
   const handleDownloadTemplate = () => {
-    const CSV_TEMPLATE_CONTENT = `University_ID,Name,Role,Department,Father_Name,Program,Session,Semester,Designation,Phone,Email,Address,Borrow_Limit,Valid_Until,Status,Notes\r\nULM-FA23-BCS-050,Shahid Afridi,Student,Computer Science,Fazal Afridi,BCS,FA23,4,,0300-1122334,shahid.cs@ulm.edu.pk,Lakki Marwat,3,2027-06-30,active,Class FA23\r\nULM-FAC-PHY-011,Dr. Rehmat Ullah,Faculty,Physics,,,,,Assistant Professor,0345-2233445,rehmat.phy@ulm.edu.pk,Bannu Road Campus,10,,active,Faculty\r\nULM-STF-ADM-004,Muhammad Irfan,Staff,Management Sciences,,,,,Senior Clerk,0312-5566778,irfan.adm@ulm.edu.pk,Admin Block ULM,5,,active,Admin staff`;
+    const sc = shortCode;
+    const domain = (identity.email || '').includes('@') ? identity.email.split('@')[1] : 'university.edu';
+    const studentLimit = getRolePolicy('Student', liveSettings).max_books;
+    const facultyLimit = getRolePolicy('Faculty', liveSettings).max_books;
+    const staffLimit = getRolePolicy('Staff', liveSettings).max_books;
+    const CSV_TEMPLATE_CONTENT = `University_ID,Name,Role,Department,Father_Name,Program,Session,Semester,Designation,Phone,Email,Address,Borrow_Limit,Valid_Until,Status,Notes\r\n${sc}-FA23-BCS-050,Sample Student,Student,Computer Science,Guardian Name,BS,FA23,4,,+92-300-1122334,student@${domain},Main Campus,${studentLimit},2027-06-30,active,Class FA23\r\n${sc}-FAC-PHY-011,Dr. Sample Faculty,Faculty,Physics,,,,,Assistant Professor,+92-345-2233445,faculty@${domain},Faculty Block,${facultyLimit},,active,Faculty\r\n${sc}-STF-ADM-004,Sample Staff,Staff,Management Sciences,,,,,Senior Clerk,+92-312-5566778,staff@${domain},Admin Block,${staffLimit},,active,Admin staff`;
+    const templateFilename = `${sc}_Borrowers_Class_Import_Template.csv`;
     const blob = new Blob(['\uFEFF' + CSV_TEMPLATE_CONTENT], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', 'ULM_Borrowers_Class_Import_Template.csv');
+    link.setAttribute('download', templateFilename);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -248,7 +283,7 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
       type: 'info',
       title: 'Export Saved',
       message: 'Member batch CSV import template downloaded.',
-      meta: 'ULM_Borrowers_Class_Import_Template.csv',
+      meta: templateFilename,
     });
   };
 
@@ -272,68 +307,75 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
 
         {/* Action Buttons Row (Single clean horizontal row) */}
         <div className="flex flex-wrap items-center gap-2">
-          <button
+          <Button
             type="button"
+            variant="default"
+            size="sm"
             onClick={() => {
               setBorrowerToEdit(null);
               setIsAddEditModalOpen(true);
             }}
-            className="inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 h-9 px-4 rounded-xl bg-gradient-to-r from-[#541A72] via-[#6B21A8] to-[#B4690E] hover:brightness-110 active:scale-[0.98] !text-white text-xs font-bold border border-[#FFD147]/45 shadow-md transition-all cursor-pointer"
           >
-            <UserPlus className="w-3.5 h-3.5 !text-white shrink-0" />
-            <span className="!text-white">+ Enroll Borrower</span>
-          </button>
+            <UserPlus className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+            <span>Enroll Borrower</span>
+          </Button>
 
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={() => setIsCsvImportModalOpen(true)}
-            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 h-9 px-3.5 rounded-xl bg-white/85 dark:bg-white/[0.06] border border-slate-300/80 dark:border-white/[0.14] hover:border-emerald-500/50 hover:bg-white dark:hover:bg-white/[0.11] text-slate-800 dark:text-slate-100 text-xs font-semibold shadow-2xs transition-all cursor-pointer"
             title="Import class or departmental list via CSV"
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
             <span>Import CSV</span>
-          </button>
+          </Button>
 
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleOpenFilteredPrint}
             disabled={filteredBorrowers.length === 0}
-            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 h-9 px-3.5 rounded-xl bg-white/85 dark:bg-white/[0.06] border border-slate-300/80 dark:border-white/[0.14] hover:border-[#BC881B]/60 hover:bg-white dark:hover:bg-white/[0.11] text-amber-800 dark:text-[#FFD147] text-xs font-semibold shadow-2xs transition-all disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
             title="Batch print CR80 identity cards"
           >
-            <Printer className="w-3.5 h-3.5 shrink-0" />
+            <Printer className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
             <span>Batch Print ({filteredBorrowers.length})</span>
-          </button>
+          </Button>
 
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleExportCsv}
-            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 h-9 px-3 rounded-xl bg-white/85 dark:bg-white/[0.06] border border-slate-300/80 dark:border-white/[0.14] hover:border-sky-500/50 hover:bg-white dark:hover:bg-white/[0.11] text-slate-700 dark:text-slate-200 text-xs font-semibold shadow-2xs transition-all cursor-pointer"
             title="Export filtered borrowers to CSV"
           >
-            <Download className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+            <Download className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" strokeWidth={2} />
             <span>Export</span>
-          </button>
+          </Button>
 
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={handleDownloadTemplate}
-            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 h-9 px-3 rounded-xl bg-white/85 dark:bg-white/[0.06] border border-slate-300/80 dark:border-white/[0.14] hover:border-[#BC881B]/50 hover:bg-white dark:hover:bg-white/[0.11] text-slate-700 dark:text-slate-200 text-xs font-semibold shadow-2xs transition-all cursor-pointer"
             title="Download CSV import template"
           >
-            <IdCard className="w-3.5 h-3.5 text-amber-600 dark:text-[#FFD147] shrink-0" />
+            <IdCard className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" strokeWidth={2} />
             <span>Template</span>
-          </button>
+          </Button>
 
           {onReloadData && (
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="icon-sm"
               onClick={onReloadData}
-              className="inline-flex items-center justify-center shrink-0 w-9 h-9 rounded-xl bg-white/85 dark:bg-white/[0.06] border border-slate-300/80 dark:border-white/[0.14] hover:border-purple-400/60 hover:bg-white dark:hover:bg-white/[0.11] text-slate-700 dark:text-slate-200 shadow-2xs transition-all cursor-pointer"
               title="Refresh database records"
+              aria-label="Refresh database records"
             >
-              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-            </button>
+              <RefreshCw className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+            </Button>
           )}
         </div>
       </div>
@@ -464,6 +506,12 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
           <Search className="w-4 h-4 text-amber-700 dark:text-[#FFD147] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none z-10" />
           <input
             type="text"
+            name="ulm_member_directory_query"
+            autoComplete="off"
+            data-lpignore="true"
+            data-form-type="other"
+            spellCheck={false}
+            aria-label="Search library members"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search by name, Urdu name, University ID, Roll No, Dept, Phone..."
@@ -619,18 +667,19 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
               No registered borrowers matched your current search criteria or department filter. Try resetting filters or enroll a new member.
             </p>
           </div>
-          <button
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={() => {
               setSearchQuery('');
               setSelectedRole('ALL');
               setSelectedStatus('ALL');
               setSelectedDepartment('ALL');
             }}
-            className="ulm-btn-tactile h-9 px-4 rounded-xl bg-amber-500/[0.14] hover:bg-amber-500/25 border border-amber-500/35 text-xs font-bold text-amber-900 dark:text-[#FFD147] transition-colors cursor-pointer"
           >
             Reset Filters
-          </button>
+          </Button>
         </div>
       )}
 
@@ -638,10 +687,10 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
       <div key={viewMode} className="ulm-page-enter">
       {viewMode === 'grid' && filteredBorrowers.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {filteredBorrowers.map((borrower, idx) => {
+          {paginatedBorrowers.map((borrower, idx) => {
             const loansCount = activeLoansMap.countMap.get(borrower.id) || 0;
             const overduesCount = activeLoansMap.overdueMap.get(borrower.id) || 0;
-            const maxLimit = borrower.borrow_limit || (borrower.role === 'Faculty' ? 10 : borrower.role === 'Staff' ? 5 : 3);
+            const maxLimit = borrower.borrow_limit || getRolePolicy(borrower.role, liveSettings).max_books;
             const isStudent = borrower.role === 'Student';
             const isFaculty = borrower.role === 'Faculty';
             const isQuotaFull = loansCount >= maxLimit;
@@ -654,7 +703,7 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
               >
                 {/* User Card Background Watermark */}
                 <img
-                  src={ULM_OFFICIAL_CREST_SRC}
+                  src={activeLogoSrc}
                   alt=""
                   aria-hidden="true"
                   className="pointer-events-none select-none absolute -right-4 -bottom-4 w-36 h-36 object-contain opacity-[0.07] z-0"
@@ -882,11 +931,13 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
 
                   {/* Clean Bottom Action Row (Zero Text Wrapping / Clipping) */}
                   <div className="pt-3 mt-3.5 border-t border-slate-200/80 dark:border-white/[0.10] flex items-center gap-1.5">
-                    <button
+                    <Button
                       type="button"
+                      variant="default"
+                      size="sm"
+                      className="flex-1 min-w-0"
                       onClick={() => onIssueBook(borrower)}
                       disabled={borrower.status !== 'active' || loansCount >= maxLimit}
-                      className="ulm-btn-tactile flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 whitespace-nowrap h-8 px-2.5 rounded-lg bg-amber-500/[0.14] hover:bg-amber-500/25 text-amber-900 dark:text-[#FFD147] text-[11.5px] font-bold border border-amber-500/35 transition-all disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
                       title={
                         borrower.status !== 'active'
                           ? 'Member suspended/inactive'
@@ -895,35 +946,40 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
                           : 'Issue new book to member'
                       }
                     >
-                      <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                      <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
                       <span className="truncate">Quick Issue</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="light-white"
+                      size="sm"
                       onClick={() => setSelectedBorrowerForDetails(borrower)}
-                      className="ulm-btn-tactile inline-flex items-center justify-center whitespace-nowrap shrink-0 h-8 px-2.5 rounded-lg bg-white/80 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-700 dark:text-slate-200 text-[11.5px] font-semibold border border-slate-300/80 dark:border-white/[0.12] transition-colors cursor-pointer"
                     >
                       History
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="light-white"
+                      size="icon-sm"
                       onClick={() => handleOpenSinglePrint(borrower)}
-                      className="ulm-btn-tactile inline-flex items-center justify-center shrink-0 w-8 h-8 rounded-lg bg-white/80 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-amber-700 dark:text-[#FFD147] border border-slate-300/80 dark:border-white/[0.12] transition-colors cursor-pointer"
                       title="View / Print CR80 ID Card"
+                      aria-label="Print CR80 ID Card"
                     >
-                      <Printer className="w-3.5 h-3.5" />
-                    </button>
+                      <Printer className="w-3.5 h-3.5" strokeWidth={2} />
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
+                      variant="destructive-outline"
+                      size="icon-sm"
                       onClick={() => onDeleteBorrower(borrower)}
-                      className="ulm-btn-tactile inline-flex items-center justify-center shrink-0 w-8 h-8 rounded-lg bg-white/80 hover:bg-rose-50 dark:bg-white/[0.06] dark:hover:bg-rose-950/50 text-slate-500 hover:text-rose-600 dark:text-[#B3AABD] dark:hover:text-rose-400 border border-slate-300/80 dark:border-white/[0.12] hover:border-rose-400/40 transition-colors cursor-pointer"
                       title="Delete member"
+                      aria-label="Delete member"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                      <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
+                    </Button>
                   </div>
                 </div>
               </div>
@@ -948,7 +1004,7 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/70 dark:divide-white/[0.08]">
-                {filteredBorrowers.map((b) => {
+                {paginatedBorrowers.map((b) => {
                   const loansCount = activeLoansMap.countMap.get(b.id) || 0;
                   const maxLimit = b.borrow_limit || 3;
                   const isQuotaFull = loansCount >= maxLimit;
@@ -1095,15 +1151,16 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
                       {/* Actions */}
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
-                          <button
+                          <Button
                             type="button"
+                            variant="default"
+                            size="xs"
                             onClick={() => onIssueBook(b)}
                             disabled={b.status !== 'active' || loansCount >= maxLimit}
-                            className="px-2.5 py-1.5 rounded-lg bg-amber-500/[0.14] hover:bg-amber-500/25 text-amber-900 dark:text-[#FFD147] text-xs font-bold border border-amber-500/35 transition-colors disabled:opacity-35 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
                             title="Issue Book"
                           >
                             Issue
-                          </button>
+                          </Button>
                           <button
                             type="button"
                             onClick={() => setSelectedBorrowerForDetails(b)}
@@ -1149,6 +1206,39 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
           </div>
         </div>
       )}
+
+      {filteredBorrowers.length > PAGE_SIZE && (
+        <div className="mt-4 flex items-center justify-between px-4 py-2.5 rounded-2xl bg-white/65 dark:bg-white/[0.04] border border-white/65 dark:border-white/10 text-xs">
+          <span className="text-slate-600 dark:text-slate-300 font-medium">
+            Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filteredBorrowers.length)} of {filteredBorrowers.length.toLocaleString()} members
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="light-white"
+              size="sm"
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              disabled={safePage <= 1}
+            >
+              <ChevronLeft className="w-3.5 h-3.5" strokeWidth={2} />
+              <span>Prev</span>
+            </Button>
+            <span className="font-mono font-bold text-slate-800 dark:text-white px-2">
+              {safePage} / {totalPages}
+            </span>
+            <Button
+              type="button"
+              variant="light-white"
+              size="sm"
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              disabled={safePage >= totalPages}
+            >
+              <span>Next</span>
+              <ChevronRight className="w-3.5 h-3.5" strokeWidth={2} />
+            </Button>
+          </div>
+        </div>
+      )}
       </div>
 
       {/* MODALS */}
@@ -1164,10 +1254,16 @@ export const BorrowersView: React.FC<BorrowersViewProps> = ({
         onSave={(borrowerData) => {
           const res = onAddBorrower(borrowerData);
           if (res.success) {
-            setIsAddEditModalOpen(false);
-            setBorrowerToEdit(null);
+            setSearchQuery('');
+            setSelectedRole('ALL');
+            setSelectedStatus('ALL');
+            setSelectedDepartment('ALL');
+            setCurrentPage(1);
           }
           return res;
+        }}
+        onIssueCard={(createdBorrower) => {
+          handleOpenSinglePrint(createdBorrower);
         }}
         onUpdate={(id, updates) => {
           const res = onUpdateBorrower(id, updates);

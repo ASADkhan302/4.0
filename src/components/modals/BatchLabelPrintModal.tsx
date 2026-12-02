@@ -6,7 +6,6 @@ import {
   FileDown,
   AlertTriangle,
   Check,
-  Loader2,
   ChevronLeft,
   ChevronRight,
   Info,
@@ -14,9 +13,18 @@ import {
   Layers,
   CheckSquare,
   Clock,
+  Archive,
 } from 'lucide-react';
-import { Book } from '../../types/library';
+import { Almari, Book } from '../../types/library';
+import { AlmariService } from '../../services/almariService';
 import { LibraryStorage } from '../../services/storage';
+import { UnlimitedStorageDriver } from '../../services/unlimitedStorageDriver';
+import {
+  applyMasterPlacementToBook,
+  getAllKnownAlmaris,
+  resolveBookLabelMetadata,
+  type MasterPlacementRecord,
+} from '../../utils/labelMetadata';
 import {
   PdfGeneratorService,
   LABEL_SIZES,
@@ -30,12 +38,14 @@ import {
   printIsolatedHtml,
   saveJsPdfDocument,
 } from '../../services/printAndPdfEngine';
-import { useInstitutionalIdentity } from '../../utils/themeTransition';
+import { getSanitizedShortCode, useInstitutionalIdentity } from '../../utils/themeTransition';
 import { evaluateScanSafety } from '../../utils/code128';
 import { CrispCode128BarcodeSvg } from '../shared/CrispCode128BarcodeSvg';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
+import { Button } from '../ui/cnippet-button';
+import { TwinOrbit } from '../ui/twin-orbit';
 
-type PrintScopeMode = 'selected' | 'range' | 'recent' | 'all';
+type PrintScopeMode = 'selected' | 'almari' | 'range' | 'recent' | 'all';
 
 interface BatchLabelPrintModalProps {
   isOpen: boolean;
@@ -65,6 +75,22 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
   const identity = useInstitutionalIdentity();
 
   const [allActiveBooks, setAllActiveBooks] = useState<Book[]>([]);
+  const [almaris, setAlmaris] = useState<Almari[]>([]);
+  const [masterPlacements, setMasterPlacements] = useState<Record<string, MasterPlacementRecord>>({});
+  const [selectedAlmariId, setSelectedAlmariId] = useState<string>('');
+  const [almariBookCounts, setAlmariBookCounts] = useState<Record<string, number>>({});
+  const [almariScopeBooks, setAlmariScopeBooks] = useState<Book[]>([]);
+  const [totalDbBooksCount, setTotalDbBooksCount] = useState<number>(0);
+  const [hydratedSelectedBooks, setHydratedSelectedBooks] = useState<Book[]>([]);
+  const [hydratedRecentBooks, setHydratedRecentBooks] = useState<Book[]>([]);
+  const [hydratedRangeBooks, setHydratedRangeBooks] = useState<Book[]>([]);
+  const [diskRecentBooks, setDiskRecentBooks] = useState<Book[]>([]);
+  const [diskRangeBooks, setDiskRangeBooks] = useState<Book[]>([]);
+  const [diskRangeTotalMatched, setDiskRangeTotalMatched] = useState<number>(0);
+  const [diskRangeTruncated, setDiskRangeTruncated] = useState<boolean>(false);
+  const [diskAllSampleBooks, setDiskAllSampleBooks] = useState<Book[]>([]);
+  const [isLoadingScope, setIsLoadingScope] = useState<boolean>(false);
+
   const [sizePreset, setSizePreset] = useState<LabelSizePreset>('standard');
   const [sheetLayout, setSheetLayout] = useState<LabelSheetLayout>('avery_l7160');
   const [startPosition, setStartPosition] = useState<number>(1);
@@ -87,19 +113,55 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
   } | null>(null);
   const cancelGenerationRef = useRef<boolean>(false);
 
-  // Hydrate catalog snapshot & select default scope safely on open
+  const MAX_UNLIMITED_PRINT_BATCH = 500;
+
+  // Hydrate catalog snapshot, Almaris, fresh UnlimitedStorageDriver records & Unlimited scopes on open
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
 
-    const catalog = LibraryStorage.getBooks().filter((b) => b.is_active !== false);
+    const liveAlmaris = getAllKnownAlmaris();
+    setAlmaris(liveAlmaris);
+    const initialPlacements = AlmariService.getMasterPlacements();
+    setMasterPlacements(initialPlacements);
+
+    const catalog = LibraryStorage.getBooks()
+      .filter((b) => b.is_active !== false)
+      .map((b) => applyMasterPlacementToBook(b, initialPlacements, liveAlmaris));
     setAllActiveBooks(catalog);
+    setHydratedRecentBooks([]);
+    setHydratedRangeBooks([]);
+    setAlmariScopeBooks([]);
 
     const hasExplicitSelection = Boolean(
       (bookIds && bookIds.length > 0) || (passedBooks && passedBooks.length > 0)
     );
     setPrintScope(hasExplicitSelection ? 'selected' : 'recent');
 
-    // Compute smart default accession range from catalog
+    // Immediate baseline selected books before async re-hydration completes
+    const targetSelectionIds: string[] =
+      bookIds && bookIds.length > 0
+        ? bookIds
+        : passedBooks && passedBooks.length > 0
+        ? passedBooks.map((b) => b.id).filter(Boolean)
+        : [];
+
+    if (bookIds && bookIds.length > 0) {
+      const idSet = new Set(bookIds);
+      const fromPassed = (passedBooks || []).filter((b) => idSet.has(b.id));
+      const baseSel = fromPassed.length > 0 ? fromPassed : catalog.filter((b) => idSet.has(b.id));
+      setHydratedSelectedBooks(
+        baseSel.map((b) => applyMasterPlacementToBook(b, initialPlacements, liveAlmaris))
+      );
+    } else if (passedBooks && passedBooks.length > 0) {
+      setHydratedSelectedBooks(
+        passedBooks.map((b) => applyMasterPlacementToBook(b, initialPlacements, liveAlmaris))
+      );
+    } else {
+      setHydratedSelectedBooks([]);
+    }
+
+    // Compute smart default accession range from in-memory catalog if available
     const accNumbers = catalog
       .map(extractNumericAccession)
       .filter((n): n is number => n !== null)
@@ -117,27 +179,445 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
     setPreviewPage(1);
     setStatusNotification(null);
 
+    const hydrateRowsWithPlacements = async (
+      rows: Book[],
+      placementsMap: Record<string, MasterPlacementRecord>,
+      knownAlmaris: Almari[]
+    ): Promise<Book[]> => {
+      if (!rows.length) return [];
+      const ids = rows.map((r) => r.id).filter(Boolean);
+      const [freshRows, idbPlacements] = await Promise.all([
+        ids.length > 0
+          ? UnlimitedStorageDriver.getByIds<Book>('books', ids).catch(() => [])
+          : Promise.resolve([]),
+        ids.length > 0
+          ? UnlimitedStorageDriver.getByIds<MasterPlacementRecord & { book_id?: string }>(
+              'placements',
+              ids
+            ).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      const freshById = new Map<string, Book>();
+      for (const fr of freshRows) {
+        if (fr && fr.id) freshById.set(fr.id, fr);
+      }
+      const mergedMap: Record<string, MasterPlacementRecord> = { ...placementsMap };
+      for (const p of idbPlacements) {
+        const key = String(p?.book_id || '').trim();
+        if (key && !mergedMap[key]) {
+          mergedMap[key] = p;
+        }
+      }
+      const hydrated: Book[] = [];
+      for (const item of rows) {
+        let fresh = item.id ? freshById.get(item.id) : undefined;
+        if (!fresh && (item.id || item.barcode)) {
+          fresh =
+            (await UnlimitedStorageDriver.findBookByCodeOrId<Book>(
+              item.id || item.barcode
+            ).catch(() => null)) || undefined;
+        }
+        const resolved = applyMasterPlacementToBook(fresh || item, mergedMap, knownAlmaris);
+        if (resolved.is_active !== false) {
+          hydrated.push(resolved);
+        }
+      }
+      return hydrated;
+    };
+
+    // Async live re-hydration from UnlimitedStorageDriver + IndexedDB master placements
+    const hydrateFromDriver = async () => {
+      setIsLoadingScope(true);
+      try {
+        const [hydratedPlacements, stats] = await Promise.all([
+          AlmariService.hydratePlacementsFromIndexedDb().catch(() =>
+            AlmariService.getMasterPlacements()
+          ),
+          UnlimitedStorageDriver.refreshStats().catch(() =>
+            UnlimitedStorageDriver.getStats().catch(() => null)
+          ),
+        ]);
+        if (cancelled) return;
+
+        const freshAlmaris = getAllKnownAlmaris();
+        setAlmaris(freshAlmaris);
+        const activePlacements: Record<string, MasterPlacementRecord> = {
+          ...(hydratedPlacements || {}),
+        };
+        setMasterPlacements(activePlacements);
+
+        const dbTotal = Math.max(catalog.length, stats?.totalBooks || 0);
+        setTotalDbBooksCount(dbTotal);
+
+        // Compute live book counts per Almari for the "By Almari" dropdown
+        if (freshAlmaris.length > 0) {
+          const placementCountsByAlmari: Record<string, Set<string>> = {};
+          for (const [bookKey, entry] of Object.entries(activePlacements)) {
+            const aid = String(entry?.almari_id || '').trim();
+            if (!aid) continue;
+            if (!placementCountsByAlmari[aid]) placementCountsByAlmari[aid] = new Set();
+            placementCountsByAlmari[aid].add(bookKey);
+          }
+
+          const countEntries = await Promise.all(
+            freshAlmaris.map(async (alm) => {
+              const dbCountRes = await UnlimitedStorageDriver.queryPage<Book>(
+                'books',
+                { almariId: alm.id },
+                { page: 1, offset: 0, limit: 1 }
+              ).catch(() => ({ total: 0 }));
+              const placementCount = placementCountsByAlmari[alm.id]?.size || 0;
+              const ramCount = catalog.filter((b) => b.almari_id === alm.id).length;
+              return [alm.id, Math.max(dbCountRes.total || 0, placementCount, ramCount)] as const;
+            })
+          );
+          if (!cancelled) {
+            const nextCounts: Record<string, number> = {};
+            for (const [aid, cnt] of countEntries) {
+              nextCounts[aid] = cnt;
+            }
+            setAlmariBookCounts(nextCounts);
+            setSelectedAlmariId((prev) => {
+              if (prev && freshAlmaris.some((a) => a.id === prev)) return prev;
+              const firstWithBooks = freshAlmaris.find((a) => (nextCounts[a.id] || 0) > 0);
+              return (firstWithBooks || freshAlmaris[0])?.id || '';
+            });
+          }
+        }
+
+        // 1. Re-fetch latest saved copies of explicitly selected books directly from UnlimitedStorageDriver + placements
+        if (targetSelectionIds.length > 0) {
+          const fallbackMap = new Map<string, Book>();
+          for (const b of passedBooks || []) fallbackMap.set(b.id, b);
+          for (const b of catalog) {
+            if (!fallbackMap.has(b.id)) fallbackMap.set(b.id, b);
+          }
+          const baselineSelected = targetSelectionIds
+            .map((id) => fallbackMap.get(id))
+            .filter((b): b is Book => Boolean(b));
+          const freshSelected = await hydrateRowsWithPlacements(
+            baselineSelected,
+            activePlacements,
+            freshAlmaris
+          );
+          if (!cancelled && freshSelected.length > 0) {
+            setHydratedSelectedBooks(freshSelected);
+          }
+        }
+
+        // 2. Always re-hydrate Recent Batch (latest 21 volumes) from UnlimitedStorageDriver + placements
+        if (catalog.length === 0 && dbTotal > 0) {
+          const recentPage = await UnlimitedStorageDriver.queryPage<Book>(
+            'books',
+            { sortBy: 'newest' },
+            { page: 1, offset: 0, limit: 21 }
+          ).catch(() => null);
+          if (!cancelled && recentPage?.rows) {
+            const activeRecent = recentPage.rows
+              .filter((b) => b.is_active !== false)
+              .map((b) => applyMasterPlacementToBook(b, activePlacements, freshAlmaris));
+            setDiskRecentBooks(activeRecent);
+            if (activeRecent.length > 0) {
+              const recentAccs = activeRecent
+                .map(extractNumericAccession)
+                .filter((n): n is number => n !== null)
+                .sort((a, b) => a - b);
+              if (recentAccs.length > 0) {
+                setRangeFrom(recentAccs[0]);
+                setRangeTo(recentAccs[recentAccs.length - 1]);
+              }
+            }
+          }
+        } else {
+          setDiskRecentBooks([]);
+          const sortedByDate = [...catalog].sort((a, b) => {
+            const ta = new Date(a.created_at || a.date_added || 0).getTime() || 0;
+            const tb = new Date(b.created_at || b.date_added || 0).getTime() || 0;
+            if (tb !== ta) return tb - ta;
+            return (extractNumericAccession(b) || 0) - (extractNumericAccession(a) || 0);
+          });
+          const latestBatchId = sortedByDate[0]?.import_batch_id;
+          const candidateRecent =
+            latestBatchId &&
+            sortedByDate.filter((b) => b.import_batch_id === latestBatchId).length > 0 &&
+            sortedByDate.filter((b) => b.import_batch_id === latestBatchId).length <= 210
+              ? sortedByDate.filter((b) => b.import_batch_id === latestBatchId)
+              : sortedByDate.slice(0, 21);
+          const freshRecent = await hydrateRowsWithPlacements(
+            candidateRecent,
+            activePlacements,
+            freshAlmaris
+          );
+          if (!cancelled) {
+            setHydratedRecentBooks(freshRecent);
+          }
+        }
+      } finally {
+        if (!cancelled) setIsLoadingScope(false);
+      }
+    };
+
+    void hydrateFromDriver();
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [isOpen, bookIds, passedBooks, onClose]);
 
-  // Precompute the 4 scoped slices cleanly
+  const isDiskPagedCatalog = allActiveBooks.length === 0 && totalDbBooksCount > 0;
+
+  // Query UnlimitedStorageDriver + master placements directly when user switches to "By Almari"
+  useEffect(() => {
+    if (!isOpen || printScope !== 'almari' || !selectedAlmariId) return;
+    let cancelled = false;
+
+    const loadAlmariBooks = async () => {
+      setIsLoadingScope(true);
+      try {
+        const [dbPage, dbPlacementsPage, freshPlacements] = await Promise.all([
+          UnlimitedStorageDriver.queryPage<Book>(
+            'books',
+            { almariId: selectedAlmariId },
+            { page: 1, offset: 0, limit: 200 }
+          ).catch(() => ({ rows: [] as Book[], total: 0 })),
+          UnlimitedStorageDriver.queryPage<MasterPlacementRecord & { book_id?: string }>(
+            'placements',
+            { almariId: selectedAlmariId },
+            { page: 1, offset: 0, limit: 200 }
+          ).catch(() => ({ rows: [] as Array<MasterPlacementRecord & { book_id?: string }>, total: 0 })),
+          AlmariService.hydratePlacementsFromIndexedDb().catch(() =>
+            AlmariService.getMasterPlacements()
+          ),
+        ]);
+        if (cancelled) return;
+
+        const mergedPlacements: Record<string, MasterPlacementRecord> = {
+          ...(freshPlacements || {}),
+        };
+        const placementTargetKeys = new Set<string>();
+        for (const p of dbPlacementsPage.rows || []) {
+          const bkId = String(p?.book_id || '').trim();
+          if (bkId) {
+            mergedPlacements[bkId] = p;
+            placementTargetKeys.add(bkId);
+          }
+        }
+        for (const [bkKey, entry] of Object.entries(mergedPlacements)) {
+          if (String(entry?.almari_id || '').trim() === selectedAlmariId) {
+            placementTargetKeys.add(bkKey);
+          }
+        }
+
+        const byId = new Map<string, Book>();
+        for (const row of dbPage.rows || []) {
+          if (row && row.id && row.is_active !== false) {
+            byId.set(row.id, applyMasterPlacementToBook(row, mergedPlacements, almaris));
+          }
+        }
+
+        // Also include any books referenced by masterPlacements / RAM catalog that were not yet in the index page
+        const missingIds: string[] = [];
+        for (const key of placementTargetKeys) {
+          if (!byId.has(key) && missingIds.length < 200) {
+            missingIds.push(key);
+          }
+        }
+        if (missingIds.length > 0) {
+          const extraRows = await UnlimitedStorageDriver.getByIds<Book>('books', missingIds).catch(
+            () => []
+          );
+          if (cancelled) return;
+          for (const row of extraRows) {
+            if (row && row.id && row.is_active !== false && !byId.has(row.id)) {
+              byId.set(row.id, applyMasterPlacementToBook(row, mergedPlacements, almaris));
+            }
+          }
+        }
+
+        for (const b of allActiveBooks) {
+          if (b.is_active === false || byId.has(b.id)) continue;
+          const withPlacement = applyMasterPlacementToBook(b, mergedPlacements, almaris);
+          if (withPlacement.almari_id === selectedAlmariId) {
+            byId.set(b.id, withPlacement);
+          }
+        }
+
+        const sorted = Array.from(byId.values())
+          .sort((a, b) => {
+            const sa = Number(a.shelf_no) || 9999;
+            const sb = Number(b.shelf_no) || 9999;
+            if (sa !== sb) return sa - sb;
+            return (extractNumericAccession(a) || 0) - (extractNumericAccession(b) || 0);
+          })
+          .slice(0, 200);
+
+        setMasterPlacements(mergedPlacements);
+        setAlmariScopeBooks(sorted);
+        setAlmariBookCounts((prev) => ({
+          ...prev,
+          [selectedAlmariId]: Math.max(dbPage.total || 0, sorted.length),
+        }));
+      } finally {
+        if (!cancelled) setIsLoadingScope(false);
+      }
+    };
+
+    void loadAlmariBooks();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, printScope, selectedAlmariId, almaris, allActiveBooks]);
+
+  // Query UnlimitedStorageDriver directly when user switches to Range (Acc #) — works for BOTH disk-paged and RAM catalogs
+  useEffect(() => {
+    if (!isOpen || printScope !== 'range') return;
+    let cancelled = false;
+    const low = Math.min(rangeFrom || 1, rangeTo || 1);
+    const high = Math.max(rangeFrom || 1, rangeTo || 1);
+
+    const timer = setTimeout(async () => {
+      setIsLoadingScope(true);
+      try {
+        if (isDiskPagedCatalog) {
+          const res = await UnlimitedStorageDriver.queryBooksByAccessionRange<Book>(
+            low,
+            high,
+            MAX_UNLIMITED_PRINT_BATCH
+          );
+          if (cancelled) return;
+          setDiskRangeBooks(
+            res.rows.map((r) => applyMasterPlacementToBook(r, masterPlacements, almaris))
+          );
+          setDiskRangeTotalMatched(res.totalMatched);
+          setDiskRangeTruncated(res.truncated);
+          if (res.truncated) {
+            setStatusNotification({
+              type: 'info',
+              message: `Range matched ${res.totalMatched.toLocaleString()} volumes. Showing the first ${MAX_UNLIMITED_PRINT_BATCH} labels for this print job — narrow your Acc # range to print additional batches.`,
+            });
+          }
+        } else {
+          const matchedIds = allActiveBooks
+            .filter((b) => {
+              const acc = extractNumericAccession(b);
+              return acc !== null && acc >= low && acc <= high;
+            })
+            .sort((a, b) => (extractNumericAccession(a) || 0) - (extractNumericAccession(b) || 0))
+            .slice(0, MAX_UNLIMITED_PRINT_BATCH)
+            .map((b) => b.id);
+          if (matchedIds.length > 0) {
+            const freshRows = await UnlimitedStorageDriver.getByIds<Book>('books', matchedIds).catch(
+              () => []
+            );
+            if (!cancelled && freshRows.length > 0) {
+              const byId = new Map(freshRows.map((r) => [r.id, r]));
+              const merged = matchedIds
+                .map((id) => byId.get(id) || allActiveBooks.find((b) => b.id === id))
+                .filter((b): b is Book => Boolean(b && b.is_active !== false))
+                .map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+              setHydratedRangeBooks(merged);
+            } else if (!cancelled) {
+              setHydratedRangeBooks([]);
+            }
+          } else if (!cancelled) {
+            setHydratedRangeBooks([]);
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          if (isDiskPagedCatalog) {
+            setDiskRangeBooks([]);
+            setDiskRangeTotalMatched(0);
+            setDiskRangeTruncated(false);
+          } else {
+            setHydratedRangeBooks([]);
+          }
+        }
+      } finally {
+        if (!cancelled) setIsLoadingScope(false);
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isOpen, isDiskPagedCatalog, printScope, rangeFrom, rangeTo, allActiveBooks, masterPlacements, almaris]);
+
+  // Query UnlimitedStorageDriver safely when user switches to All Catalog in Unlimited Paged Mode
+  useEffect(() => {
+    if (!isOpen || !isDiskPagedCatalog || printScope !== 'all') return;
+    let cancelled = false;
+
+    const loadAllBatch = async () => {
+      setIsLoadingScope(true);
+      try {
+        const collected: Book[] = [];
+        const targetCap = Math.min(totalDbBooksCount, MAX_UNLIMITED_PRINT_BATCH);
+        let offset = 0;
+        while (collected.length < targetCap) {
+          const page = await UnlimitedStorageDriver.queryPage<Book>(
+            'books',
+            { sortBy: 'newest' },
+            { offset, limit: Math.min(100, targetCap - collected.length) }
+          );
+          if (cancelled || !page.rows || page.rows.length === 0) break;
+          for (const row of page.rows) {
+            if (row && row.is_active !== false) {
+              collected.push(applyMasterPlacementToBook(row, masterPlacements, almaris));
+            }
+          }
+          offset += page.rows.length;
+          if (!page.hasMore) break;
+        }
+        if (cancelled) return;
+        setDiskAllSampleBooks(collected);
+        if (totalDbBooksCount > MAX_UNLIMITED_PRINT_BATCH) {
+          setStatusNotification({
+            type: 'info',
+            message: `Catalog has ${totalDbBooksCount.toLocaleString()} volumes. Loaded the latest ${collected.length.toLocaleString()} labels for safe browser printing — use Range (Acc #) or By Almari to print specific batches.`,
+          });
+        }
+      } finally {
+        if (!cancelled) setIsLoadingScope(false);
+      }
+    };
+
+    void loadAllBatch();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isDiskPagedCatalog, printScope, totalDbBooksCount, masterPlacements, almaris]);
+
+  // Precompute the 5 scoped slices cleanly with live master placements applied
   const selectedBooks = useMemo(() => {
-    if (passedBooks && passedBooks.length > 0) {
-      return passedBooks;
-    }
-    if (bookIds && bookIds.length > 0) {
-      const idSet = new Set(bookIds);
-      return allActiveBooks.filter((b) => idSet.has(b.id));
-    }
-    return [];
-  }, [allActiveBooks, bookIds, passedBooks]);
+    const base =
+      hydratedSelectedBooks.length > 0
+        ? hydratedSelectedBooks
+        : bookIds && bookIds.length > 0
+        ? (() => {
+            const idSet = new Set(bookIds);
+            const fromPassed = (passedBooks || []).filter((b) => idSet.has(b.id));
+            return fromPassed.length > 0 ? fromPassed : allActiveBooks.filter((b) => idSet.has(b.id));
+          })()
+        : passedBooks && passedBooks.length > 0
+        ? passedBooks
+        : [];
+    return base.map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+  }, [hydratedSelectedBooks, allActiveBooks, bookIds, passedBooks, masterPlacements, almaris]);
 
   const recentBatchBooks = useMemo(() => {
-    if (allActiveBooks.length === 0) return [];
+    if (allActiveBooks.length === 0) {
+      return diskRecentBooks.map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+    }
+    if (hydratedRecentBooks.length > 0) {
+      return hydratedRecentBooks.map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+    }
     // Prefer latest import_batch_id if present, otherwise most recently added 21 volumes (1 full Avery L7160 sheet)
     const sortedByDate = [...allActiveBooks].sort((a, b) => {
       const ta = new Date(a.created_at || a.date_added || 0).getTime() || 0;
@@ -149,13 +629,21 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
     if (latestBatchId) {
       const batch = sortedByDate.filter((b) => b.import_batch_id === latestBatchId);
       if (batch.length > 0 && batch.length <= 210) {
-        return batch;
+        return batch.map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
       }
     }
-    return sortedByDate.slice(0, 21);
-  }, [allActiveBooks]);
+    return sortedByDate
+      .slice(0, 21)
+      .map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+  }, [allActiveBooks, diskRecentBooks, hydratedRecentBooks, masterPlacements, almaris]);
 
   const rangeBooks = useMemo(() => {
+    if (isDiskPagedCatalog) {
+      return diskRangeBooks.map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+    }
+    if (hydratedRangeBooks.length > 0) {
+      return hydratedRangeBooks.map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+    }
     const low = Math.min(rangeFrom || 1, rangeTo || 1);
     const high = Math.max(rangeFrom || 1, rangeTo || 1);
     return allActiveBooks
@@ -163,12 +651,25 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
         const acc = extractNumericAccession(b);
         return acc !== null && acc >= low && acc <= high;
       })
-      .sort((a, b) => (extractNumericAccession(a) || 0) - (extractNumericAccession(b) || 0));
-  }, [allActiveBooks, rangeFrom, rangeTo]);
+      .sort((a, b) => (extractNumericAccession(a) || 0) - (extractNumericAccession(b) || 0))
+      .map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+  }, [
+    isDiskPagedCatalog,
+    diskRangeBooks,
+    hydratedRangeBooks,
+    allActiveBooks,
+    rangeFrom,
+    rangeTo,
+    masterPlacements,
+    almaris,
+  ]);
 
   const booksToPrint = useMemo(() => {
     if (printScope === 'selected') {
       return selectedBooks;
+    }
+    if (printScope === 'almari') {
+      return almariScopeBooks;
     }
     if (printScope === 'range') {
       return rangeBooks;
@@ -176,13 +677,28 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
     if (printScope === 'recent') {
       return recentBatchBooks;
     }
-    return allActiveBooks;
-  }, [printScope, selectedBooks, rangeBooks, recentBatchBooks, allActiveBooks]);
+    return isDiskPagedCatalog
+      ? diskAllSampleBooks
+      : allActiveBooks.map((b) => applyMasterPlacementToBook(b, masterPlacements, almaris));
+  }, [
+    printScope,
+    selectedBooks,
+    almariScopeBooks,
+    rangeBooks,
+    recentBatchBooks,
+    isDiskPagedCatalog,
+    diskAllSampleBooks,
+    allActiveBooks,
+    masterPlacements,
+    almaris,
+  ]);
+
+  const displayAllCatalogCount = Math.max(allActiveBooks.length, totalDbBooksCount);
 
   // Reset preview page whenever scope or range changes
   useEffect(() => {
     setPreviewPage(1);
-  }, [printScope, rangeFrom, rangeTo, sheetLayout, sizePreset, startPosition]);
+  }, [printScope, selectedAlmariId, rangeFrom, rangeTo, sheetLayout, sizePreset, startPosition]);
 
   // Adjust sheet template recommendation based on size preset
   const handleSizeChange = (preset: LabelSizePreset) => {
@@ -251,6 +767,7 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
         autoThinSpineThreshold: autoThinSpine ? thinPageThreshold : undefined,
         universityName: identity.universityName,
         libraryName: identity.libraryDepartmentName,
+        almaris,
         onProgress: (current, total, page) => {
           setPdfProgress({ current, total, page });
         },
@@ -314,6 +831,7 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
         autoThinSpineThreshold: autoThinSpine ? thinPageThreshold : undefined,
         universityName: identity.universityName,
         libraryName: identity.libraryDepartmentName,
+        almaris,
       });
 
       const printRes = await printIsolatedHtml(
@@ -331,6 +849,7 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
             autoThinSpineThreshold: autoThinSpine ? thinPageThreshold : undefined,
             universityName: identity.universityName,
             libraryName: identity.libraryDepartmentName,
+            almaris,
           });
           await openPrintablePdfDocument(result.doc, result.filename);
         }
@@ -383,34 +902,32 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
 
   return createPortal(
     <div
-      className="ulm-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-5 bg-black/80 backdrop-blur-md"
+      className="ulm-glass-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-5 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md"
       onClick={onClose}
     >
       <div
-        className="ulm-modal-dialog w-full max-w-5xl max-h-[92vh] bg-gradient-to-b from-[#221F26] to-[#1A1A1A] border border-white/10 rounded-[20px] shadow-2xl overflow-hidden flex flex-col relative text-slate-200"
+        className="ulm-glass-modal-65 w-full max-w-5xl max-h-[92vh] rounded-[26px] overflow-hidden flex flex-col relative text-slate-900 dark:text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="absolute top-0 left-0 right-0 h-[2.5px] bg-[#BC881B]" />
-
         {/* Single-Row Studio Header */}
-        <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0 bg-[#1A1A1A]">
+        <div className="px-5 py-3.5 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-[#BC881B]/15 border border-[#BC881B]/30 flex items-center justify-center text-[#E0B450] shrink-0">
-              <Printer className="w-4.5 h-4.5 stroke-[2]" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <Printer className="w-4 h-4" strokeWidth={2} />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2.5 flex-wrap">
-                <h2 className="text-sm sm:text-base font-bold text-white tracking-tight truncate">
+                <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white tracking-tight truncate">
                   Barcode &amp; Spine Label Studio
                 </h2>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-md font-mono text-[11px] font-bold bg-[#BC881B]/20 text-[#FFD147] border border-[#BC881B]/40 shrink-0">
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md font-mono text-[11px] font-bold bg-violet-600/12 text-violet-800 dark:bg-amber-400/15 dark:text-amber-300 border border-violet-600/20 dark:border-amber-400/30 shrink-0">
                   {booksToPrint.length.toLocaleString()} {booksToPrint.length === 1 ? 'Volume' : 'Volumes'}
                 </span>
-                <span className="hidden md:inline-flex items-center px-2 py-0.5 rounded-md font-mono text-[10.5px] font-semibold bg-white/[0.06] text-slate-300 border border-white/10 shrink-0">
+                <span className="hidden md:inline-flex items-center px-2 py-0.5 rounded-md font-mono text-[10.5px] font-semibold bg-white/70 dark:bg-white/[0.06] text-slate-700 dark:text-slate-300 border border-slate-200/80 dark:border-white/10 shrink-0">
                   {totalPreviewPages} {totalPreviewPages === 1 ? 'Page' : 'Pages'}
                 </span>
               </div>
-              <p className="text-[11px] text-[#B3AABD] truncate mt-0.5">
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
                 Exact physical millimetre dimensions · Avery die-cut sheets · Thermal roll · Vector Code-128 barcodes
               </p>
             </div>
@@ -418,57 +935,61 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
 
           <div className="flex items-center gap-2 shrink-0">
             {isGeneratingPdf ? (
-              <button
+              <Button
                 type="button"
+                variant="destructive-outline"
+                size="sm"
                 onClick={() => {
                   cancelGenerationRef.current = true;
                 }}
-                className="h-8 px-3 rounded-xl bg-rose-600/20 border border-rose-500/40 text-rose-300 font-bold text-xs hover:bg-rose-600/30 transition-all cursor-pointer flex items-center gap-1.5"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Cancel</span>
-              </button>
+              </Button>
             ) : (
               <>
-                <button
+                <Button
                   type="button"
+                  variant="default"
+                  size="sm"
                   disabled={booksToPrint.length === 0}
                   onClick={handleSaveAsPdf}
-                  className="h-8 px-3.5 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] disabled:opacity-40 text-[#1A1A1A] font-bold text-xs shadow-md transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   title="Generate high-resolution 300 DPI vector PDF for scoped volumes"
                 >
-                  <FileDown className="w-3.5 h-3.5" />
+                  <FileDown className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Save as PDF</span>
-                </button>
+                </Button>
 
-                <button
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="sm"
                   disabled={booksToPrint.length === 0}
                   onClick={handlePrint}
-                  className="h-8 px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 text-white font-semibold text-xs transition-colors flex items-center gap-1.5 border border-white/15 cursor-pointer whitespace-nowrap"
                   title="Print ONLY the scoped barcode labels on clean white paper"
                 >
-                  <Printer className="w-3.5 h-3.5 text-[#FFD147]" />
+                  <Printer className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Print ({booksToPrint.length})</span>
-                </button>
+                </Button>
               </>
             )}
 
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-sm"
               onClick={onClose}
               aria-label="Close Barcode Label Studio"
-              className="w-8 h-8 rounded-xl flex items-center justify-center text-[#B3AABD] hover:text-white bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 transition-colors cursor-pointer"
             >
-              <X className="w-4 h-4" />
-            </button>
+              <X className="w-4 h-4" strokeWidth={2} />
+            </Button>
           </div>
         </div>
 
         {/* Dedicated 4-Tab Print Scope Bar */}
-        <div className="px-5 py-2.5 bg-[#15121B] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+        <div className="px-5 py-2.5 bg-white/45 dark:bg-white/[0.03] border-b border-slate-300/70 dark:border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10.5px] font-mono font-bold uppercase tracking-wider text-slate-400 mr-1">
+            <span className="text-[10.5px] font-mono font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mr-1">
               Print Scope:
             </span>
 
@@ -478,13 +999,28 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
               onClick={() => setPrintScope('selected')}
               className={`h-7 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
                 printScope === 'selected'
-                  ? 'bg-[#BC881B] text-[#1A1A1A] border-[#FFD147]/70 font-bold shadow-xs'
-                  : 'bg-white/[0.05] text-slate-300 border-white/10 hover:bg-white/[0.1]'
+                  ? 'bg-violet-700 text-white border-violet-700 dark:bg-amber-400 dark:text-slate-950 dark:border-amber-400 font-bold shadow-xs'
+                  : 'bg-white/75 dark:bg-white/[0.05] text-slate-700 dark:text-slate-300 border-slate-300/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/10'
               }`}
               title="Print labels ONLY for the currently selected book(s)"
             >
-              <CheckSquare className="w-3.5 h-3.5" />
+              <CheckSquare className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Selected ({selectedBooks.length})</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={almaris.length === 0}
+              onClick={() => setPrintScope('almari')}
+              className={`h-7 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                printScope === 'almari'
+                  ? 'bg-violet-700 text-white border-violet-700 dark:bg-amber-400 dark:text-slate-950 dark:border-amber-400 font-bold shadow-xs'
+                  : 'bg-white/75 dark:bg-white/[0.05] text-slate-700 dark:text-slate-300 border-slate-300/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/10'
+              }`}
+              title="Print barcode labels for all books placed in a specific Almari"
+            >
+              <Archive className="w-3.5 h-3.5" strokeWidth={2} />
+              <span>By Almari ({almaris.length})</span>
             </button>
 
             <button
@@ -492,12 +1028,12 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
               onClick={() => setPrintScope('range')}
               className={`h-7 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border transition-all cursor-pointer ${
                 printScope === 'range'
-                  ? 'bg-[#BC881B] text-[#1A1A1A] border-[#FFD147]/70 font-bold shadow-xs'
-                  : 'bg-white/[0.05] text-slate-300 border-white/10 hover:bg-white/[0.1]'
+                  ? 'bg-violet-700 text-white border-violet-700 dark:bg-amber-400 dark:text-slate-950 dark:border-amber-400 font-bold shadow-xs'
+                  : 'bg-white/75 dark:bg-white/[0.05] text-slate-700 dark:text-slate-300 border-slate-300/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/10'
               }`}
               title="Print labels for a specific Accession Number range"
             >
-              <Hash className="w-3.5 h-3.5" />
+              <Hash className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Range (Acc #)</span>
             </button>
 
@@ -506,12 +1042,12 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
               onClick={() => setPrintScope('recent')}
               className={`h-7 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border transition-all cursor-pointer ${
                 printScope === 'recent'
-                  ? 'bg-[#BC881B] text-[#1A1A1A] border-[#FFD147]/70 font-bold shadow-xs'
-                  : 'bg-white/[0.05] text-slate-300 border-white/10 hover:bg-white/[0.1]'
+                  ? 'bg-violet-700 text-white border-violet-700 dark:bg-amber-400 dark:text-slate-950 dark:border-amber-400 font-bold shadow-xs'
+                  : 'bg-white/75 dark:bg-white/[0.05] text-slate-700 dark:text-slate-300 border-slate-300/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/10'
               }`}
               title="Print labels for the most recent import batch or latest 21 additions"
             >
-              <Clock className="w-3.5 h-3.5" />
+              <Clock className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Recent Batch ({recentBatchBooks.length})</span>
             </button>
 
@@ -520,37 +1056,69 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
               onClick={() => setPrintScope('all')}
               className={`h-7 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border transition-all cursor-pointer ${
                 printScope === 'all'
-                  ? 'bg-[#BC881B] text-[#1A1A1A] border-[#FFD147]/70 font-bold shadow-xs'
-                  : 'bg-white/[0.05] text-slate-300 border-white/10 hover:bg-white/[0.1]'
+                  ? 'bg-violet-700 text-white border-violet-700 dark:bg-amber-400 dark:text-slate-950 dark:border-amber-400 font-bold shadow-xs'
+                  : 'bg-white/75 dark:bg-white/[0.05] text-slate-700 dark:text-slate-300 border-slate-300/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/10'
               }`}
               title="Print labels for all active volumes in catalog"
             >
-              <Layers className="w-3.5 h-3.5" />
-              <span>All Catalog ({allActiveBooks.length.toLocaleString()})</span>
+              <Layers className="w-3.5 h-3.5" strokeWidth={2} />
+              <span>All Catalog ({displayAllCatalogCount.toLocaleString()})</span>
             </button>
           </div>
 
+          {/* Inline Almari Selector when By Almari tab is active */}
+          {printScope === 'almari' && almaris.length > 0 && (
+            <div className="flex items-center gap-2 bg-white/70 dark:bg-white/[0.05] border border-slate-300/80 dark:border-amber-400/30 rounded-lg px-2.5 py-1">
+              <span className="text-[11px] font-mono text-violet-800 dark:text-amber-300 font-semibold">
+                Almari:
+              </span>
+              <select
+                value={selectedAlmariId}
+                onChange={(e) => setSelectedAlmariId(e.target.value)}
+                className="h-6 bg-white dark:bg-black/30 border border-slate-300 dark:border-white/15 rounded-md px-2 text-xs font-mono text-slate-900 dark:text-white outline-hidden cursor-pointer max-w-[230px]"
+                aria-label="Filter barcode labels by Almari"
+              >
+                {almaris.map((alm) => {
+                  const almName = alm.name_en?.trim() || alm.code || alm.id;
+                  const count = almariBookCounts[alm.id] ?? 0;
+                  return (
+                    <option key={alm.id} value={alm.id}>
+                      {almName} ({count.toLocaleString()} {count === 1 ? 'book' : 'books'})
+                    </option>
+                  );
+                })}
+              </select>
+              <span className="text-[10.5px] font-mono text-slate-600 dark:text-slate-300">
+                {isLoadingScope ? '(loading...)' : `(${almariScopeBooks.length} loaded)`}
+              </span>
+            </div>
+          )}
+
           {/* Inline Accession Range Controls when Range tab is active */}
           {printScope === 'range' && (
-            <div className="flex items-center gap-2 bg-white/[0.04] border border-amber-400/30 rounded-lg px-2.5 py-1">
-              <span className="text-[11px] font-mono text-amber-300 font-semibold">Acc # From:</span>
+            <div className="flex items-center gap-2 bg-white/70 dark:bg-white/[0.05] border border-slate-300/80 dark:border-amber-400/30 rounded-lg px-2.5 py-1">
+              <span className="text-[11px] font-mono text-violet-800 dark:text-amber-300 font-semibold">Acc # From:</span>
               <input
                 type="number"
                 min={1}
                 value={rangeFrom}
                 onChange={(e) => setRangeFrom(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                className="w-20 h-6 bg-[#242129] border border-white/15 rounded-md px-2 text-xs font-mono text-white text-center outline-hidden focus:border-[#FFD147]"
+                className="w-20 h-6 bg-white dark:bg-black/30 border border-slate-300 dark:border-white/15 rounded-md px-2 text-xs font-mono text-slate-900 dark:text-white text-center outline-hidden"
               />
-              <span className="text-[11px] font-mono text-amber-300 font-semibold">To:</span>
+              <span className="text-[11px] font-mono text-violet-800 dark:text-amber-300 font-semibold">To:</span>
               <input
                 type="number"
                 min={1}
                 value={rangeTo}
                 onChange={(e) => setRangeTo(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                className="w-20 h-6 bg-[#242129] border border-white/15 rounded-md px-2 text-xs font-mono text-white text-center outline-hidden focus:border-[#FFD147]"
+                className="w-20 h-6 bg-white dark:bg-black/30 border border-slate-300 dark:border-white/15 rounded-md px-2 text-xs font-mono text-slate-900 dark:text-white text-center outline-hidden"
               />
-              <span className="text-[10.5px] font-mono text-slate-300">
-                ({rangeBooks.length} matched)
+              <span className="text-[10.5px] font-mono text-slate-600 dark:text-slate-300">
+                {isLoadingScope
+                  ? '(querying...)'
+                  : diskRangeTruncated && isDiskPagedCatalog
+                  ? `(${rangeBooks.length} of ${diskRangeTotalMatched.toLocaleString()} matched)`
+                  : `(${rangeBooks.length} matched)`}
               </span>
             </div>
           )}
@@ -558,16 +1126,16 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
 
         {/* Progress Notification Bar */}
         {pdfProgress && (
-          <div className="px-5 py-2.5 bg-[#BC881B]/15 border-b border-[#BC881B]/30 flex items-center justify-between gap-4 text-xs shrink-0">
-            <div className="flex items-center gap-2 text-[#E0B450] font-medium">
-              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+          <div className="px-5 py-2.5 bg-violet-500/10 dark:bg-amber-500/15 border-b border-violet-500/20 dark:border-amber-500/30 flex items-center justify-between gap-4 text-xs shrink-0">
+            <div className="flex items-center gap-2 text-violet-800 dark:text-amber-300 font-medium">
+              <TwinOrbit size="xs" aria-hidden="true" />
               <span>
                 Generating labels: {pdfProgress.current} / {pdfProgress.total} (Page {pdfProgress.page})...
               </span>
             </div>
-            <div className="w-48 bg-black/40 h-2 rounded-full overflow-hidden border border-[#BC881B]/30">
+            <div className="w-48 bg-slate-200 dark:bg-black/40 h-2 rounded-full overflow-hidden border border-slate-300 dark:border-amber-500/30">
               <div
-                className="bg-[#E0B450] h-full transition-all duration-150"
+                className="bg-violet-700 dark:bg-amber-400 h-full transition-all duration-150"
                 style={{ width: `${Math.round((pdfProgress.current / Math.max(1, pdfProgress.total)) * 100)}%` }}
               />
             </div>
@@ -578,40 +1146,42 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
           <div
             className={`px-5 py-2 border-b flex items-center justify-between text-xs shrink-0 ${
               statusNotification.type === 'warn'
-                ? 'bg-amber-950/40 border-amber-600/30 text-amber-200'
+                ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-600/30 text-amber-900 dark:text-amber-200'
                 : statusNotification.type === 'success'
-                ? 'bg-emerald-950/40 border-emerald-600/30 text-emerald-200'
-                : 'bg-blue-950/40 border-blue-600/30 text-blue-200'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-600/30 text-emerald-900 dark:text-emerald-200'
+                : 'bg-sky-50 dark:bg-blue-950/40 border-sky-300 dark:border-blue-600/30 text-sky-900 dark:text-blue-200'
             }`}
           >
             <div className="flex items-center gap-2">
               {statusNotification.type === 'warn' ? (
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" strokeWidth={2} />
               ) : (
-                <Info className="w-4 h-4 shrink-0" />
+                <Info className="w-4 h-4 shrink-0" strokeWidth={2} />
               )}
               <span>{statusNotification.message}</span>
             </div>
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-xs"
               onClick={() => setStatusNotification(null)}
-              className="text-slate-400 hover:text-white cursor-pointer"
+              aria-label="Dismiss notice"
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
+              <X className="w-3.5 h-3.5" strokeWidth={2} />
+            </Button>
           </div>
         )}
 
         {/* Configuration Controls Bar */}
-        <div className="px-5 py-2.5 bg-[#17151A] border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+        <div className="px-5 py-2.5 bg-white/35 dark:bg-white/[0.02] border-b border-slate-300/70 dark:border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
           <div className="flex flex-wrap items-center gap-3">
             {/* Label Size */}
             <div className="flex items-center gap-1.5">
-              <span className="text-slate-400 font-medium">Size:</span>
+              <span className="text-slate-700 dark:text-slate-300 font-medium">Size:</span>
               <select
                 value={sizePreset}
                 onChange={(e) => handleSizeChange(e.target.value as LabelSizePreset)}
-                className="bg-[#242129] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-white outline-hidden focus:border-[#BC881B] cursor-pointer"
+                className="bg-white dark:bg-black/30 border border-slate-300/90 dark:border-white/15 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-white outline-hidden cursor-pointer"
               >
                 {Object.values(LABEL_SIZES).map((sz) => (
                   <option key={sz.id} value={sz.id}>
@@ -629,30 +1199,30 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
                   max={120}
                   value={customWidth}
                   onChange={(e) => setCustomWidth(Math.max(20, parseFloat(e.target.value) || 60))}
-                  className="w-14 bg-[#242129] border border-white/10 rounded-lg px-1.5 py-1 text-xs text-center text-white font-mono"
+                  className="w-14 bg-white dark:bg-black/30 border border-slate-300/90 dark:border-white/15 rounded-lg px-1.5 py-1 text-xs text-center text-slate-900 dark:text-white font-mono"
                   title="Custom width (mm)"
                 />
-                <span className="text-slate-400">×</span>
+                <span className="text-slate-500 dark:text-slate-400">×</span>
                 <input
                   type="number"
                   min={15}
                   max={100}
                   value={customHeight}
                   onChange={(e) => setCustomHeight(Math.max(15, parseFloat(e.target.value) || 35))}
-                  className="w-14 bg-[#242129] border border-white/10 rounded-lg px-1.5 py-1 text-xs text-center text-white font-mono"
+                  className="w-14 bg-white dark:bg-black/30 border border-slate-300/90 dark:border-white/15 rounded-lg px-1.5 py-1 text-xs text-center text-slate-900 dark:text-white font-mono"
                   title="Custom height (mm)"
                 />
-                <span className="text-slate-400">mm</span>
+                <span className="text-slate-500 dark:text-slate-400">mm</span>
               </div>
             )}
 
             {/* Sheet Template */}
             <div className="flex items-center gap-1.5">
-              <span className="text-slate-400 font-medium">Layout:</span>
+              <span className="text-slate-700 dark:text-slate-300 font-medium">Layout:</span>
               <select
                 value={sheetLayout}
                 onChange={(e) => setSheetLayout(e.target.value as LabelSheetLayout)}
-                className="bg-[#242129] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-white outline-hidden focus:border-[#BC881B] cursor-pointer"
+                className="bg-white dark:bg-black/30 border border-slate-300/90 dark:border-white/15 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-white outline-hidden cursor-pointer"
               >
                 {Object.values(SHEET_TEMPLATES).map((tmpl) => (
                   <option key={tmpl.id} value={tmpl.id}>
@@ -665,14 +1235,14 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
             {/* Start at Position N */}
             {sheetLayout !== 'thermal_roll' && (
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-400 font-medium">Start #:</span>
+                <span className="text-slate-700 dark:text-slate-300 font-medium">Start #:</span>
                 <input
                   type="number"
                   min={1}
                   max={currentTemplate.labelsPerPage}
                   value={startPosition}
                   onChange={(e) => setStartPosition(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                  className="w-14 bg-[#242129] border border-white/10 rounded-lg px-2 py-1 text-xs text-center text-white outline-hidden focus:border-[#BC881B]"
+                  className="w-14 bg-white dark:bg-black/30 border border-slate-300/90 dark:border-white/15 rounded-lg px-2 py-1 text-xs text-center text-slate-900 dark:text-white outline-hidden"
                   title="Skip used sticker slots on partially used sheets"
                 />
               </div>
@@ -680,24 +1250,24 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
 
             {/* Cut Lines toggle */}
             {sheetLayout !== 'thermal_roll' && (
-              <label className="!flex !mb-0 items-center gap-1.5 text-slate-300 cursor-pointer select-none">
+              <label className="!flex !mb-0 items-center gap-1.5 text-slate-800 dark:text-slate-200 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={showCutLines}
                   onChange={(e) => setShowCutLines(e.target.checked)}
-                  className="rounded border-slate-700 text-[#BC881B] focus:ring-0"
+                  className="rounded border-slate-400 text-violet-700 dark:text-amber-400 focus:ring-0"
                 />
                 <span>Cut Guidelines</span>
               </label>
             )}
 
             {/* Auto thin spine for books < 80 pages */}
-            <label className="!flex !mb-0 items-center gap-1.5 text-slate-300 cursor-pointer select-none">
+            <label className="!flex !mb-0 items-center gap-1.5 text-slate-800 dark:text-slate-200 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={autoThinSpine}
                 onChange={(e) => setAutoThinSpine(e.target.checked)}
-                className="rounded border-slate-700 text-[#BC881B] focus:ring-0"
+                className="rounded border-slate-400 text-violet-700 dark:text-amber-400 focus:ring-0"
               />
               <span>Thin spine (&lt; {thinPageThreshold} pp)</span>
             </label>
@@ -706,13 +1276,13 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
           {/* Scannability Indicator */}
           <div className="flex items-center gap-2 text-[11px] font-mono">
             {!sampleScanSafety.isSafe ? (
-              <span className="flex items-center gap-1 text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-md border border-amber-500/30">
-                <AlertTriangle className="w-3.5 h-3.5" />
+              <span className="flex items-center gap-1 text-amber-800 dark:text-amber-300 bg-amber-500/12 px-2 py-0.5 rounded-md border border-amber-500/30">
+                <AlertTriangle className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Module: {sampleScanSafety.moduleWidthMm.toFixed(2)}mm (tight)</span>
               </span>
             ) : (
-              <span className="flex items-center gap-1 text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/30">
-                <Check className="w-3.5 h-3.5" />
+              <span className="flex items-center gap-1 text-emerald-800 dark:text-emerald-300 bg-emerald-500/12 px-2 py-0.5 rounded-md border border-emerald-500/30">
+                <Check className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Module: {sampleScanSafety.moduleWidthMm.toFixed(2)}mm (Scan Safe)</span>
               </span>
             )}
@@ -720,46 +1290,50 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
         </div>
 
         {/* Labels Scroll Preview Area */}
-        <div className="flex-1 overflow-y-auto p-5 bg-[#121014]">
+        <div className="flex-1 overflow-y-auto p-5 bg-slate-900/[0.03] dark:bg-black/20">
           <div className="max-w-4xl mx-auto space-y-4">
-            <div className="flex items-center justify-between text-xs text-slate-400 font-mono">
+            <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300 font-mono">
               <span>
                 Previewing Page {safePreviewPage} of {totalPreviewPages} ({pageBooks.length} label
                 {pageBooks.length === 1 ? '' : 's'} on this sheet)
               </span>
               <div className="flex items-center gap-1">
-                <button
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="icon-xs"
                   disabled={safePreviewPage <= 1}
                   onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
-                  className="p-1 rounded-lg bg-[#242129] border border-white/10 text-white disabled:opacity-30 disabled:cursor-not-allowed hover:bg-[#2B2730] transition-colors cursor-pointer"
+                  aria-label="Previous preview page"
                 >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
+                  <ChevronLeft className="w-4 h-4" strokeWidth={2} />
+                </Button>
                 <span className="px-2">
                   {safePreviewPage} / {totalPreviewPages}
                 </span>
-                <button
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="icon-xs"
                   disabled={safePreviewPage >= totalPreviewPages}
                   onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))}
-                  className="p-1 rounded-lg bg-[#242129] border border-white/10 text-white disabled:opacity-30 disabled:cursor-not-allowed hover:bg-[#2B2730] transition-colors cursor-pointer"
+                  aria-label="Next preview page"
                 >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
+                  <ChevronRight className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
             </div>
 
             {pageBooks.length === 0 ? (
-              <div className="py-12 px-6 rounded-2xl bg-[#0A090D] border border-white/10 text-center space-y-2">
-                <p className="text-sm font-bold text-white">No volumes match this print scope</p>
-                <p className="text-xs text-slate-400">
+              <div className="py-12 px-6 rounded-2xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 text-center space-y-2">
+                <p className="text-sm font-bold text-slate-900 dark:text-white">No volumes match this print scope</p>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
                   Switch to Recent Batch, All Catalog, or broaden your Accession Number range above.
                 </p>
               </div>
             ) : (
               <div
-                className={`grid gap-3.5 p-4 rounded-xl bg-[#0A090D] border border-white/5 shadow-inner ${
+                className={`grid gap-3.5 p-4 rounded-xl bg-slate-200/60 dark:bg-black/35 border border-slate-300/70 dark:border-white/10 shadow-inner ${
                   sizePreset === 'thin'
                     ? 'grid-cols-2 sm:grid-cols-4 md:grid-cols-6'
                     : sizePreset === 'small'
@@ -770,8 +1344,10 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
                 {pageBooks.map((b, idx) => {
                   const isThin =
                     (autoThinSpine && b.pages && b.pages < thinPageThreshold) || sizePreset === 'thin';
-                  const barcode = b.barcode || 'ULM-00001';
-                  const acc = b.accession_no || barcode.replace(/^[A-Z]+-/, '');
+                  const shortCode = getSanitizedShortCode(identity) || 'LIB';
+                  const meta = resolveBookLabelMetadata(b, almaris, shortCode);
+                  const barcode = meta.barcode;
+                  const acc = meta.accessionNo;
 
                   if (isThin) {
                     return (
@@ -781,7 +1357,7 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
                         style={{ width: '100%', minHeight: '130px' }}
                       >
                         <div className="font-bold text-[8px] truncate max-w-full font-mono text-slate-800">
-                          {b.dewey_call_number || '000 ULM'}
+                          {meta.almariDisplayName}
                         </div>
 
                         <div className="my-1.5 flex flex-col items-center justify-center">
@@ -792,12 +1368,21 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
                           </div>
                         </div>
 
-                        <div className="font-mono text-[7.5px] font-bold text-slate-800 pt-1 border-t border-slate-200 w-full truncate">
-                          {barcode}
+                        <div className="w-full space-y-0.5">
+                          {meta.isAssigned && (
+                            <div className="font-mono text-[7px] font-bold text-indigo-900 truncate w-full">
+                              {meta.shelfDisplayFooter}
+                            </div>
+                          )}
+                          <div className="font-mono text-[7.5px] font-bold text-slate-800 pt-0.5 border-t border-slate-200 w-full truncate">
+                            {barcode}
+                          </div>
                         </div>
                       </div>
                     );
                   }
+
+                  const footerLocLabel = meta.shelfDisplayFooter;
 
                   return (
                     <div
@@ -825,8 +1410,8 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
                             {b.author || 'Author Unknown'}
                           </p>
                         )}
-                        <p className="text-[9px] font-mono font-bold text-blue-900">
-                          Call: {b.dewey_call_number || '000 ULM'}
+                        <p className="text-[9px] font-mono font-bold text-blue-900 truncate">
+                          {meta.almariDisplayLine}
                         </p>
                       </div>
 
@@ -839,14 +1424,17 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
                         />
                       </div>
 
-                      <div className="flex items-center justify-between text-[8.5px] font-mono font-bold text-gray-800 pt-0.5 border-t border-gray-200">
-                        <span>ACC: {acc}</span>
-                        <span className="text-[8px] text-gray-500 font-normal">
-                          {sheetLayout === 'thermal_roll'
-                            ? 'Thermal'
-                            : sheetLayout === 'avery_l7651'
-                            ? 'L7651'
-                            : 'A4 L7160'}
+                      <div className="flex items-center justify-between gap-2 text-[8.5px] font-mono font-bold text-gray-800 pt-0.5 border-t border-gray-200">
+                        <span className="shrink-0">ACC: {acc}</span>
+                        <span
+                          className={
+                            meta.isAssigned
+                              ? 'text-[8.5px] text-indigo-950 font-bold truncate max-w-[58%] text-right'
+                              : 'text-[8px] text-slate-400 font-normal truncate max-w-[58%] text-right'
+                          }
+                          title={meta.almariShelfLabelLong}
+                        >
+                          {footerLocLabel}
                         </span>
                       </div>
                     </div>
@@ -858,37 +1446,40 @@ export const BatchLabelPrintModal: React.FC<BatchLabelPrintModalProps> = ({
         </div>
 
         {/* Footer info */}
-        <div className="px-5 py-3 bg-[#1A1A1A] border-t border-white/[0.08] flex items-center justify-between text-xs text-[#B3AABD] shrink-0">
+        <div className="px-5 py-3.5 border-t border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-2.5 text-xs text-slate-600 dark:text-slate-300 shrink-0">
           <span className="font-mono truncate">
             Spec: {currentTemplate.name} • {targetW} × {targetH} mm • {booksToPrint.length} label
             {booksToPrint.length === 1 ? '' : 's'}
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="sm"
               onClick={onClose}
-              className="h-8 px-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
             >
               Close
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               disabled={booksToPrint.length === 0 || isGeneratingPdf}
               onClick={handlePrint}
-              className="h-8 px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.15] disabled:opacity-40 text-white border border-white/15 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5 text-[#FFD147]" />
+              <Printer className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Print</span>
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
+              variant="default"
+              size="sm"
               disabled={booksToPrint.length === 0 || isGeneratingPdf}
               onClick={handleSaveAsPdf}
-              className="h-8 px-4 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] disabled:opacity-40 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-md cursor-pointer"
             >
-              <FileDown className="w-3.5 h-3.5" />
+              <FileDown className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Save as PDF</span>
-            </button>
+            </Button>
           </div>
         </div>
       </div>

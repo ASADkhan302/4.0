@@ -4,6 +4,16 @@ import { LibraryStorage } from './storage';
 import { BarcodeService } from './barcodeService';
 import { UsbBackupService } from './usbBackupService';
 import { isArabicOrUrduScript } from '../utils/urduUtils';
+import { sanitizeSpreadsheetCell } from '../utils/csvWriter';
+import { getLocalTodayIso } from '../utils/circulationRules';
+import { UnlimitedStorageDriver } from './unlimitedStorageDriver';
+
+export interface LibraryDataDownloadResult {
+  format: 'xlsx' | 'csv_fallback';
+  totalBooks: number;
+  filename: string;
+  message: string;
+}
 
 export interface DataFileHashes {
   xlsxHash?: string;
@@ -65,8 +75,11 @@ export class LibraryDataFilesService {
     borrowers: Borrower[],
     transactions: Transaction[]
   ): Promise<ExcelJS.Workbook> {
+    const settings = LibraryStorage.getSettings();
+    const uniName = (settings.university_name || 'Digital Library System').trim();
+    const currencyCode = (settings.currency_code || 'PKR').trim();
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'University of Lakki Marwat LMS';
+    workbook.creator = `${uniName} LMS`;
     workbook.created = new Date();
 
     // ------------------------------------------------------------------------
@@ -86,7 +99,7 @@ export class LibraryDataFilesService {
       { header: 'Place & Publisher', key: 'place_publisher', width: 30 },
       { header: 'Year', key: 'year', width: 12 },
       { header: 'Pages', key: 'pages', width: 12 },
-      { header: 'Price (Rs/Ps)', key: 'price', width: 16 },
+      { header: `Price (${currencyCode})`, key: 'price', width: 16 },
       { header: 'Binding', key: 'binding', width: 16 },
       { header: 'ISBN', key: 'isbn', width: 22 },
       { header: 'Source / Remarks', key: 'remarks', width: 28 },
@@ -121,7 +134,7 @@ export class LibraryDataFilesService {
     for (const b of activeBooks) {
       const placePub = b.place && b.publisher
         ? `${b.place}: ${b.publisher}`
-        : (b.publisher || b.place || 'ULM Press');
+        : (b.publisher || b.place || 'Academic Press');
 
       const status = b.available_quantity <= 0
         ? 'Issued'
@@ -130,25 +143,25 @@ export class LibraryDataFilesService {
         : 'Available';
 
       const row = booksSheet.addRow({
-        record_id: b.id,
-        accession_no: b.accession_no || b.barcode.replace(/^[A-Z]+-/, ''),
-        barcode: b.barcode,
-        author: b.author,
-        title: b.book_name,
-        edition: b.edition || '1st Edition',
-        place_publisher: placePub,
+        record_id: sanitizeSpreadsheetCell(b.id),
+        accession_no: sanitizeSpreadsheetCell(b.accession_no || b.barcode.replace(/^[A-Z]+-/, '')),
+        barcode: sanitizeSpreadsheetCell(b.barcode),
+        author: sanitizeSpreadsheetCell(b.author),
+        title: sanitizeSpreadsheetCell(b.book_name),
+        edition: sanitizeSpreadsheetCell(b.edition || '1st Edition'),
+        place_publisher: sanitizeSpreadsheetCell(placePub),
         year: b.publication_year || 2024,
         pages: b.pages || 350,
         price: b.price || 0,
-        binding: b.binding || 'HB',
-        isbn: b.isbn,
-        remarks: b.source_remarks || b.description || '',
-        date_added: b.date_added || (b.created_at ? b.created_at.split(' ')[0] : '2024-01-01'),
-        language: b.language || 'English',
-        category: b.category,
-        call_number: b.dewey_call_number,
-        shelf: b.shelf,
-        status,
+        binding: sanitizeSpreadsheetCell(b.binding || 'HB'),
+        isbn: sanitizeSpreadsheetCell(b.isbn),
+        remarks: sanitizeSpreadsheetCell(b.source_remarks || b.description || ''),
+        date_added: sanitizeSpreadsheetCell(b.date_added || (b.created_at ? b.created_at.split(' ')[0] : '2024-01-01')),
+        language: sanitizeSpreadsheetCell(b.language || 'English'),
+        category: sanitizeSpreadsheetCell(b.category),
+        call_number: sanitizeSpreadsheetCell(b.dewey_call_number),
+        shelf: sanitizeSpreadsheetCell(b.shelf),
+        status: sanitizeSpreadsheetCell(status),
       });
 
       row.height = 20;
@@ -170,25 +183,27 @@ export class LibraryDataFilesService {
       }
     }
 
-    // Set Data Validation dropdowns for rows 2 to max
-    const maxRow = Math.max(activeBooks.length + 50, 100);
-    for (let r = 2; r <= maxRow; r++) {
-      const row = booksSheet.getRow(r);
-      row.getCell('language').dataValidation = {
-        type: 'list',
-        allowBlank: true,
-        formulae: ['"English,Urdu,Arabic,Pashto,Other"'],
-      };
-      row.getCell('binding').dataValidation = {
-        type: 'list',
-        allowBlank: true,
-        formulae: ['"Hardbound,Paperback,Spiral,Other"'],
-      };
-      row.getCell('status').dataValidation = {
-        type: 'list',
-        allowBlank: true,
-        formulae: ['"Available,Issued,Low Stock"'],
-      };
+    // Set Data Validation dropdowns for rows 2 to max (skip above 10,000 rows to prevent ExcelJS slowdown/memory bloat)
+    if (activeBooks.length <= 10_000) {
+      const maxRow = Math.max(activeBooks.length + 50, 100);
+      for (let r = 2; r <= maxRow; r++) {
+        const row = booksSheet.getRow(r);
+        row.getCell('language').dataValidation = {
+          type: 'list',
+          allowBlank: true,
+          formulae: ['"English,Urdu,Arabic,Pashto,Other"'],
+        };
+        row.getCell('binding').dataValidation = {
+          type: 'list',
+          allowBlank: true,
+          formulae: ['"Hardbound,Paperback,Spiral,Other"'],
+        };
+        row.getCell('status').dataValidation = {
+          type: 'list',
+          allowBlank: true,
+          formulae: ['"Available,Issued,Low Stock"'],
+        };
+      }
     }
 
     // ------------------------------------------------------------------------
@@ -225,17 +240,17 @@ export class LibraryDataFilesService {
 
     for (const m of borrowers.filter(b => b.is_active)) {
       const row = memSheet.addRow({
-        id: m.id,
-        uni_id: m.university_id || m.student_id,
-        role: m.role || 'Student',
-        name: m.name,
-        department: m.department,
-        program: m.program || m.designation || '',
-        phone: m.phone,
-        email: m.email || '',
-        joined: m.joined_date || m.created_at.split(' ')[0],
+        id: sanitizeSpreadsheetCell(m.id),
+        uni_id: sanitizeSpreadsheetCell(m.university_id || m.student_id),
+        role: sanitizeSpreadsheetCell(m.role || 'Student'),
+        name: sanitizeSpreadsheetCell(m.name),
+        department: sanitizeSpreadsheetCell(m.department),
+        program: sanitizeSpreadsheetCell(m.program || m.designation || ''),
+        phone: sanitizeSpreadsheetCell(m.phone),
+        email: sanitizeSpreadsheetCell(m.email || ''),
+        joined: sanitizeSpreadsheetCell(m.joined_date || m.created_at.split(' ')[0]),
         limit: m.borrow_limit || 3,
-        status: m.status || 'active',
+        status: sanitizeSpreadsheetCell(m.status || 'active'),
       });
       row.getCell('uni_id').numFmt = '@';
     }
@@ -273,16 +288,16 @@ export class LibraryDataFilesService {
 
     for (const t of transactions) {
       txSheet.addRow({
-        id: t.id,
-        barcode: t.barcode || '',
-        title: t.book_name || '',
-        member_id: t.student_id || '',
-        member_name: t.borrower_name || '',
-        action: t.action,
-        issue_date: t.issue_date,
-        due_date: t.due_date,
-        return_date: t.return_date || 'N/A',
-        status: t.status,
+        id: sanitizeSpreadsheetCell(t.id),
+        barcode: sanitizeSpreadsheetCell(t.barcode || ''),
+        title: sanitizeSpreadsheetCell(t.book_name || ''),
+        member_id: sanitizeSpreadsheetCell(t.student_id || ''),
+        member_name: sanitizeSpreadsheetCell(t.borrower_name || ''),
+        action: sanitizeSpreadsheetCell(t.action),
+        issue_date: sanitizeSpreadsheetCell(t.issue_date),
+        due_date: sanitizeSpreadsheetCell(t.due_date),
+        return_date: sanitizeSpreadsheetCell(t.return_date || 'N/A'),
+        status: sanitizeSpreadsheetCell(t.status),
       });
     }
 
@@ -291,7 +306,7 @@ export class LibraryDataFilesService {
     // ------------------------------------------------------------------------
     const aboutSheet = workbook.addWorksheet('About');
     aboutSheet.columns = [{ width: 85 }];
-    aboutSheet.addRow(['UNIVERSITY OF LAKKI MARWAT - CENTRAL LIBRARY']).font = { bold: true, size: 14, color: { argb: 'FF541A72' } };
+    aboutSheet.addRow([`${uniName.toUpperCase()} - CENTRAL LIBRARY`]).font = { bold: true, size: 14, color: { argb: 'FF541A72' } };
     aboutSheet.addRow(['LIBRARY DATA REPOSITORY SPECIFICATION & TWO-WAY SYNC RULES']).font = { bold: true, size: 11 };
     aboutSheet.addRow([]);
     aboutSheet.addRow(['1. The SQLite Database remains the engine and ultimate source of truth.']);
@@ -308,6 +323,7 @@ export class LibraryDataFilesService {
    * Generates sanitized RFC-4180 CSV with UTF-8 BOM and formula injection neutralization
    */
   static generateBooksCsv(books: Book[]): string {
+    const currencyCode = (LibraryStorage.getSettings().currency_code || 'PKR').trim();
     const headers = [
       'Record ID',
       'Accession No',
@@ -318,7 +334,7 @@ export class LibraryDataFilesService {
       'Place & Publisher',
       'Year',
       'Pages',
-      'Price (Rs/Ps)',
+      `Price (${currencyCode})`,
       'Binding',
       'ISBN',
       'Source / Remarks',
@@ -335,7 +351,7 @@ export class LibraryDataFilesService {
     for (const b of books.filter(b => b.is_active)) {
       const placePub = b.place && b.publisher
         ? `${b.place}: ${b.publisher}`
-        : (b.publisher || b.place || 'ULM Press');
+        : (b.publisher || b.place || 'Academic Press');
 
       const status = b.available_quantity <= 0
         ? 'Issued'
@@ -546,10 +562,153 @@ export class LibraryDataFilesService {
   }
 
   /**
-   * Triggers download of LibraryData.xlsx
+   * Streams the complete Books & Copies catalog directly from UnlimitedStorageDriver
+   * in 5,000-row chunks into an RFC-4180 UTF-8 BOM CSV Blob (supports 300k–1M+ books in low RAM).
    */
-  static async downloadLibraryDataXlsx(): Promise<void> {
-    const books = LibraryStorage.getBooks();
+  static async exportBooksCatalogCsvStreamed(
+    onProgress?: (exported: number, total: number) => void
+  ): Promise<{ exportedCount: number; filename: string }> {
+    const todayStr = getLocalTodayIso();
+    const filename = `ULM_Books_Catalog_${todayStr}.csv`;
+    const headers = [
+      'Barcode',
+      'AccessionNo',
+      'ISBN',
+      'BookTitle',
+      'Author',
+      'Category',
+      'Language',
+      'TitleRoman',
+      'AuthorRoman',
+      'Publisher',
+      'TotalCopies',
+      'AvailableCopies',
+      'IssuedCopies',
+      'Shelf',
+      'Row',
+      'CallNumber',
+      'DateAdded',
+    ];
+
+    const escapeCsvCell = (val: unknown): string => {
+      let text = String(val ?? '').replace(/\r?\n/g, ' ').replace(/"/g, '""');
+      if (/^[=+\-@]/.test(text)) {
+        text = `'${text}`;
+      }
+      return `"${text}"`;
+    };
+
+    const formatBookRow = (b: Book): string => {
+      const totalCopies = Number(b.total_quantity ?? 1) || 1;
+      const availCopies = Number(b.available_quantity ?? totalCopies);
+      const issuedCopies = Math.max(0, totalCopies - availCopies);
+      const fields = [
+        b.barcode || '',
+        b.accession_no || '',
+        b.isbn || '',
+        b.book_name || '',
+        b.author || '',
+        b.category || '',
+        b.language || 'English',
+        b.title_roman || '',
+        b.author_roman || '',
+        b.publisher || '',
+        totalCopies,
+        availCopies,
+        issuedCopies,
+        b.shelf || '',
+        b.row || '',
+        b.dewey_call_number || '',
+        b.date_added || (b.created_at ? String(b.created_at).split(' ')[0] : todayStr),
+      ];
+      return fields.map(escapeCsvCell).join(',');
+    };
+
+    const stats = await UnlimitedStorageDriver.refreshStats().catch(() =>
+      UnlimitedStorageDriver.getStats().catch(() => null)
+    );
+    const estimatedTotal = stats?.totalBooks || 0;
+
+    const csvChunks: BlobPart[] = ['\uFEFF' + headers.join(',') + '\r\n'];
+    let exportedCount = 0;
+
+    await UnlimitedStorageDriver.iterateTableInChunks<Book>('books', 5000, async (chunk) => {
+      const lines: string[] = [];
+      for (let i = 0; i < chunk.length; i++) {
+        const b = chunk[i];
+        if (!b || b.is_active === false) continue;
+        lines.push(formatBookRow(b));
+        exportedCount++;
+      }
+      if (lines.length > 0) {
+        csvChunks.push(lines.join('\r\n') + '\r\n');
+      }
+      onProgress?.(exportedCount, Math.max(estimatedTotal, exportedCount));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Fallback to legacy in-memory catalog if UnlimitedStorageDriver had 0 rows
+    if (exportedCount === 0) {
+      const legacyBooks = LibraryStorage.getBooks().filter((b) => b.is_active !== false);
+      if (legacyBooks.length > 0) {
+        const lines = legacyBooks.map(formatBookRow);
+        exportedCount = legacyBooks.length;
+        csvChunks.push(lines.join('\r\n') + '\r\n');
+        onProgress?.(exportedCount, exportedCount);
+      }
+    }
+
+    const blob = new Blob(csvChunks, { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+    return { exportedCount, filename };
+  }
+
+  /**
+   * Triggers download of LibraryData.xlsx (or automatic lossless Books CSV when > 100,000 books
+   * because browser ExcelJS cannot safely serialize > 100k styled XLSX rows without exhausting RAM).
+   */
+  static async downloadLibraryDataXlsx(
+    onProgress?: (exported: number, total: number) => void
+  ): Promise<LibraryDataDownloadResult> {
+    const XLSX_SAFE_ROW_LIMIT = 100_000;
+    let books = LibraryStorage.getBooks();
+    const stats = await UnlimitedStorageDriver.refreshStats().catch(() =>
+      UnlimitedStorageDriver.getStats().catch(() => null)
+    );
+    const totalDbBooks = stats?.totalBooks || 0;
+    const effectiveTotal = Math.max(books.length, totalDbBooks);
+
+    if (effectiveTotal > XLSX_SAFE_ROW_LIMIT) {
+      const csvRes = await this.exportBooksCatalogCsvStreamed(onProgress);
+      return {
+        format: 'csv_fallback',
+        totalBooks: csvRes.exportedCount,
+        filename: csvRes.filename,
+        message: `Catalog has ${csvRes.exportedCount.toLocaleString()} books (exceeds ExcelJS 100,000-row browser limit). Exported full lossless CSV (${csvRes.filename}) instead — use Export Transfer ZIP for complete multi-table backups.`,
+      };
+    }
+
+    if (totalDbBooks > books.length) {
+      const loaded: Book[] = [];
+      await UnlimitedStorageDriver.iterateTableInChunks<Book>('books', 5000, async (chunk) => {
+        for (let i = 0; i < chunk.length; i++) {
+          loaded.push(chunk[i]);
+        }
+        onProgress?.(loaded.length, totalDbBooks);
+      });
+      if (loaded.length > 0) {
+        books = loaded;
+      }
+    }
+
     const borrowers = LibraryStorage.getBorrowers();
     const transactions = LibraryStorage.getTransactions();
 
@@ -559,11 +718,22 @@ export class LibraryDataFilesService {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
 
+    const filename = `LibraryData_${getLocalTodayIso()}.xlsx`;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `LibraryData_${new Date().toISOString().split('T')[0]}.xlsx`;
+    a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+    const activeCount = books.filter((b) => b.is_active !== false).length;
+    return {
+      format: 'xlsx',
+      totalBooks: activeCount,
+      filename,
+      message: `Generated and downloaded ${filename} with ${activeCount.toLocaleString()} books & ${borrowers.length.toLocaleString()} members.`,
+    };
   }
 }

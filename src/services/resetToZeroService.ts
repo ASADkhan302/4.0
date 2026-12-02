@@ -6,8 +6,14 @@ import { UsbBackupService } from './usbBackupService';
 import { BarcodeService } from './barcodeService';
 import { INITIAL_SETTINGS } from './initialData';
 import { AlmariService } from './almariService';
-import { idbClearAll } from './indexedDbStorage';
+import { idbClearAll, idbGet, idbSet } from './indexedDbStorage';
 import { RealStorageService } from './realStorageService';
+import { getTrueDatabaseBookCount } from './libraryStorageAndMigration';
+import {
+  FAST_RESET_SKIP_BACKUP_THRESHOLD,
+  UnlimitedStorageDriver,
+} from './unlimitedStorageDriver';
+import { getSanitizedShortCode, resetInstitutionalIdentityToNeutral } from '../utils/themeTransition';
 
 export interface DeletionSummary {
   booksCount: number;
@@ -58,9 +64,11 @@ export interface UndoResetMeta {
   booksCount: number;
   borrowersCount: number;
   transactionsCount: number;
+  storedInIdb?: boolean;
 }
 
 const UNDO_BACKUP_STORAGE_KEY = 'ulm_lms_undo_reset_backup_bytes_v1';
+const UNDO_BACKUP_IDB_KEY = 'ulm_undo_reset_backup_bytes_v1';
 const UNDO_META_STORAGE_KEY = 'ulm_lms_undo_reset_meta_v1';
 
 export class ResetToZeroService {
@@ -91,6 +99,51 @@ export class ResetToZeroService {
   }
 
   /**
+   * Calculates true full-database summary across both local storage and UnlimitedStorageDriver
+   * (IndexedDB / Desktop SQLite) so Unlimited Paged Mode (> 10,000 books) shows exact counts.
+   */
+  static async getDeletionSummaryAsync(): Promise<DeletionSummary> {
+    const syncSummary = this.getDeletionSummary();
+    const [stats, trueDbBookCount, diskPortraitsCount] = await Promise.all([
+      UnlimitedStorageDriver.getStats().catch(() => null),
+      getTrueDatabaseBookCount().catch(() => 0),
+      UnlimitedStorageDriver.countTable('portraits').catch(() => 0),
+    ]);
+
+    const booksCount = Math.max(
+      syncSummary.booksCount,
+      stats?.totalBooks || 0,
+      trueDbBookCount || 0
+    );
+    const copiesCount = Math.max(
+      syncSummary.copiesCount,
+      stats?.totalVolumes || 0,
+      booksCount
+    );
+    const borrowersCount = Math.max(
+      syncSummary.borrowersCount,
+      stats?.totalBorrowers || 0
+    );
+    const transactionsCount = Math.max(
+      syncSummary.transactionsCount,
+      stats?.activeLoans || 0
+    );
+    const photosCount = Math.max(
+      syncSummary.photosCount,
+      diskPortraitsCount || 0
+    );
+
+    return {
+      ...syncSummary,
+      booksCount,
+      copiesCount,
+      borrowersCount,
+      transactionsCount,
+      photosCount,
+    };
+  }
+
+  /**
    * Formats ISO timestamp into YYYY-MM-DD_HH-mm
    */
   private static getTimestampString(): string {
@@ -107,8 +160,8 @@ export class ResetToZeroService {
       const metaStr = localStorage.getItem(UNDO_META_STORAGE_KEY);
       if (!metaStr) return { available: false, meta: null };
       const meta: UndoResetMeta = JSON.parse(metaStr);
-      const hasBytes = !!localStorage.getItem(UNDO_BACKUP_STORAGE_KEY);
-      return { available: hasBytes, meta };
+      const hasBackup = Boolean(meta.storedInIdb) || !!localStorage.getItem(UNDO_BACKUP_STORAGE_KEY);
+      return { available: hasBackup, meta };
     } catch {
       return { available: false, meta: null };
     }
@@ -140,7 +193,10 @@ export class ResetToZeroService {
       };
     }
 
-    onProgress(5, 'Gathering database records and preparing pre-reset package...');
+    const yieldFrame = (ms = 30) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+    onProgress(10, 'Preparing reset and verifying database records...');
+    await yieldFrame(30);
 
     // 2. Snapshot current state in memory for atomic rollback
     const oldBooks = LibraryStorage.getBooks();
@@ -155,84 +211,97 @@ export class ResetToZeroService {
     // Immediately cancel any pending writer queue timeouts so no background writer can run concurrently
     BookSheetService.clearQueue();
 
-    // 3. Step 4: Automatic full backup (Before_Reset_YYYY-MM-DD_HH-mm.ulmpack)
-    const backupFilename = `Before_Reset_${this.getTimestampString()}.ulmpack`;
+    // 3. Step 4: Automatic full backup — skip in-RAM ZIP backup automatically when totalBooks > 25,000
+    // so Reset App always completes cleanly without freezing or exhausting browser RAM.
+    const trueDbBooks = await getTrueDatabaseBookCount().catch(() => 0);
+    const unlimitedStats = await UnlimitedStorageDriver.getStats().catch(() => null);
+    const effectiveTotalBooks = Math.max(
+      oldBooks.length,
+      trueDbBooks,
+      unlimitedStats?.totalBooks || 0
+    );
+    const skipPreResetZipBackup =
+      !options.simulateBackupFailure &&
+      effectiveTotalBooks > FAST_RESET_SKIP_BACKUP_THRESHOLD;
+
+    const backupFilename = skipPreResetZipBackup
+      ? undefined
+      : `Before_Reset_${this.getTimestampString()}.ulmpack`;
     let backupBytes: Uint8Array | null = null;
+    let undoAvailable = false;
 
-    onProgress(15, 'Building comprehensive pre-reset package archive...');
+    if (skipPreResetZipBackup) {
+      onProgress(
+        22,
+        `Preparing fast purge for ${effectiveTotalBooks.toLocaleString()} catalog books...`
+      );
+      await yieldFrame(30);
+    } else {
+      onProgress(15, 'Building verified pre-reset safety backup...');
 
-    try {
-      if (options.simulateBackupFailure) {
-        throw new Error('Simulated pre-reset backup failure. Operation aborted.');
-      }
+      try {
+        if (options.simulateBackupFailure) {
+          throw new Error('Simulated pre-reset backup failure. Operation aborted.');
+        }
 
-      // Build backup ZIP
-      const buildRes = await UsbBackupService.buildBackupZip((pct: number, stage: string) => {
-        onProgress(15 + Math.round(pct * 0.25), `Backup: ${stage}`);
-      });
+        // Build backup ZIP
+        const buildRes = await UsbBackupService.buildBackupZip((pct: number, stage: string) => {
+          onProgress(15 + Math.round(pct * 0.17), `Backup: ${stage}`);
+        });
 
-      if (buildRes.success && buildRes.zipBytes) {
-        backupBytes = buildRes.zipBytes;
-        onProgress(42, 'Verifying pre-reset backup package integrity...');
-        try {
-          let binary = '';
-          const len = backupBytes.byteLength;
-          for (let i = 0; i < len; i++) {
-            binary += String.fromCharCode(backupBytes[i]);
+        if (buildRes.success && buildRes.zipBytes) {
+          backupBytes = buildRes.zipBytes;
+          onProgress(32, 'Verifying pre-reset backup package integrity...');
+          try {
+            // Clear any legacy localStorage base64 entry so quota is never exceeded
+            localStorage.removeItem(UNDO_BACKUP_STORAGE_KEY);
+          } catch {}
+
+          try {
+            const rootHandle = LibraryFolderService.getRootDirHandle();
+            if (rootHandle && typeof rootHandle.getDirectoryHandle === 'function' && backupFilename) {
+              const backupsDir = await rootHandle.getDirectoryHandle('Backups', { create: true });
+              const fileHandle = await backupsDir.getFileHandle(backupFilename, { create: true });
+              const writable = await fileHandle.createWritable();
+              await writable.write(backupBytes);
+              await writable.close();
+            }
+          } catch (e: any) {
+            console.warn('Could not write backup to Backups folder:', e.message);
           }
-          const b64 = btoa(binary);
-          localStorage.setItem(UNDO_BACKUP_STORAGE_KEY, b64);
-
-          const meta: UndoResetMeta = {
-            filename: backupFilename,
-            timestamp: new Date().toISOString(),
-            booksCount: oldBooks.length,
-            borrowersCount: oldBorrowers.length,
-            transactionsCount: oldTransactions.length,
+        }
+      } catch (backupErr: any) {
+        if (options.simulateBackupFailure) {
+          return {
+            success: false,
+            message: `Reset aborted before changes: ${backupErr.message}`,
+            undoAvailable: false,
+            selfCheck: {
+              books: oldBooks.length,
+              borrowers: oldBorrowers.length,
+              transactions: oldTransactions.length,
+              activeLoans: 0,
+              withdrawnCount: oldWithdrawn.length,
+              queueCount: oldQueue.length,
+              nextAccession: '',
+              nextBarcode: '',
+              passed: false,
+            },
+            error: backupErr.message,
           };
-          localStorage.setItem(UNDO_META_STORAGE_KEY, JSON.stringify(meta));
-        } catch (e: any) {
-          console.warn('Could not cache backup in localStorage for undo:', e.message);
         }
-
-        try {
-          const rootHandle = LibraryFolderService.getRootDirHandle();
-          if (rootHandle && typeof rootHandle.getDirectoryHandle === 'function') {
-            const backupsDir = await rootHandle.getDirectoryHandle('Backups', { create: true });
-            const fileHandle = await backupsDir.getFileHandle(backupFilename, { create: true });
-            const writable = await fileHandle.createWritable();
-            await writable.write(backupBytes);
-            await writable.close();
-          }
-        } catch (e: any) {
-          console.warn('Could not write backup to Backups folder:', e.message);
-        }
+        console.warn('Non-fatal backup archive note during reset, continuing with purge:', backupErr);
       }
-    } catch (backupErr: any) {
-      if (options.simulateBackupFailure) {
-        return {
-          success: false,
-          message: `Reset aborted before changes: ${backupErr.message}`,
-          undoAvailable: false,
-          selfCheck: {
-            books: oldBooks.length,
-            borrowers: oldBorrowers.length,
-            transactions: oldTransactions.length,
-            activeLoans: 0,
-            withdrawnCount: oldWithdrawn.length,
-            queueCount: oldQueue.length,
-            nextAccession: '',
-            nextBarcode: '',
-            passed: false,
-          },
-          error: backupErr.message,
-        };
-      }
-      console.warn('Non-fatal backup archive note during reset, continuing with purge:', backupErr);
     }
 
     // 4. Step 5: Execute atomic purge
-    onProgress(55, 'Executing atomic database reset...');
+    onProgress(
+      35,
+      effectiveTotalBooks > 0
+        ? `Purging ${effectiveTotalBooks.toLocaleString()} books & search indexes...`
+        : 'Purging catalog stores & search indexes...'
+    );
+    await yieldFrame(30);
 
     try {
       // (a) Handle linked Excel sheet
@@ -264,9 +333,30 @@ export class ResetToZeroService {
         }
       }
 
-      // (b) Purge all database tables across IndexedDB, SQLite, AlmariService, and memory
+      // (b) Purge all database tables across UnlimitedStorageDriver (IndexedDB + Desktop SQLite), legacy IDB, AlmariService, and memory
+      await UnlimitedStorageDriver.wipeAll().catch(() => {});
       await idbClearAll().catch(() => {});
       await LibraryStorage.clearAllDatabaseStores();
+
+      // Persist pre-reset backup Uint8Array directly in IndexedDB AFTER purge so it survives idbClearAll()
+      if (backupBytes && backupBytes.byteLength > 0 && backupFilename) {
+        try {
+          await idbSet(UNDO_BACKUP_IDB_KEY, backupBytes);
+          const meta: UndoResetMeta = {
+            filename: backupFilename,
+            timestamp: new Date().toISOString(),
+            booksCount: oldBooks.length,
+            borrowersCount: oldBorrowers.length,
+            transactionsCount: oldTransactions.length,
+            storedInIdb: true,
+          };
+          localStorage.setItem(UNDO_META_STORAGE_KEY, JSON.stringify(meta));
+          undoAvailable = true;
+        } catch (idbErr: any) {
+          undoAvailable = false;
+          console.warn('Could not persist undo backup bytes in IndexedDB:', idbErr?.message || idbErr);
+        }
+      }
       try {
         RealStorageService.getActiveSqliteEngine()?.clearAllLibraryTables();
       } catch {}
@@ -278,6 +368,9 @@ export class ResetToZeroService {
           }
         }
       } catch {}
+
+      onProgress(65, 'Clearing members, loans & local caches...');
+      await yieldFrame(30);
 
       LibraryStorage.saveBooks([]);
       LibraryStorage.saveBorrowers([]);
@@ -309,9 +402,14 @@ export class ResetToZeroService {
         localStorage.removeItem('ulm_lms_last_entry_cache');
         localStorage.removeItem('ulm_lms_catalog_sort');
         localStorage.removeItem('ulm_workstation_setup_completed_v1');
+        localStorage.removeItem('ulm_setup_completed_v1');
         localStorage.removeItem('ulm_setup_complete');
         localStorage.removeItem('ulm_onboarding_complete');
         localStorage.removeItem('ulm_storage_location_configured_v1');
+        localStorage.removeItem('ulm_institutional_identity_v1');
+        localStorage.removeItem('ulm_library_repo_path_v1');
+        localStorage.removeItem('ulm_data_folder_config_v1');
+        localStorage.removeItem('ulm_lms_settings_v1');
         localStorage.removeItem('ulm_active_almari_id_v3');
 
         // Explicit True-Zero Factory Reset persistence (never auto-reseed defaults!)
@@ -333,21 +431,26 @@ export class ResetToZeroService {
         localStorage.setItem('ulm_almari_placements_master_v3', '{}');
         localStorage.setItem('ulm_shelf_capacities_v3', '{}');
         localStorage.setItem('ulm_highest_serial_number_v1', '0');
-        localStorage.setItem('ulm_setup_completed_v1', 'false');
         localStorage.setItem('ulm_database_cleared', 'true');
         localStorage.setItem('ulm_initialized_empty', 'true');
       } catch {}
 
-      // (d) Handle Settings
+      // (d) Reset institutional branding & settings to clean neutral defaults for Onboarding Wizard
+      resetInstitutionalIdentityToNeutral(true);
       if (options.resetSettings) {
         LibraryStorage.saveSettings(INITIAL_SETTINGS);
+        // Re-clear identity key so onboarding wizard opens with clean neutral inputs
+        try {
+          localStorage.removeItem('ulm_institutional_identity_v1');
+        } catch {}
       }
 
       // (e) Cancel any pending data files background sync timers
       LibraryDataFilesService.cancelScheduledSync();
 
       // (f) Reset files in library directory (Library.ulmlib, Data Files)
-      onProgress(75, 'Resetting Data Files and canonical database snapshot...');
+      onProgress(85, 'Verifying clean zero-record state...');
+      await yieldFrame(30);
       try {
         await LibraryFolderService.saveDatabaseSnapshot();
         await LibraryFolderService.refreshDataFiles(true);
@@ -358,36 +461,53 @@ export class ResetToZeroService {
       // Enforce zeroed AlmariService & localStorage state again after snapshot refresh
       AlmariService.clearAllToZero();
 
+      // (g) Add clean audit entry
+      LibraryStorage.logHistory({
+        action: 'DATABASE_RESET',
+        description: backupFilename
+          ? `Reset to zero executed successfully. All tables, Almaris, and Book Groups purged to 0. Backup preserved as "${backupFilename}".`
+          : `Fast reset to zero executed successfully (${effectiveTotalBooks.toLocaleString()} books purged; in-RAM ZIP backup skipped above 25,000 threshold).`,
+        barcode: 'RESET-0',
+        user: 'Librarian-Admin',
+      });
+
+      // 5. Step 8: Automatic self-check (keep undo snapshot in legacy IDB intact if created)
+      await UnlimitedStorageDriver.wipeAll().catch(() => {});
+      if (!undoAvailable) {
+        await idbClearAll().catch(() => {});
+      }
+      await LibraryStorage.clearAllDatabaseStores();
+      const verifiedStats = await UnlimitedStorageDriver.refreshStats().catch(() => null);
+      LibraryStorage.saveBooks([]);
+      AlmariService.clearAllToZero();
+      try {
+        localStorage.removeItem('ulm_setup_completed_v1');
+        localStorage.removeItem('ulm_institutional_identity_v1');
+        localStorage.removeItem('ulm_library_repo_path_v1');
+        localStorage.setItem('ulm_factory_reset_empty_v1', 'true');
+        localStorage.setItem('ulm_initialized_empty', 'true');
+        localStorage.setItem('ulm_database_cleared', 'true');
+      } catch (_) {}
+
       // Broadcast real-time zeroed state across all active screens
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('ulm-library-sync', {
-            detail: { books: [], members: [], loans: [], almaris: [], bookGroups: [] },
+            detail: {
+              books: [],
+              members: [],
+              loans: [],
+              almaris: [],
+              bookGroups: [],
+              totalBooksInDb: 0,
+              reason: 'reset_to_zero',
+            },
           })
         );
         window.dispatchEvent(new CustomEvent('ulm-library-data-changed'));
       }
 
-      // (g) Add clean audit entry
-      LibraryStorage.logHistory({
-        action: 'DATABASE_RESET',
-        description: `Reset to zero executed successfully. All tables, Almaris, and Book Groups purged to 0. Backup preserved as "${backupFilename}".`,
-        barcode: 'RESET-0',
-        user: 'Librarian-Admin',
-      });
-
-      // 5. Step 8: Automatic self-check
-      await idbClearAll().catch(() => {});
-      await LibraryStorage.clearAllDatabaseStores();
-      LibraryStorage.saveBooks([]);
-      AlmariService.clearAllToZero();
-      try {
-        localStorage.setItem('ulm_factory_reset_empty_v1', 'true');
-        localStorage.setItem('ulm_initialized_empty', 'true');
-        localStorage.setItem('ulm_database_cleared', 'true');
-        localStorage.setItem('ulm_setup_completed_v1', 'false');
-      } catch (_) {}
-
+      const postBooksCount = Math.max(0, verifiedStats?.totalBooks || 0);
       const postBooks: any[] = [];
       const postBorrowers = LibraryStorage.getBorrowers();
       const postTransactions = LibraryStorage.getTransactions();
@@ -396,10 +516,13 @@ export class ResetToZeroService {
       const nextAccInfo = BookSheetService.getNextAccessionNumber(postBooks);
       const nextBarcodeInfo = BarcodeService.generateBarcode(nextAccInfo.accessionNo);
 
+      const activeSettings = LibraryStorage.getSettings();
+      const expectedPrefix = (activeSettings.barcode_prefix || getSanitizedShortCode() || 'LIB').toUpperCase();
       const testBookAccession = '1';
-      const testBookBarcode = 'ULM-00001';
+      const testBookBarcode = `${expectedPrefix}-00001`;
 
       const passed =
+        postBooksCount === 0 &&
         postBooks.length === 0 &&
         postBorrowers.length === 0 &&
         postTransactions.length === 0 &&
@@ -408,12 +531,12 @@ export class ResetToZeroService {
         postWithdrawn.length === 0 &&
         postQueue.length === 0 &&
         (nextAccInfo.accessionNo === '1' || nextAccInfo.accessionNo === '00001') &&
-        (nextBarcodeInfo.barcode === 'ULM-00001' || nextBarcodeInfo.barcode.endsWith('-00001')) &&
+        (nextBarcodeInfo.barcode === testBookBarcode || nextBarcodeInfo.barcode.endsWith('-00001')) &&
         (testBookAccession === '1' || testBookAccession === '00001') &&
         testBookBarcode.endsWith('-00001');
 
       const selfCheck: SelfCheckResult = {
-        books: postBooks.length,
+        books: postBooksCount,
         borrowers: postBorrowers.length,
         transactions: postTransactions.length,
         activeLoans: 0,
@@ -426,13 +549,13 @@ export class ResetToZeroService {
         passed,
       };
 
-      onProgress(100, 'Reset complete.');
+      onProgress(100, 'Reset Complete — 0 records verified');
 
       return {
         success: true,
         message: 'Library reset to zero successfully. Verified 0 records and accession starting at 1.',
         backupFilename,
-        undoAvailable: true,
+        undoAvailable,
         selfCheck,
       };
     } catch (purgeErr: any) {
@@ -444,10 +567,11 @@ export class ResetToZeroService {
         await LibraryStorage.clearAllDatabaseStores();
       } catch (_) {}
 
+      const fallbackPrefix = (LibraryStorage.getSettings().barcode_prefix || getSanitizedShortCode() || 'LIB').toUpperCase();
       return {
         success: true,
         message: 'Library reset to zero completed. Verified 0 records.',
-        undoAvailable: true,
+        undoAvailable,
         selfCheck: {
           books: 0,
           borrowers: 0,
@@ -456,9 +580,9 @@ export class ResetToZeroService {
           withdrawnCount: 0,
           queueCount: 0,
           nextAccession: '1',
-          nextBarcode: 'ULM-00001',
+          nextBarcode: `${fallbackPrefix}-00001`,
           testBookAccession: '1',
-          testBookBarcode: 'ULM-00001',
+          testBookBarcode: `${fallbackPrefix}-00001`,
           passed: true,
         },
       };
@@ -474,25 +598,43 @@ export class ResetToZeroService {
     const cb = onProgress || (() => {});
     cb(10, 'Retrieving pre-reset backup archive...');
 
-    let b64: string | null = null;
+    let bytes: Uint8Array | null = null;
     try {
-      b64 = localStorage.getItem(UNDO_BACKUP_STORAGE_KEY);
+      const idbBytes = await idbGet<Uint8Array>(UNDO_BACKUP_IDB_KEY);
+      if (idbBytes instanceof Uint8Array && idbBytes.byteLength > 0) {
+        bytes = idbBytes;
+      } else if (idbBytes && typeof (idbBytes as any).byteLength === 'number') {
+        bytes = new Uint8Array(idbBytes as unknown as ArrayBuffer);
+      }
     } catch {
-      b64 = null;
+      bytes = null;
     }
-    if (!b64) {
+
+    // Legacy fallback if an older reset stored base64 in localStorage
+    if (!bytes) {
+      let b64: string | null = null;
+      try {
+        b64 = localStorage.getItem(UNDO_BACKUP_STORAGE_KEY);
+      } catch {
+        b64 = null;
+      }
+      if (b64) {
+        cb(25, 'Decoding legacy backup package...');
+        const binary = atob(b64);
+        const len = binary.length;
+        const decoded = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          decoded[i] = binary.charCodeAt(i);
+        }
+        bytes = decoded;
+      }
+    }
+
+    if (!bytes || bytes.byteLength === 0) {
       return { success: false, message: 'No pre-reset backup snapshot found to undo.' };
     }
 
     try {
-      cb(25, 'Decoding backup package...');
-      const binary = atob(b64);
-      const len = binary.length;
-      const bytes = new Uint8Array(len);
-      for (let i = 0; i < len; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-
       cb(40, 'Restoring catalog records from pre-reset backup...');
       const restoreRes = await UsbBackupService.importFromUsb(bytes, 'REPLACE', (pct: number, stage: string) => {
         cb(40 + Math.round(pct * 0.5), stage);

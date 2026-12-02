@@ -1,16 +1,24 @@
 import { jsPDF } from 'jspdf';
-import type { Book } from '../types/library';
+import type { Almari, Book } from '../types/library';
 import { encodeCode128B } from '../utils/code128';
+import { getAllKnownAlmaris, resolveBookLabelMetadata } from '../utils/labelMetadata';
 import { saveBinaryExport } from './desktopBridge';
 import type { CardPdfLayout, LabelSheetLayout, LabelSizePreset } from './pdfGeneratorService';
 import { LABEL_SIZES, SHEET_TEMPLATES } from './pdfGeneratorService';
-import { ULM_OFFICIAL_CREST_SRC } from '../constants/ulmOfficialAssets';
-import { getInstitutionalIdentity, type InstitutionalIdentity } from '../utils/themeTransition';
+import {
+  getActiveUniversityLogo,
+  getInstitutionalIdentity,
+  getSanitizedShortCode,
+  type InstitutionalIdentity,
+} from '../utils/themeTransition';
+import { LibraryStorage } from './storage';
+import { DEFAULT_UNIVERSAL_CONFIG } from './initialData';
+import { formatIdCardTerm, formatLibraryCurrency, formatLocalDateTimeDisplay } from '../utils/circulationRules';
 import { resolveCardRoleBadge, type CardMemberData } from '../components/library/UlmSmartIdCard';
 import { resolveMemberCardStanding } from '../utils/memberStanding';
 import { notifyGlassToast } from '../components/ui/LiquidGlassToast';
 
-function escapeHtml(value: string | number | null | undefined): string {
+export function escapeHtml(value: string | number | null | undefined): string {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -206,7 +214,7 @@ export async function openPrintablePdfDocument(
     const blobUrl = URL.createObjectURL(blob);
     let opened: Window | null = null;
     try {
-      opened = window.open(blobUrl, '_blank');
+      opened = window.open(blobUrl, '_blank', 'noopener,noreferrer');
     } catch {
       opened = null;
     }
@@ -376,28 +384,98 @@ export async function printIsolatedHtml(
   });
 }
 
+export interface SavePdfResult {
+  ok: boolean;
+  filename: string;
+  blobUrl?: string;
+}
+
+/**
+ * Persists a generated jsPDF document cleanly and returns download metadata:
+ * - In Windows Desktop `.exe` (`window.desktopAPI.saveBinaryFile`), opens native Windows Save dialog.
+ * - In Browser, triggers a clean off-screen `<a download={filename}>` download from a fresh PDF Blob
+ *   (no `display: none` or `rel="noopener noreferrer"` that can suppress `blob:` downloads in Chromium).
+ */
+export async function saveJsPdfDocumentDetailed(
+  doc: jsPDF,
+  filename: string,
+  options: { keepBlobUrl?: boolean } = {}
+): Promise<SavePdfResult> {
+  const safeName = filename.toLowerCase().endsWith('.pdf') ? filename : `${filename}.pdf`;
+
+  // Priority 1: Windows Desktop .exe native file save dialog
+  if (typeof window !== 'undefined') {
+    const bridge = (window as any).desktopAPI || (window as any).electronAPI;
+    if (bridge && typeof bridge.saveBinaryFile === 'function') {
+      try {
+        const dataUri = doc.output('datauristring');
+        const base64 = dataUri.includes(',') ? dataUri.split(',')[1] : dataUri;
+        const saved = await saveBinaryExport(safeName, base64);
+        if (saved) return { ok: true, filename: safeName };
+      } catch {
+        // Fall through to browser Blob download
+      }
+    }
+  }
+
+  // Priority 2: Fresh PDF ArrayBuffer -> Blob -> off-screen DOM anchor download
+  if (typeof document !== 'undefined' && typeof URL !== 'undefined') {
+    try {
+      const arrayBuffer = doc.output('arraybuffer');
+      const freshBlob = new Blob([arrayBuffer], { type: 'application/pdf' });
+      const blobUrl = URL.createObjectURL(freshBlob);
+
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = safeName;
+      link.style.position = 'fixed';
+      link.style.left = '-9999px';
+      link.style.top = '0';
+      link.style.opacity = '0';
+      link.style.pointerEvents = 'none';
+      document.body.appendChild(link);
+      link.click();
+
+      setTimeout(() => {
+        try {
+          link.remove();
+        } catch {
+          // ignore cleanup error
+        }
+      }, 300);
+
+      if (!options.keepBlobUrl) {
+        setTimeout(() => {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            // ignore revoke error
+          }
+        }, 30_000);
+      }
+
+      return { ok: true, filename: safeName, blobUrl };
+    } catch {
+      // Fall through to jsPDF default save
+    }
+  }
+
+  try {
+    doc.save(safeName);
+    return { ok: true, filename: safeName };
+  } catch {
+    return { ok: false, filename: safeName };
+  }
+}
+
 /**
  * Persists a generated jsPDF document cleanly:
  * - In Windows Desktop `.exe` (`window.desktopAPI.saveBinaryFile`), opens native Windows Save dialog.
  * - In Browser, triggers a reliable Blob `<a download={filename}>` download.
  */
 export async function saveJsPdfDocument(doc: jsPDF, filename: string): Promise<boolean> {
-  const safeName = filename.toLowerCase().endsWith('.pdf') ? filename : `${filename}.pdf`;
-  try {
-    const dataUri = doc.output('datauristring');
-    const base64 = dataUri.includes(',') ? dataUri.split(',')[1] : dataUri;
-    const saved = await saveBinaryExport(safeName, base64);
-    if (saved) return true;
-  } catch {
-    // Fall back to direct jsPDF save
-  }
-
-  try {
-    doc.save(safeName);
-    return true;
-  } catch {
-    return false;
-  }
+  const res = await saveJsPdfDocumentDetailed(doc, filename);
+  return res.ok;
 }
 
 /**
@@ -433,7 +511,8 @@ export function buildCode128SvgMarkup(
   widthMm: number,
   heightMm: number
 ): string {
-  const encoded = encodeCode128B(barcodeText || 'ULM-00001');
+  const fallbackCode = getSanitizedShortCode() || 'LIB';
+  const encoded = encodeCode128B(barcodeText || `${fallbackCode}-00001`);
   const quietZone = 10;
   const totalModules = encoded.totalModules + quietZone * 2;
   let cursor = quietZone;
@@ -473,6 +552,7 @@ export function buildBarcodeLabelsPrintHtml(
     autoThinSpineThreshold?: number;
     universityName?: string;
     libraryName?: string;
+    almaris?: Almari[];
   }
 ): { html: string; pageCss: string } {
   const sizeSpec = LABEL_SIZES[options.sizePreset] || LABEL_SIZES.standard;
@@ -494,29 +574,36 @@ export function buildBarcodeLabelsPrintHtml(
       ? 21.2
       : sizeSpec.heightMm;
 
-  const univ = (options.universityName || 'UNIVERSITY OF LAKKI MARWAT').toUpperCase();
-  const lib = (options.libraryName || 'CENTRAL CAMPUS LIBRARY').toUpperCase();
+  const identity = getInstitutionalIdentity();
+  const shortCode = getSanitizedShortCode(identity) || 'LIB';
+  const univ = (options.universityName || identity.universityName || 'DIGITAL LIBRARY SYSTEM').toUpperCase();
+  const lib = (options.libraryName || identity.libraryDepartmentName || 'CENTRAL CAMPUS LIBRARY').toUpperCase();
   const borderRule = options.showCutLines ? '0.25mm dashed #9ca3af' : 'none';
+  const resolvedAlmaris = getAllKnownAlmaris(options.almaris);
 
   const renderLabelCard = (b: Book): string => {
-    const barcode = b.barcode || b.accession_no || 'ULM-00001';
-    const acc = b.accession_no || barcode.replace(/^[A-Z]+-/, '');
-    const callNo = b.dewey_call_number || '000 ULM';
+    const meta = resolveBookLabelMetadata(b, resolvedAlmaris, shortCode);
+    const barcode = meta.barcode;
+    const acc = meta.accessionNo;
+    const almariDisplayName = meta.almariDisplayName;
+    const almariDisplayLine = meta.almariDisplayLine;
+    const shelfDisplayFooter = meta.shelfDisplayFooter;
     const isThin =
       options.sizePreset === 'thin' ||
       Boolean(options.autoThinSpineThreshold && b.pages && b.pages < options.autoThinSpineThreshold);
 
     if (isThin) {
-      const svg = buildCode128SvgMarkup(barcode, Math.max(24, targetH - 12), Math.max(7, targetW - 5));
+      const svg = buildCode128SvgMarkup(barcode, Math.max(22, targetH - (meta.isAssigned ? 14 : 12)), Math.max(7, targetW - 5));
       return `<div class="label-cell thin-cell">
-        <div class="call-top">${escapeHtml(callNo)}</div>
+        <div class="call-top">${escapeHtml(almariDisplayName)}</div>
         <div class="rot-wrap">${svg}</div>
+        ${meta.isAssigned ? `<div class="thin-loc">${escapeHtml(shelfDisplayFooter)}</div>` : ''}
         <div class="code-foot">${escapeHtml(barcode)}</div>
       </div>`;
     }
 
     const barcodeW = Math.max(24, targetW - 8);
-    const barcodeH = targetH < 26 ? 7.5 : 10.5;
+    const barcodeH = targetH < 26 ? 7.2 : 9.2;
     const svg = buildCode128SvgMarkup(barcode, barcodeW, barcodeH);
 
     return `<div class="label-cell">
@@ -530,7 +617,12 @@ export function buildBarcodeLabelsPrintHtml(
       }
       <div class="meta">
         <div class="title" dir="auto">${escapeHtml(b.book_name || 'Untitled Volume')}</div>
-        <div class="call">Call: ${escapeHtml(callNo)}</div>
+        ${
+          targetH >= 26
+            ? `<div class="author" dir="auto">${escapeHtml(b.author || 'Author Unknown')}</div>`
+            : ''
+        }
+        <div class="call">${escapeHtml(almariDisplayLine)}</div>
       </div>
       <div class="bc-wrap">
         ${svg}
@@ -538,7 +630,7 @@ export function buildBarcodeLabelsPrintHtml(
       </div>
       <div class="ftr">
         <span>ACC: ${escapeHtml(acc)}</span>
-        <span>${escapeHtml(b.shelf_no ? `S-${b.shelf_no}` : b.shelf || 'ULM')}</span>
+        <span class="almari-loc${meta.isAssigned ? '' : ' unassigned'}">${escapeHtml(shelfDisplayFooter)}</span>
       </div>
     </div>`;
   };
@@ -560,7 +652,7 @@ export function buildBarcodeLabelsPrintHtml(
       .label-cell {
         width: 100%;
         height: 100%;
-        padding: 1.8mm 2.2mm;
+        padding: 1.6mm 2.0mm;
         display: flex;
         flex-direction: column;
         justify-content: space-between;
@@ -568,17 +660,21 @@ export function buildBarcodeLabelsPrintHtml(
         background: #ffffff;
         color: #000000;
       }
-      .hdr { text-align: center; border-bottom: 0.2mm solid #cbd5e1; padding-bottom: 0.8mm; }
-      .univ { font-size: 6.5pt; font-weight: 800; letter-spacing: 0.3px; }
-      .lib { font-size: 5.5pt; font-weight: 600; color: #334155; }
+      .hdr { text-align: center; border-bottom: 0.2mm solid #cbd5e1; padding-bottom: 0.6mm; }
+      .univ { font-size: 6.4pt; font-weight: 800; letter-spacing: 0.3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .lib { font-size: 5.2pt; font-weight: 600; color: #334155; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .meta { text-align: center; }
-      .title { font-size: 7.2pt; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: "Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", "Segoe UI", Tahoma, Arial, sans-serif; }
-      .call { font-size: 6.2pt; font-family: monospace; font-weight: 700; color: #1e3a8a; }
-      .bc-wrap { text-align: center; padding: 0.5mm 0; }
-      .bc-text { font-family: monospace; font-size: 6.5pt; font-weight: 800; letter-spacing: 0.8px; margin-top: 0.5mm; }
-      .ftr { display: flex; justify-content: space-between; border-top: 0.2mm solid #e2e8f0; padding-top: 0.5mm; font-family: monospace; font-size: 5.8pt; font-weight: 700; }
+      .title { font-size: 7pt; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: "Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", "Segoe UI", Tahoma, Arial, sans-serif; }
+      .author { font-size: 5.6pt; font-style: italic; color: #475569; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .call { font-size: 6pt; font-family: monospace; font-weight: 700; color: #1e3a8a; }
+      .bc-wrap { text-align: center; padding: 0.4mm 0; }
+      .bc-text { font-family: monospace; font-size: 6pt; font-weight: 800; letter-spacing: 0.6px; margin-top: 0.35mm; }
+      .ftr { display: flex; justify-content: space-between; align-items: center; gap: 1.2mm; border-top: 0.2mm solid #e2e8f0; padding-top: 0.4mm; font-family: monospace; font-size: 5.6pt; font-weight: 700; }
+      .almari-loc { color: #312e81; font-weight: 800; max-width: 55%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+      .almari-loc.unassigned { color: #94a3b8; font-weight: 500; }
       .thin-cell { align-items: center; text-align: center; }
-      .call-top, .code-foot { font-family: monospace; font-size: 6pt; font-weight: 700; }
+      .call-top, .code-foot { font-family: monospace; font-size: 5.8pt; font-weight: 700; }
+      .thin-loc { font-family: monospace; font-size: 5pt; font-weight: 800; color: #312e81; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
       .rot-wrap { transform: rotate(90deg); margin: auto 0; }
     `;
     const html = books.map((b) => `<div class="thermal-page">${renderLabelCard(b)}</div>`).join('');
@@ -642,17 +738,21 @@ export function buildBarcodeLabelsPrintHtml(
       background: #ffffff;
       color: #000000;
     }
-    .hdr { text-align: center; border-bottom: 0.2mm solid #cbd5e1; padding-bottom: 0.7mm; }
-    .univ { font-size: 6.2pt; font-weight: 800; letter-spacing: 0.3px; }
-    .lib { font-size: 5.2pt; font-weight: 600; color: #334155; }
+    .hdr { text-align: center; border-bottom: 0.2mm solid #cbd5e1; padding-bottom: 0.6mm; }
+    .univ { font-size: 6.1pt; font-weight: 800; letter-spacing: 0.3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .lib { font-size: 5.1pt; font-weight: 600; color: #334155; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .meta { text-align: center; }
-    .title { font-size: ${targetH < 26 ? '6pt' : '7pt'}; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: "Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", "Segoe UI", Tahoma, Arial, sans-serif; }
-    .call { font-size: ${targetH < 26 ? '5.5pt' : '6pt'}; font-family: monospace; font-weight: 700; color: #1e3a8a; }
-    .bc-wrap { text-align: center; padding: 0.4mm 0; }
-    .bc-text { font-family: monospace; font-size: ${targetH < 26 ? '5.5pt' : '6.2pt'}; font-weight: 800; letter-spacing: 0.6px; margin-top: 0.4mm; }
-    .ftr { display: flex; justify-content: space-between; border-top: 0.2mm solid #e2e8f0; padding-top: 0.4mm; font-family: monospace; font-size: 5.4pt; font-weight: 700; }
+    .title { font-size: ${targetH < 26 ? '5.8pt' : '6.8pt'}; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: "Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", "Segoe UI", Tahoma, Arial, sans-serif; }
+    .author { font-size: 5.4pt; font-style: italic; color: #475569; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .call { font-size: ${targetH < 26 ? '5.4pt' : '5.9pt'}; font-family: monospace; font-weight: 700; color: #1e3a8a; }
+    .bc-wrap { text-align: center; padding: 0.35mm 0; }
+    .bc-text { font-family: monospace; font-size: ${targetH < 26 ? '5.3pt' : '5.9pt'}; font-weight: 800; letter-spacing: 0.5px; margin-top: 0.3mm; }
+    .ftr { display: flex; justify-content: space-between; align-items: center; gap: 1mm; border-top: 0.2mm solid #e2e8f0; padding-top: 0.35mm; font-family: monospace; font-size: 5.3pt; font-weight: 700; }
+    .almari-loc { color: #312e81; font-weight: 800; max-width: 55%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+    .almari-loc.unassigned { color: #94a3b8; font-weight: 500; }
     .thin-cell { align-items: center; text-align: center; }
     .call-top, .code-foot { font-family: monospace; font-size: 5.6pt; font-weight: 700; }
+    .thin-loc { font-family: monospace; font-size: 4.8pt; font-weight: 800; color: #312e81; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
     .rot-wrap { transform: rotate(90deg); margin: auto 0; }
   `;
 
@@ -698,13 +798,17 @@ function loadCanvasImage(src?: string | null): Promise<HTMLImageElement | null> 
     if (!src.startsWith('data:') && !src.startsWith('blob:')) {
       img.crossOrigin = 'anonymous';
     }
-    const timer = setTimeout(() => resolve(null), 2500);
+    const timer = setTimeout(() => {
+      imageLoadCache.delete(key);
+      resolve(null);
+    }, 2500);
     img.onload = () => {
       clearTimeout(timer);
       resolve(img);
     };
     img.onerror = () => {
       clearTimeout(timer);
+      imageLoadCache.delete(key);
       resolve(null);
     };
     img.src = src;
@@ -886,14 +990,21 @@ export async function renderCr80SideToDataUrl(
     ...baseIdentity,
     ...(options.identity || {}),
   };
+  const liveSettings = LibraryStorage.getSettings();
+  const shortCode = getSanitizedShortCode(identity);
+  const signatoryTitle =
+    liveSettings.signatory_title || identity.signatoryTitle || 'Chief Librarian';
+  const signatureDataUri =
+    liveSettings.signatory_signature_data_uri || identity.signatory_signature_data_uri;
 
   const roleBadge = resolveCardRoleBadge(card);
   const watermarkAlpha = Math.max(2, Math.min(20, options.watermarkAlpha ?? 6.5));
-  const crestSrc = options.crestSrc || identity.customCrestUrl || ULM_OFFICIAL_CREST_SRC;
+  const crestSrc = options.crestSrc || getActiveUniversityLogo(identity);
 
-  const [crestImg, photoImg] = await Promise.all([
+  const [crestImg, photoImg, sigImg] = await Promise.all([
     loadCanvasImage(crestSrc),
     side === 'front' && card.photoUrl ? loadCanvasImage(card.photoUrl) : Promise.resolve(null),
+    side === 'front' && signatureDataUri ? loadCanvasImage(signatureDataUri) : Promise.resolve(null),
   ]);
 
   // 1. Clip entire card to crisp CR80 rounded rectangle (radius 28px = ~2.37mm)
@@ -1125,7 +1236,8 @@ export async function renderCr80SideToDataUrl(
     const infoW = infoRight - infoX;
 
     // Member ID Pill (top right of info column)
-    const memberIdText = (card.memberId || 'ULM0329984').toUpperCase();
+    const fallbackIdPrefix = getSanitizedShortCode(identity) || 'LIB';
+    const memberIdText = (card.memberId || `${fallbackIdPrefix}000001`).toUpperCase();
     ctx.save();
     ctx.font = '800 20px "JetBrains Mono", "Consolas", "Courier New", monospace';
     const idPillW = Math.max(142, Math.ceil(ctx.measureText(memberIdText).width + 26));
@@ -1290,22 +1402,50 @@ export async function renderCr80SideToDataUrl(
       color: '#334155',
     });
 
-    // Right Issuing Authority Signature Block
-    drawSmartCanvasText(ctx, 'Chief Librarian', infoRight, footerY + 42, 260, {
-      fontSizePx: 21,
+    // Right Issuing Authority Signature Block (safe 36px right margin — zero clipping, larger centered B&W signature)
+    const sigRight = Math.min(infoRight, W - 36);
+    const sigLineW = 248;
+    const sigCenterX = sigRight - sigLineW / 2;
+    const sigLineY = footerY + 58;
+
+    if (sigImg) {
+      const sigMaxW = 240;
+      const sigMaxH = 74;
+      const nw = sigImg.naturalWidth || sigImg.width || sigMaxW;
+      const nh = sigImg.naturalHeight || sigImg.height || sigMaxH;
+      const scale = Math.min(sigMaxW / Math.max(1, nw), sigMaxH / Math.max(1, nh));
+      const sigDrawW = Math.max(1, Math.round(nw * scale));
+      const sigDrawH = Math.max(1, Math.round(nh * scale));
+      const drawX = Math.round(sigCenterX - sigDrawW / 2);
+      const drawY = Math.round(sigLineY - sigDrawH + 6);
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      if ('filter' in ctx) {
+        ctx.filter = 'grayscale(100%) contrast(155%)';
+      }
+      ctx.drawImage(sigImg, drawX, drawY, sigDrawW, sigDrawH);
+      ctx.restore();
+    }
+
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(sigRight - sigLineW, sigLineY, sigLineW, 2);
+
+    drawSmartCanvasText(ctx, signatoryTitle, sigCenterX, footerY + 80, 290, {
+      fontSizePx: 20,
+      autoShrinkMinPx: 14,
       weight: '700',
       italic: true,
       family: '"Cinzel", Georgia, "Times New Roman", serif',
       color: '#3B1054',
-      align: 'right',
+      align: 'center',
     });
-    ctx.fillStyle = '#94A3B8';
-    ctx.fillRect(infoRight - 228, footerY + 54, 228, 2);
-    drawSmartCanvasText(ctx, 'ISSUING AUTHORITY • ULM', infoRight, footerY + 79, 260, {
-      fontSizePx: 14.5,
+    drawSmartCanvasText(ctx, `ISSUING AUTHORITY · ${shortCode}`, sigCenterX, footerY + 100, 290, {
+      fontSizePx: 14,
+      autoShrinkMinPx: 11,
       weight: '800',
-      color: '#475569',
-      align: 'right',
+      color: '#64748B',
+      align: 'center',
     });
   } else {
     // ================= BACK TOP PURPLE HEADER (0..82) =================
@@ -1340,7 +1480,8 @@ export async function renderCr80SideToDataUrl(
     ctx.stroke();
     ctx.restore();
 
-    const memberIdText = (card.memberId || 'ULM0329984').toUpperCase();
+    const fallbackIdPrefix = getSanitizedShortCode(identity) || 'LIB';
+    const memberIdText = (card.memberId || `${fallbackIdPrefix}000001`).toUpperCase();
     drawSmartCanvasText(ctx, 'INSTITUTIONAL LIBRARY MEMBERSHIP TERMS', 64, 49, 680, {
       fontSizePx: 19,
       weight: '900',
@@ -1366,12 +1507,14 @@ export async function renderCr80SideToDataUrl(
     ctx.fillStyle = '#E2E8F0';
     ctx.fillRect(leftX, 136, leftW, 2);
 
-    const rules = [
-      'This card is strictly non-transferable and must be presented at the Circulation Desk for every checkout or return.',
-      'Overdue fine of Rs. 10/- per day per volume applies after the standard borrowing window.',
-      `Loss or damage of this Smart Card must be reported immediately to the ${identity.libraryDepartmentName} administration.`,
-      'Final clearance requires returning all issued library books and settling any outstanding dues.',
-    ];
+    const rawTerms =
+      Array.isArray(liveSettings.id_card_terms) && liveSettings.id_card_terms.length > 0
+        ? liveSettings.id_card_terms
+        : DEFAULT_UNIVERSAL_CONFIG.id_card_terms;
+    const rules = rawTerms
+      .slice(0, 4)
+      .map((line) => formatIdCardTerm(line, liveSettings))
+      .filter(Boolean);
 
     ctx.save();
     ctx.font = '600 17.5px "Plus Jakarta Sans", "Segoe UI", Arial, sans-serif';
@@ -1481,7 +1624,7 @@ export async function renderCr80SideToDataUrl(
     drawFinder(0, grid - 7);
     drawFinder(grid - 7, 0);
 
-    const payload = `ULM|${memberIdText}|${card.name}|${card.rollNo}|${card.validTill}`;
+    const payload = `${shortCode}|${memberIdText}|${card.name}|${card.rollNo}|${card.validTill}`;
     let hash = 2166136261;
     for (let i = 0; i < payload.length; i++) {
       hash ^= payload.charCodeAt(i);
@@ -1578,7 +1721,11 @@ export async function renderCr80SideToDataUrl(
   ctx.stroke();
   ctx.restore();
 
-  return canvas.toDataURL('image/png');
+  try {
+    return canvas.toDataURL('image/png');
+  } catch {
+    return '';
+  }
 }
 
 export interface RenderedCr80CardImages {
@@ -1794,5 +1941,355 @@ export function buildCr80CardsPrintHtml(
   `;
 
   return { html: sheets.join(''), pageCss };
+}
+
+/**
+ * Generates and prints (with automatic sandbox PDF fallback) an official
+ * ULM Central Campus Library Fine Payment / Waiver Receipt.
+ */
+export async function printFineReceipt(params: {
+  receiptNo: string;
+  action: 'PAYMENT' | 'WAIVER';
+  amountPkr: number;
+  borrowerName: string;
+  memberId: string;
+  bookTitle: string;
+  barcode: string;
+  operator: string;
+  dateTime: string;
+  note?: string;
+}): Promise<void> {
+  const identity = getInstitutionalIdentity();
+  const liveSettings = LibraryStorage.getSettings();
+  const shortCode = getSanitizedShortCode(identity);
+  const currencyCode = (liveSettings.currency_code || 'PKR').toUpperCase();
+  const formattedAmount = formatLibraryCurrency(params.amountPkr, liveSettings);
+  const titleText =
+    params.action === 'PAYMENT'
+      ? 'OFFICIAL FINE PAYMENT RECEIPT'
+      : 'OFFICIAL FINE WAIVER SLIP';
+
+  const formattedDateTime = formatLocalDateTimeDisplay(params.dateTime) || params.dateTime;
+
+  const buildPdf = (doc: jsPDF) => {
+    doc.setFillColor(255, 255, 255);
+    doc.rect(0, 0, 210, 297, 'F');
+    doc.setDrawColor(84, 26, 114);
+    doc.setLineWidth(0.7);
+    doc.roundedRect(14, 14, 182, 138, 3, 3);
+
+    doc.setFillColor(84, 26, 114);
+    doc.rect(14, 14, 182, 24, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13);
+    doc.text(identity.universityName.toUpperCase(), 105, 24, { align: 'center' });
+    doc.setFontSize(9.5);
+    doc.text(`${identity.libraryDepartmentName} — ${titleText}`, 105, 32, { align: 'center' });
+
+    doc.setTextColor(17, 24, 39);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.text(`Receipt No: ${params.receiptNo}`, 22, 48);
+    doc.text(`Date & Time: ${formattedDateTime}`, 188, 48, { align: 'right' });
+
+    doc.setDrawColor(203, 213, 225);
+    doc.line(22, 52, 188, 52);
+
+    const amountLabel = `Amount (${currencyCode})`;
+    const rows: [string, string][] = [
+      ['Member Name', params.borrowerName],
+      ['University / Member ID', params.memberId],
+      ['Book Title', params.bookTitle],
+      ['Copy Barcode', params.barcode || 'N/A'],
+      ['Transaction Type', params.action === 'PAYMENT' ? 'Cash Fine Paid' : 'Authorized Fine Waiver'],
+      [amountLabel, formattedAmount],
+      ['Processed By', params.operator],
+    ];
+    if (params.note) {
+      rows.push(['Remarks', params.note]);
+    }
+
+    let y = 62;
+    for (const [label, val] of rows) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(71, 85, 105);
+      doc.text(`${label}:`, 22, y);
+      drawSmartPdfText(doc, val, 78, y, 108, {
+        fontSizePt: 9.5,
+        bold: label === amountLabel,
+        color: label === amountLabel ? '#541a72' : '#0f172a',
+      });
+      y += 9;
+    }
+
+    doc.setDrawColor(148, 163, 184);
+    doc.line(22, 134, 78, 134);
+    doc.line(132, 134, 188, 134);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(71, 85, 105);
+    doc.text('Member Signature', 50, 140, { align: 'center' });
+    doc.text('Circulation Officer Signature & Stamp', 160, 140, { align: 'center' });
+  };
+
+  const html = `
+    <div style="max-width:180mm;margin:10mm auto;border:2px solid #541a72;border-radius:8px;overflow:hidden;background:#ffffff;color:#111827;">
+      <div style="background:#541a72;color:#ffffff;padding:14px 20px;text-align:center;">
+        <div style="font-size:17px;font-weight:800;letter-spacing:0.6px;">${escapeHtml(identity.universityName.toUpperCase())}</div>
+        <div style="font-size:12px;margin-top:4px;opacity:0.95;">${escapeHtml(identity.libraryDepartmentName)} — ${escapeHtml(titleText)}</div>
+      </div>
+      <div style="padding:18px 22px;">
+        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;padding-bottom:10px;border-bottom:1px solid #cbd5e1;">
+          <span>Receipt No: ${escapeHtml(params.receiptNo)}</span>
+          <span>Date &amp; Time: ${escapeHtml(formattedDateTime)}</span>
+        </div>
+        <table style="width:100%;border-collapse:collapse;margin-top:14px;font-size:13px;">
+          <tr><td style="padding:7px 0;color:#475569;font-weight:600;width:36%;">Member Name</td><td style="padding:7px 0;font-weight:700;">${escapeHtml(params.borrowerName)}</td></tr>
+          <tr><td style="padding:7px 0;color:#475569;font-weight:600;">University ID</td><td style="padding:7px 0;font-family:monospace;">${escapeHtml(params.memberId)}</td></tr>
+          <tr><td style="padding:7px 0;color:#475569;font-weight:600;">Book Title</td><td style="padding:7px 0;">${escapeHtml(params.bookTitle)}</td></tr>
+          <tr><td style="padding:7px 0;color:#475569;font-weight:600;">Barcode</td><td style="padding:7px 0;font-family:monospace;">${escapeHtml(params.barcode || 'N/A')}</td></tr>
+          <tr><td style="padding:7px 0;color:#475569;font-weight:600;">Action</td><td style="padding:7px 0;">${params.action === 'PAYMENT' ? 'Cash Fine Paid' : 'Authorized Fine Waiver'}</td></tr>
+          <tr><td style="padding:7px 0;color:#475569;font-weight:600;">Amount (${escapeHtml(currencyCode)})</td><td style="padding:7px 0;font-weight:800;font-size:15px;color:#541a72;">${escapeHtml(formattedAmount)}</td></tr>
+          <tr><td style="padding:7px 0;color:#475569;font-weight:600;">Processed By</td><td style="padding:7px 0;">${escapeHtml(params.operator)}</td></tr>
+          ${params.note ? `<tr><td style="padding:7px 0;color:#475569;font-weight:600;">Remarks</td><td style="padding:7px 0;">${escapeHtml(params.note)}</td></tr>` : ''}
+        </table>
+        <div style="display:flex;justify-content:space-between;margin-top:34px;padding-top:10px;">
+          <div style="width:40%;text-align:center;border-top:1px solid #64748b;padding-top:6px;font-size:11px;color:#475569;">Member Signature</div>
+          <div style="width:42%;text-align:center;border-top:1px solid #64748b;padding-top:6px;font-size:11px;color:#475569;">Circulation Officer Signature &amp; Stamp</div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  await printIsolatedHtml(
+    `Fine Receipt — ${params.receiptNo}`,
+    html,
+    '@page { size: A4 portrait; margin: 12mm; }',
+    async () => {
+      const doc = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4' });
+      buildPdf(doc);
+      await openPrintablePdfDocument(doc, `${shortCode}_Fine_Receipt_${params.receiptNo}.pdf`);
+    }
+  );
+}
+
+/**
+ * Generates and prints (with automatic sandbox PDF fallback) an official
+ * ULM Central Campus Library "No-Dues / Library Clearance Certificate"
+ * for graduating students or departing faculty/staff.
+ */
+export async function printClearanceCertificate(params: {
+  certificateNo: string;
+  memberName: string;
+  fatherName?: string;
+  memberId: string;
+  role: string;
+  department: string;
+  program?: string;
+  session?: string;
+  totalReturnedLoans: number;
+  operator: string;
+  issuedDate: string;
+}): Promise<void> {
+  const identity = getInstitutionalIdentity();
+  const liveSettings = LibraryStorage.getSettings();
+  const shortCode = getSanitizedShortCode(identity);
+  const zeroFineDisplay = `${formatLibraryCurrency(0, liveSettings)} (NIL — Cleared)`;
+  const signatoryHeading =
+    liveSettings.signatory_title || identity.signatoryTitle || 'Chief Librarian / Head of Library';
+  const signatureDataUri =
+    liveSettings.signatory_signature_data_uri || identity.signatory_signature_data_uri;
+
+  const buildPdf = (doc: jsPDF) => {
+    doc.setFillColor(255, 255, 255);
+    doc.rect(0, 0, 210, 297, 'F');
+
+    // Outer ornamental border
+    doc.setDrawColor(84, 26, 114);
+    doc.setLineWidth(1.2);
+    doc.rect(12, 12, 186, 273);
+    doc.setDrawColor(188, 136, 27);
+    doc.setLineWidth(0.5);
+    doc.rect(15, 15, 180, 267);
+
+    // Header
+    doc.setFillColor(84, 26, 114);
+    doc.rect(15, 15, 180, 34, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('times', 'bold');
+    doc.setFontSize(17);
+    doc.text(identity.universityName.toUpperCase(), 105, 28, { align: 'center' });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.text(identity.libraryDepartmentName.toUpperCase(), 105, 36, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.text(identity.campusAddress, 105, 43, { align: 'center' });
+
+    // Certificate title
+    doc.setTextColor(84, 26, 114);
+    doc.setFont('times', 'bold');
+    doc.setFontSize(18);
+    doc.text('LIBRARY CLEARANCE / NO-DUES CERTIFICATE', 105, 66, { align: 'center' });
+
+    doc.setDrawColor(188, 136, 27);
+    doc.setLineWidth(0.7);
+    doc.line(48, 70, 162, 70);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(51, 65, 85);
+    const formattedIssuedDate = formatLocalDateTimeDisplay(params.issuedDate) || params.issuedDate;
+    doc.text(`Ref No: ${params.certificateNo}`, 24, 82);
+    doc.text(`Issued: ${formattedIssuedDate}`, 186, 82, { align: 'right' });
+
+    // Formal certification statement
+    doc.setFont('times', 'normal');
+    doc.setFontSize(12);
+    doc.setTextColor(15, 23, 42);
+    const bodyText = `This is to certify that ${params.memberName}${params.fatherName ? ` S/D/O ${params.fatherName}` : ''}, bearing University Registration / Employee ID ${params.memberId} (${params.role}, Department of ${params.department}${params.program ? ` — ${params.program}` : ''}${params.session ? `, Session ${params.session}` : ''}), has returned all borrowed library books and materials and has ZERO outstanding dues or overdue fines against the ${identity.libraryDepartmentName}.`;
+    const wrapped = doc.splitTextToSize(bodyText, 162);
+    doc.text(wrapped, 24, 98, { lineHeightFactor: 1.5 });
+
+    // Verification summary box
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(203, 213, 225);
+    doc.roundedRect(24, 146, 162, 54, 2, 2, 'FD');
+
+    const summaryRows: [string, string][] = [
+      ['Member Full Name', params.memberName],
+      ['University ID / Barcode', params.memberId],
+      ['Department & Role', `${params.department} (${params.role})`],
+      ['Active Books on Loan', '0 (All Books Returned)'],
+      ['Outstanding Library Fines', zeroFineDisplay],
+      ['Historical Loans Completed', String(params.totalReturnedLoans)],
+    ];
+    let sy = 156;
+    for (const [k, v] of summaryRows) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(71, 85, 105);
+      doc.text(`${k}:`, 30, sy);
+      drawSmartPdfText(doc, v, 92, sy, 88, {
+        fontSizePt: 9.5,
+        bold: k.includes('Active') || k.includes('Fines'),
+        color: k.includes('Active') || k.includes('Fines') ? '#047857' : '#0f172a',
+      });
+      sy += 8;
+    }
+
+    // Signatures
+    if (signatureDataUri) {
+      try {
+        doc.addImage(signatureDataUri, 'PNG', 135, 224, 44, 18, undefined, 'FAST');
+      } catch {
+        // ignore malformed signature image
+      }
+    }
+    doc.setDrawColor(100, 116, 139);
+    doc.line(24, 244, 82, 244);
+    doc.line(128, 244, 186, 244);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(30, 41, 59);
+    doc.text('Prepared & Verified By', 53, 250, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.text(params.operator, 53, 255, { align: 'center' });
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text(signatoryHeading, 157, 250, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.text('Official Signature & Seal', 157, 255, { align: 'center' });
+
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Generated by ${identity.universityName} Library Management System • Verify Ref ${params.certificateNo}`,
+      105,
+      274,
+      { align: 'center' }
+    );
+  };
+
+  const html = `
+    <div style="width:186mm;min-height:262mm;margin:0 auto;border:3px solid #541a72;padding:4mm;background:#ffffff;color:#0f172a;">
+      <div style="border:1px solid #bc881b;min-height:252mm;padding:0 0 18mm 0;display:flex;flex-direction:column;justify-content:space-between;">
+        <div>
+          <div style="background:#541a72;color:#ffffff;padding:18px 20px;text-align:center;">
+            <div style="font-size:21px;font-weight:800;font-family:Georgia,serif;letter-spacing:0.7px;">${escapeHtml(identity.universityName.toUpperCase())}</div>
+            <div style="font-size:13px;font-weight:700;margin-top:4px;letter-spacing:0.4px;">${escapeHtml(identity.libraryDepartmentName.toUpperCase())}</div>
+            <div style="font-size:10.5px;margin-top:4px;opacity:0.92;">${escapeHtml(identity.campusAddress)}</div>
+          </div>
+
+          <div style="padding:22px 26px;">
+            <h1 style="text-align:center;color:#541a72;font-family:Georgia,serif;font-size:21px;margin:8px 0 6px 0;">LIBRARY CLEARANCE / NO-DUES CERTIFICATE</h1>
+            <div style="width:110mm;height:2px;background:#bc881b;margin:0 auto 18px auto;"></div>
+
+            <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;color:#334155;margin-bottom:20px;">
+              <span>Ref No: ${escapeHtml(params.certificateNo)}</span>
+              <span>Issued: ${escapeHtml(formatLocalDateTimeDisplay(params.issuedDate) || params.issuedDate)}</span>
+            </div>
+
+            <p style="font-family:Georgia,serif;font-size:14.5px;line-height:1.85;text-align:justify;color:#0f172a;margin:0 0 22px 0;">
+              This is to certify that <strong>${escapeHtml(params.memberName)}</strong>${params.fatherName ? ` S/D/O <strong>${escapeHtml(params.fatherName)}</strong>` : ''},
+              bearing University Registration / Employee ID <strong>${escapeHtml(params.memberId)}</strong>
+              (${escapeHtml(params.role)}, Department of <strong>${escapeHtml(params.department)}</strong>${params.program ? ` — ${escapeHtml(params.program)}` : ''}${params.session ? `, Session ${escapeHtml(params.session)}` : ''}),
+              has returned all borrowed library books and reading materials and has <strong>ZERO</strong> outstanding dues or overdue fines against the ${escapeHtml(identity.libraryDepartmentName)}.
+            </p>
+
+            <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;padding:14px 18px;">
+              <table style="width:100%;border-collapse:collapse;font-size:13px;">
+                <tr><td style="padding:6px 0;color:#475569;font-weight:600;width:42%;">Member Full Name</td><td style="padding:6px 0;font-weight:700;">${escapeHtml(params.memberName)}</td></tr>
+                <tr><td style="padding:6px 0;color:#475569;font-weight:600;">University ID / Barcode</td><td style="padding:6px 0;font-family:monospace;font-weight:700;">${escapeHtml(params.memberId)}</td></tr>
+                <tr><td style="padding:6px 0;color:#475569;font-weight:600;">Department &amp; Role</td><td style="padding:6px 0;">${escapeHtml(params.department)} (${escapeHtml(params.role)})</td></tr>
+                <tr><td style="padding:6px 0;color:#475569;font-weight:600;">Active Books on Loan</td><td style="padding:6px 0;font-weight:800;color:#047857;">0 (All Books Returned)</td></tr>
+                <tr><td style="padding:6px 0;color:#475569;font-weight:600;">Outstanding Library Fines</td><td style="padding:6px 0;font-weight:800;color:#047857;">${escapeHtml(zeroFineDisplay)}</td></tr>
+                <tr><td style="padding:6px 0;color:#475569;font-weight:600;">Historical Loans Completed</td><td style="padding:6px 0;">${escapeHtml(params.totalReturnedLoans)}</td></tr>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div style="padding:0 26px;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:40px;">
+            <div style="width:40%;text-align:center;border-top:1px solid #475569;padding-top:8px;">
+              <div style="font-size:12px;font-weight:700;">Prepared &amp; Verified By</div>
+              <div style="font-size:11px;color:#475569;margin-top:2px;">${escapeHtml(params.operator)}</div>
+            </div>
+            <div style="width:42%;text-align:center;">
+              ${
+                signatureDataUri
+                  ? `<img src="${signatureDataUri}" alt="${escapeHtml(signatoryHeading)} signature" style="max-height:46px;max-width:170px;object-fit:contain;display:block;margin:0 auto 4px auto;filter:grayscale(100%) contrast(140%);" />`
+                  : ''
+              }
+              <div style="border-top:1px solid #475569;padding-top:8px;">
+                <div style="font-size:12px;font-weight:700;">${escapeHtml(signatoryHeading)}</div>
+                <div style="font-size:11px;color:#475569;margin-top:2px;">Official Signature &amp; Seal</div>
+              </div>
+            </div>
+          </div>
+          <div style="text-align:center;font-size:10px;color:#64748b;margin-top:22px;">
+            Generated by ${escapeHtml(identity.universityName)} Library Management System • Verify Ref ${escapeHtml(params.certificateNo)}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  await printIsolatedHtml(
+    `Library Clearance Certificate — ${params.memberId}`,
+    html,
+    '@page { size: A4 portrait; margin: 10mm; }',
+    async () => {
+      const doc = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4' });
+      buildPdf(doc);
+      await openPrintablePdfDocument(doc, `${shortCode}_Clearance_Certificate_${params.memberId}.pdf`);
+    }
+  );
 }
 

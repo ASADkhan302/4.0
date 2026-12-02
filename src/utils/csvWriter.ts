@@ -130,3 +130,19 @@ export class SharedCsvWriter {
     URL.revokeObjectURL(url);
   }
 }
+
+/**
+ * Neutralizes spreadsheet formula injection (=, +, -, @, tab, CR) on string cells
+ * while preserving numeric and boolean types for Excel (.xlsx) exports.
+ */
+export function sanitizeSpreadsheetCell(val: unknown): string | number | boolean {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number') return Number.isFinite(val) ? val : '';
+  if (typeof val === 'boolean') return val;
+  const str = String(val);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+

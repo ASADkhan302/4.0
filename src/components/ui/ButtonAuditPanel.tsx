@@ -10,7 +10,6 @@ import {
   Sliders, 
   Terminal, 
   Check, 
-  Loader2, 
   Download, 
   Plus, 
   Trash2, 
@@ -25,6 +24,7 @@ import {
 } from 'lucide-react';
 import { Button } from './button';
 import { CustomSelect } from './CustomSelect';
+import { TwinOrbit } from './twin-orbit';
 
 export interface ButtonAuditEntry {
   screen: string;
@@ -321,7 +321,7 @@ export const ButtonAuditPanel: React.FC<{ onClose?: () => void }> = ({ onClose }
                       <button className="btn-icon" disabled aria-label="Settings"><Sliders className="w-4 h-4 text-slate-600" /></button>
                     </td>
                     <td className="py-3 px-3">
-                      <button className="btn-icon" aria-label="Loading"><Loader2 className="w-4 h-4 animate-spin text-[#BC881B]" /></button>
+                      <button className="btn-icon" aria-label="Loading"><TwinOrbit size="xs" aria-hidden="true" /></button>
                     </td>
                     <td className="py-3 px-3 font-mono text-emerald-400 font-bold">6.4:1 (AA)</td>
                   </tr>

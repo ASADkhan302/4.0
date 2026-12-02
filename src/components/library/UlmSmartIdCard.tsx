@@ -5,10 +5,18 @@ import {
   CheckCircle2,
   User,
 } from 'lucide-react';
-import { ULM_OFFICIAL_CREST_SRC } from '../../constants/ulmOfficialAssets';
 import { handleCrestFallback } from '../../constants/ulmOfficialCrest';
 import { Borrower } from '../../types/library';
-import { useInstitutionalIdentity } from '../../utils/themeTransition';
+import {
+  DEFAULT_UNIVERSITY_EMBLEM_DATA_URI,
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  useInstitutionalIdentity,
+  useSystemSettings,
+} from '../../utils/themeTransition';
+import { formatIdCardTerm, getRolePolicy } from '../../utils/circulationRules';
+import { LibraryStorage } from '../../services/storage';
+import { DEFAULT_UNIVERSAL_CONFIG } from '../../services/initialData';
 import { encodeCode128B } from '../../utils/code128';
 import {
   resolveMemberCardStanding,
@@ -214,7 +222,8 @@ export function borrowerToCardMemberData(
     role === 'FACULTY CARD' || role === 'TEACHER CARD' || rawRole.includes('faculty') || rawRole.includes('teacher');
   const isAdminStaff = role === 'STAFF CARD' || rawRole.includes('staff');
 
-  const memberId = (member.barcode || member.university_id || member.student_id || 'ULM0329984').toUpperCase();
+  const fallbackId = `${getSanitizedShortCode()}000001`;
+  const memberId = (member.barcode || member.university_id || member.student_id || fallbackId).toUpperCase();
   const rollNo =
     member.roll_number ||
     member.employee_no ||
@@ -244,9 +253,11 @@ export function borrowerToCardMemberData(
     ? rawDept
     : `Department of ${rawDept}`;
 
-  const limitNum = member.borrow_limit || (isAcademicStaff ? 10 : isAdminStaff ? 5 : 3);
+  const liveSettings = LibraryStorage.getSettings();
+  const rolePolicy = getRolePolicy(member.role || role, liveSettings);
+  const limitNum = member.borrow_limit || rolePolicy.max_books;
   const limitPad = String(limitNum).padStart(2, '0');
-  const daysNum = isAcademicStaff ? 30 : 14;
+  const daysNum = rolePolicy.loan_days;
   const borrowingLimit = `${limitPad} Books (${daysNum} Days)`;
 
   return {
@@ -277,12 +288,14 @@ export function usePreBakedWatermark(crestSrc: string, alphaPercent: number = 6.
   const [dataUrl, setDataUrl] = useState<string>('');
 
   useEffect(() => {
-    const srcToLoad = crestSrc || ULM_OFFICIAL_CREST_SRC;
+    const srcToLoad = crestSrc && crestSrc.trim() ? crestSrc : DEFAULT_UNIVERSITY_EMBLEM_DATA_URI;
     if (!srcToLoad) return;
 
+    let cancelled = false;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      if (cancelled) return;
       try {
         const canvas = document.createElement('canvas');
         const size = 320;
@@ -292,16 +305,24 @@ export function usePreBakedWatermark(crestSrc: string, alphaPercent: number = 6.
         if (!ctx) return;
         ctx.clearRect(0, 0, size, size);
         ctx.globalAlpha = Math.max(0.02, Math.min(0.20, alphaPercent / 100));
-        ctx.drawImage(img, 0, 0, size, size);
+        const nw = img.naturalWidth || size;
+        const nh = img.naturalHeight || size;
+        const scale = Math.min(size / nw, size / nh);
+        const dw = Math.round(nw * scale);
+        const dh = Math.round(nh * scale);
+        ctx.drawImage(img, Math.round((size - dw) / 2), Math.round((size - dh) / 2), dw, dh);
         setDataUrl(canvas.toDataURL('image/png'));
       } catch {
         setDataUrl(srcToLoad);
       }
     };
     img.onerror = () => {
-      setDataUrl(srcToLoad);
+      if (!cancelled) setDataUrl(srcToLoad);
     };
     img.src = srcToLoad;
+    return () => {
+      cancelled = true;
+    };
   }, [crestSrc, alphaPercent]);
 
   return dataUrl;
@@ -314,7 +335,8 @@ export const Code128Barcode: React.FC<{
   height?: number;
 }> = ({ value, width = 175, height = 20 }) => {
   const encoded = useMemo(() => {
-    return encodeCode128B((value || 'ULM0329984').toUpperCase());
+    const fallbackCode = `${getSanitizedShortCode()}000001`;
+    return encodeCode128B((value || fallbackCode).toUpperCase());
   }, [value]);
 
   const quietZone = 8;
@@ -443,12 +465,33 @@ export const UlmSmartIdCard: React.FC<{
   watermarkAlpha = 6.5,
 }) => {
   const identity = useInstitutionalIdentity();
+  const sysSettings = useSystemSettings();
   const member = memberProp || data || DEFAULT_STUDENT;
   const resolvedRoleBadge = resolveCardRoleBadge(member);
   const standing = resolveMemberCardStanding(member, member.validTill);
   const isInvalidStanding = standing.state === 'EXPIRED' || standing.state === 'SUSPENDED';
-  const resolvedCrestSrc = identity.customCrestUrl || crestSrc || crestUrl || ULM_OFFICIAL_CREST_SRC;
+  const resolvedCrestSrc =
+    identity.customLogoDataUri ||
+    identity.customCrestUrl ||
+    crestSrc ||
+    crestUrl ||
+    getActiveUniversityLogo(identity);
   const preBakedWatermarkUrl = usePreBakedWatermark(resolvedCrestSrc, watermarkAlpha);
+  const shortCode = getSanitizedShortCode(identity);
+  const signatoryTitle =
+    sysSettings.signatory_title || identity.signatoryTitle || 'Chief Librarian';
+  const signatureDataUri =
+    sysSettings.signatory_signature_data_uri || identity.signatory_signature_data_uri;
+  const uniTitleUpper = (identity.universityName || 'University Library Management System').toUpperCase();
+  const uniTitleFontSize =
+    uniTitleUpper.length > 36 ? '7.4px' : uniTitleUpper.length > 26 ? '8.4px' : '9.5px';
+  const resolvedTerms = useMemo(() => {
+    const raw =
+      Array.isArray(sysSettings.id_card_terms) && sysSettings.id_card_terms.length > 0
+        ? sysSettings.id_card_terms
+        : DEFAULT_UNIVERSAL_CONFIG.id_card_terms;
+    return raw.slice(0, 4).map((line) => formatIdCardTerm(line, sysSettings)).filter(Boolean);
+  }, [sysSettings]);
 
   const CardFront = (
     <div
@@ -500,17 +543,21 @@ export const UlmSmartIdCard: React.FC<{
           <div className="w-[30px] h-[30px] rounded-full bg-white p-[1.5px] border-[1.5px] border-[#FFD147] shadow-md flex items-center justify-center shrink-0">
             <img
               src={resolvedCrestSrc}
-              alt="ULM Crest"
+              alt={`${identity.universityName} Logo`}
               onError={handleCrestFallback}
               className="w-full h-full object-contain rounded-full"
             />
           </div>
           <div className="leading-tight min-w-0 flex-1 overflow-hidden">
             <h1
-              className="text-[9.5px] font-extrabold tracking-[0.01em] leading-[1.15] whitespace-nowrap truncate !text-white uppercase"
-              style={{ fontFamily: "'Plus Jakarta Sans', 'Segoe UI', sans-serif", color: '#FFFFFF' }}
+              className="font-extrabold tracking-[0.01em] leading-[1.15] whitespace-nowrap truncate !text-white uppercase"
+              style={{
+                fontFamily: "'Plus Jakarta Sans', 'Segoe UI', sans-serif",
+                fontSize: uniTitleFontSize,
+                color: '#FFFFFF',
+              }}
             >
-              {identity.universityName.toUpperCase()}
+              {uniTitleUpper}
             </h1>
             <p className="text-[7.2px] font-bold tracking-[0.08em] !text-[#FFD147] uppercase mt-[1px] whitespace-nowrap truncate">
               {identity.libraryDepartmentName.toUpperCase()}
@@ -682,32 +729,39 @@ export const UlmSmartIdCard: React.FC<{
         </div>
       </div>
 
-      {/* Bottom Barcode & Footer (48px — Generous 7px bottom breathing room) */}
+      {/* Bottom Barcode & Authorized Signatory Footer (52px — Zero right-edge clipping) */}
       <div
-        className="relative z-[2] h-[48px] px-3 pt-1.5 pb-[7px] bg-[#F8FAFC] border-t border-[#E2E8F0] flex items-center justify-between shrink-0"
+        className="relative z-[2] h-[52px] px-3 pt-1 pb-1.5 bg-[#F8FAFC] border-t border-[#E2E8F0] flex items-end justify-between gap-2 shrink-0"
       >
-        <div className="flex flex-col justify-center">
-          <Code128Barcode value={member.memberId} width={178} height={21} />
+        <div className="flex flex-col justify-center min-w-0">
+          <Code128Barcode value={member.memberId} width={166} height={20} />
           <span
-            className="text-[6.8px] font-bold tracking-[0.18em] text-[#334155] mt-[3px] leading-none"
+            className="text-[6.8px] font-bold tracking-[0.16em] text-[#334155] mt-[2.5px] leading-none truncate"
             style={{ fontFamily: "'JetBrains Mono', monospace" }}
           >
             *{member.memberId}*
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="text-right">
+        <div className="relative z-[3] shrink-0 flex flex-col items-center justify-end text-center pr-2 pl-2 min-w-[122px] max-w-[48%]">
+          {signatureDataUri && (
+            <img
+              src={signatureDataUri}
+              alt={`${signatoryTitle} signature`}
+              className="h-9 sm:h-10 max-w-[136px] object-contain object-center mx-auto -mb-1 select-none pointer-events-none"
+              style={{ filter: 'grayscale(100%) contrast(155%)' }}
+            />
+          )}
+          <div className="w-full min-w-[116px] border-t border-slate-400/75 pt-0.5 text-center">
             <div
-              className="text-[8.5px] font-bold italic text-[#3B1054] leading-none"
+              className="text-[8.5px] font-serif italic font-bold text-[#3B1054] leading-tight whitespace-nowrap"
               style={{ fontFamily: "'Cinzel', Georgia, serif" }}
             >
-              Chief Librarian
+              {signatoryTitle}
             </div>
-            <div className="w-24 border-b border-[#94A3B8] my-[2.5px] ml-auto" />
-            <span className="block text-[6.2px] font-bold uppercase tracking-[0.09em] text-[#475569] whitespace-nowrap">
-              Issuing Authority • ULM
-            </span>
+            <div className="text-[6.2px] font-bold tracking-[0.06em] uppercase text-slate-500 leading-tight whitespace-nowrap">
+              ISSUING AUTHORITY · {shortCode}
+            </div>
           </div>
         </div>
       </div>
@@ -767,30 +821,12 @@ export const UlmSmartIdCard: React.FC<{
             Library Borrowing Terms &amp; Discipline
           </h3>
           <ul className="space-y-1 text-[7.3px] font-medium text-[#1E293B] leading-snug">
-            <li className="flex items-start gap-1.5">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#C8963E] shrink-0 mt-[1px]" />
-              <span>
-                This card is strictly <strong>non-transferable</strong> and must be presented at the Circulation Desk for every checkout or return.
-              </span>
-            </li>
-            <li className="flex items-start gap-1.5">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#C8963E] shrink-0 mt-[1px]" />
-              <span>
-                Overdue fine of <strong>Rs. 10/- per day</strong> per volume applies after the standard borrowing window.
-              </span>
-            </li>
-            <li className="flex items-start gap-1.5">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#C8963E] shrink-0 mt-[1px]" />
-              <span>
-                Loss or damage of this Smart Card must be reported immediately to the {identity.libraryDepartmentName} administration.
-              </span>
-            </li>
-            <li className="flex items-start gap-1.5">
-              <CheckCircle2 className="w-2.5 h-2.5 text-[#C8963E] shrink-0 mt-[1px]" />
-              <span>
-                Final clearance requires returning all issued library books and settling any outstanding dues.
-              </span>
-            </li>
+            {resolvedTerms.map((termLine, idx) => (
+              <li key={idx} className="flex items-start gap-1.5">
+                <CheckCircle2 className="w-2.5 h-2.5 text-[#C8963E] shrink-0 mt-[1px]" />
+                <span>{termLine}</span>
+              </li>
+            ))}
           </ul>
 
           <div className="mt-1 p-1.5 rounded bg-[#F8FAFC] border border-[#CBD5E1] flex items-center justify-between gap-2 text-[7.2px]">
@@ -810,7 +846,7 @@ export const UlmSmartIdCard: React.FC<{
         {/* Verification QR */}
         <div className="flex flex-col items-center justify-center p-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-center">
           <VerificationQr
-            payload={`ULM|${member.memberId}|${member.name}|${member.rollNo}|${member.validTill}`}
+            payload={`${shortCode}|${member.memberId}|${member.name}|${member.rollNo}|${member.validTill}`}
             size={66}
           />
           <span className="mt-1 text-[6.5px] font-extrabold uppercase tracking-wider text-[#3B1054]">

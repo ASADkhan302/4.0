@@ -1,4 +1,4 @@
-import { Book, Almari, Borrower, BorrowerRole, BorrowerStatus, Transaction, HistoryEntry, SystemSettings, StorageLocationConfig } from '../types/library';
+import { Book, Almari, Borrower, BorrowerRole, BorrowerStatus, Transaction, HistoryEntry, SystemSettings, StorageLocationConfig, FineLedgerEntry } from '../types/library';
 import { INITIAL_BOOKS, INITIAL_BORROWERS, INITIAL_TRANSACTIONS, INITIAL_HISTORY, INITIAL_SETTINGS } from './initialData';
 import { normalizeDateAdded, getTodayIso } from '../utils/dateUtils';
 import { computeSortKey, computeSearchText, sanitizeBidiOverrides, isArabicOrUrduScript } from '../utils/urduUtils';
@@ -7,14 +7,29 @@ import { BookSheetService } from './bookSheetService';
 import { AlmariService } from './almariService';
 import { SharedCountService } from './sharedCountService';
 import { StorageEngine } from './storageEngine';
+import { UnlimitedStorageDriver } from './unlimitedStorageDriver';
 import { idbGet, idbSet, idbClearAll, computeBookSearchKey } from './indexedDbStorage';
 import { scheduleMasterExcelSync, syncMasterExcelToDisk } from './masterExcelSync';
+import { notifyGlassToast } from '../components/ui/LiquidGlassToast';
+import {
+  getLocalTodayIso,
+  getLocalDateTimeIso,
+  addDaysToLocalIso,
+  computeLoanFine,
+  formatLibraryCurrency,
+  getEffectiveFinePerDay,
+  isCopyLoanable,
+  evaluateBorrowerEligibility,
+} from '../utils/circulationRules';
+import { SharedCsvWriter } from '../utils/csvWriter';
+import { getSanitizedShortCode } from '../utils/themeTransition';
 
 const STORAGE_KEYS = {
   BOOKS: 'ulm_lms_books_v1',
   MASTER_BOOKS: 'ulm_library_books_master_v1',
   BORROWERS: 'ulm_lms_borrowers_v1',
   TRANSACTIONS: 'ulm_lms_transactions_v1',
+  FINE_LEDGER: 'ulm_lms_fine_ledger_v1',
   HISTORY: 'ulm_lms_history_v1',
   SETTINGS: 'ulm_lms_settings_v1',
   BACKUPS: 'ulm_lms_backups_v1',
@@ -106,15 +121,28 @@ export function reconcileBooksWithLoans(rawBooks: Book[], rawLoans: any[]): Book
     const isCheckedOut = Boolean(activeLoan);
     const gStats = groupStats.get(getGroupKey(book)) || { total: 1, available: isCheckedOut ? 0 : 1 };
 
+    const preservedTotalCopies = Math.max(
+      1,
+      Number(book.total_copies ?? book.total_quantity ?? book.copies ?? book.quantity ?? 1) || 1
+    );
+    const rawAvail = book.available_copies ?? book.available_quantity;
+    const parsedAvail =
+      rawAvail !== undefined && rawAvail !== null && Number.isFinite(Number(rawAvail))
+        ? Math.max(0, Math.min(preservedTotalCopies, Number(rawAvail)))
+        : preservedTotalCopies;
+    const preservedAvailableCopies = isCheckedOut
+      ? Math.max(0, preservedTotalCopies - 1)
+      : parsedAvail;
+
     return {
       ...book,
       _searchKey: book._searchKey || computeBookSearchKey(book),
-      total_copies: 1,
-      total_quantity: 1,
-      copies: 1,
-      quantity: 1,
-      available_copies: isCheckedOut ? 0 : 1,
-      available_quantity: isCheckedOut ? 0 : 1,
+      total_copies: preservedTotalCopies,
+      total_quantity: preservedTotalCopies,
+      copies: preservedTotalCopies,
+      quantity: preservedTotalCopies,
+      available_copies: preservedAvailableCopies,
+      available_quantity: preservedAvailableCopies,
       status: isCheckedOut ? 'Issued' : 'Available',
       is_checked_out: isCheckedOut,
       active_loan_id: activeLoan ? String(activeLoan.id || activeLoan.loan_id || '') : undefined,
@@ -130,22 +158,100 @@ export class LibraryStorage {
   private static directoryHandle: any = null;
   private static booksCache: Book[] | null = null;
   private static booksRawString: string | null = null;
+  private static transactionsCache: Transaction[] | null = null;
+  private static borrowersCache: Borrower[] | null = null;
+  private static borrowersMutationVersion = 0;
+  private static fineLedgerCache: FineLedgerEntry[] | null = null;
   private static historyCache: HistoryEntry[] | null = null;
   private static historyRawString: string | null = null;
   private static mutationListeners: Array<() => void> = [];
+
+  private static isExplicitlyCleared(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      return (
+        localStorage.getItem('ulm_database_cleared') === 'true' ||
+        localStorage.getItem('ulm_initialized_empty') === 'true' ||
+        localStorage.getItem('ulm_factory_reset_empty_v1') === 'true'
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  static getOperatorName(): string {
+    try {
+      const settings = this.getSettings();
+      const op = String(settings.operator_name || '').trim();
+      if (op) return op;
+      const station = String(settings.station_id || '').trim();
+      return station ? `Librarian (${station})` : 'Librarian-Desk-01';
+    } catch {
+      return 'Librarian-Desk-01';
+    }
+  }
+
+  /**
+   * Hydrates transactions, borrowers, fine ledger, and Almari placements from IndexedDB
+   * so >1,500 transactions and photo-heavy borrower registries never suffer silent localStorage loss.
+   */
+  static async hydrateAllFromIndexedDb(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const startBorrowersVersion = this.borrowersMutationVersion;
+
+    try {
+      const [idbLoans, idbBorrowers, idbFines] = await Promise.all([
+        idbGet<Transaction[]>('circulation_loans').catch(() => null),
+        idbGet<Borrower[]>('borrowers_registry').catch(() => null),
+        idbGet<FineLedgerEntry[]>('fine_ledger_v1').catch(() => null),
+      ]);
+
+      if (Array.isArray(idbLoans) && idbLoans.length > 0) {
+        this.transactionsCache = idbLoans;
+      }
+      if (this.borrowersMutationVersion === startBorrowersVersion) {
+        if (Array.isArray(idbBorrowers) && idbBorrowers.length > 0) {
+          this.borrowersCache = idbBorrowers.map((b) => this.normalizeBorrowerRecord(b));
+        } else if (!this.borrowersCache || this.borrowersCache.length === 0) {
+          // Fallback: recover borrowers persisted in UnlimitedStorageDriver (IndexedDB ulm_unlimited_db_v4 / SQLite)
+          const unlimitedBorrowers = await UnlimitedStorageDriver.queryPage<Borrower>(
+            'borrowers',
+            {},
+            { offset: 0, limit: 5000 }
+          ).catch(() => null);
+          if (
+            this.borrowersMutationVersion === startBorrowersVersion &&
+            unlimitedBorrowers &&
+            unlimitedBorrowers.rows.length > 0
+          ) {
+            this.borrowersCache = unlimitedBorrowers.rows.map((b) => this.normalizeBorrowerRecord(b));
+          }
+        }
+      }
+      if (Array.isArray(idbFines) && idbFines.length > 0) {
+        this.fineLedgerCache = idbFines;
+      }
+
+      await AlmariService.hydratePlacementsFromIndexedDb();
+    } catch (err) {
+      console.warn('[ULM-Storage] IndexedDB hydration warning:', err);
+    }
+  }
 
   static onMutation(listener: () => void): void {
     this.mutationListeners.push(listener);
   }
 
-  static notifyMutation(): void {
+  static notifyMutation(options?: { skipBookReconcile?: boolean }): void {
     for (const fn of this.mutationListeners) {
       try { fn(); } catch {}
     }
     if (typeof window !== 'undefined') {
       const currentLoans = this.getTransactions();
       const rawBooks = this.booksCache || [];
-      const reconciledBooks = reconcileBooksWithLoans(rawBooks, currentLoans);
+      const reconciledBooks = options?.skipBookReconcile
+        ? rawBooks
+        : reconcileBooksWithLoans(rawBooks, currentLoans);
       this.booksCache = reconciledBooks;
 
       window.dispatchEvent(
@@ -172,6 +278,9 @@ export class LibraryStorage {
   static clearBooksCache(): void {
     this.booksCache = null;
     this.booksRawString = null;
+    this.transactionsCache = null;
+    this.borrowersCache = null;
+    this.fineLedgerCache = null;
     this.historyCache = null;
     this.historyRawString = null;
   }
@@ -288,7 +397,7 @@ export class LibraryStorage {
                   isbn: String(item.isbn || `ISBN-${barcode}`),
                   book_name: String(item.title || item.book_name || `Volume #${acc}`),
                   author: String(item.author || 'Unknown Author'),
-                  publisher: String(item.publisher || 'ULM Press'),
+                  publisher: String(item.publisher || 'Academic Press'),
                   category: cat,
                   discipline: cat,
                   edition: String(item.edition || '1st Edition'),
@@ -304,15 +413,15 @@ export class LibraryStorage {
                   shelf: String(item.shelf_label || item.shelf || 'Stack-01'),
                   almari_id: item.almari_id || undefined,
                   shelf_no: item.shelf_no || undefined,
-                  dewey_call_number: String(item.dewey_call_number || item.call_number || item.callNumber || '000 ULM'),
+                  dewey_call_number: String(item.dewey_call_number || item.call_number || item.callNumber || '000 GEN'),
                   status: isIssued ? 'ISSUED' : 'AVAILABLE',
                   price: Number(item.price || item.price_rs || 0),
                   publication_year: Number(item.publication_year) || 2026,
                   binding: String(item.binding || 'Hardbound'),
                   is_active: item.is_active === undefined || item.is_active === true || item.is_active === 1 || item.is_active === '1' || item.is_active !== 0,
-                  date_added: String(item.date_added || item.date_of_entry || getTodayIso()),
-                  created_at: String(item.created_at || new Date().toISOString().replace('T', ' ').substring(0, 19)),
-                  updated_at: String(item.updated_at || new Date().toISOString().replace('T', ' ').substring(0, 19)),
+                  date_added: String(item.date_added || item.date_of_entry || getLocalTodayIso()),
+                  created_at: String(item.created_at || getLocalDateTimeIso()),
+                  updated_at: String(item.updated_at || getLocalDateTimeIso()),
                 };
               });
               const reconciled = reconcileBooksWithLoans(mapped, this.getTransactions());
@@ -322,12 +431,14 @@ export class LibraryStorage {
           }
         }
 
-        // 1B. Hydrate circulation_loans from primary IndexedDB if present
+        // 1B. Hydrate circulation_loans, borrowers_registry, fine_ledger & placements from primary IndexedDB
+        await this.hydrateAllFromIndexedDb();
         let activeLoans = this.getTransactions();
         try {
           const idbLoans = await idbGet<Transaction[]>('circulation_loans');
           if (Array.isArray(idbLoans) && idbLoans.length >= activeLoans.length) {
             activeLoans = idbLoans;
+            this.transactionsCache = idbLoans;
             if (idbLoans.length <= 1500) {
               try {
                 const ser = JSON.stringify(idbLoans);
@@ -413,7 +524,7 @@ export class LibraryStorage {
                 isbn: String(item.isbn || `ISBN-${barcode}`),
                 book_name: String(item.book_name || item.title || `Volume #${acc}`),
                 author: String(item.author || 'Unknown Author'),
-                publisher: String(item.publisher || 'ULM Press'),
+                publisher: String(item.publisher || 'Academic Press'),
                 category: cat,
                 discipline: cat,
                 edition: String(item.edition || '1st Edition'),
@@ -429,15 +540,15 @@ export class LibraryStorage {
                 shelf: String(item.shelf_label || item.shelf || 'Stack-01'),
                 almari_id: item.almari_id || undefined,
                 shelf_no: item.shelf_no || undefined,
-                dewey_call_number: String(item.dewey_call_number || item.call_number || item.callNumber || '000 ULM'),
+                dewey_call_number: String(item.dewey_call_number || item.call_number || item.callNumber || '000 GEN'),
                 status: isIssued ? 'ISSUED' : 'AVAILABLE',
                 price: Number(item.price || item.price_rs || 0),
                 publication_year: Number(item.publication_year) || 2026,
                 binding: String(item.binding || 'Hardbound'),
                 is_active: item.is_active === undefined || item.is_active === true || item.is_active === 1 || item.is_active === '1' || item.is_active !== 0,
-                date_added: String(item.date_added || item.date_of_entry || getTodayIso()),
-                created_at: String(item.created_at || new Date().toISOString().replace('T', ' ').substring(0, 19)),
-                updated_at: String(item.updated_at || new Date().toISOString().replace('T', ' ').substring(0, 19)),
+                date_added: String(item.date_added || item.date_of_entry || getLocalTodayIso()),
+                created_at: String(item.created_at || getLocalDateTimeIso()),
+                updated_at: String(item.updated_at || getLocalDateTimeIso()),
               };
             });
             const reconciled = reconcileBooksWithLoans(mapped, activeLoans);
@@ -867,13 +978,15 @@ export class LibraryStorage {
         }
       } catch (_) {}
 
-      // Primary Async IndexedDB persistence (handles 5,000–50,000+ books with zero freeze or quota crash)
-      void idbSet('books_catalog', reconciledBooks).catch((err) => {
-        console.warn('[ULM-IDB] Async books_catalog write note:', err);
-      });
+      // Primary Async IndexedDB persistence — skip monolithic blob above 10,000 books so per-record UnlimitedStorageDriver stays authoritative
+      if (reconciledBooks.length <= 10000) {
+        void idbSet('books_catalog', reconciledBooks).catch((err) => {
+          console.warn('[ULM-IDB] Async books_catalog write note:', err);
+        });
+      }
 
-      // Mirror to localStorage ONLY when books.length <= 1500 to avoid main-thread JSON.stringify hangs & QuotaExceededError
-      if (reconciledBooks.length <= 1500) {
+      // Mirror to localStorage ONLY when books.length <= 500 to keep localStorage tiny and avoid JSON.stringify hangs & QuotaExceededError
+      if (reconciledBooks.length <= 500) {
         try {
           const serializedAll = JSON.stringify(reconciledBooks);
           localStorage.setItem(STORAGE_KEYS.BOOKS, serializedAll);
@@ -934,9 +1047,11 @@ export class LibraryStorage {
         }
       } catch (_) {}
 
-      await idbSet('books_catalog', reconciledBooks);
+      if (reconciledBooks.length <= 10000) {
+        await idbSet('books_catalog', reconciledBooks);
+      }
 
-      if (reconciledBooks.length <= 1500) {
+      if (reconciledBooks.length <= 500) {
         try {
           const serializedAll = JSON.stringify(reconciledBooks);
           localStorage.setItem(STORAGE_KEYS.BOOKS, serializedAll);
@@ -1064,8 +1179,8 @@ export class LibraryStorage {
       today?: string;
     }
   ): Book {
-    const today = options?.today || getTodayIso();
-    const now = options?.now || new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const today = options?.today || getLocalTodayIso();
+    const now = options?.now || getLocalDateTimeIso();
 
     const accession_no = options?.accession_no || (rawBook.accession_no ? String(rawBook.accession_no).trim() : '');
     const cleanBarcode = options?.barcode || (rawBook.barcode ? sanitizeBidiOverrides(rawBook.barcode).trim() : '');
@@ -1396,10 +1511,29 @@ export class LibraryStorage {
 
     const preservedAlmariId = updates.almari_id !== undefined ? updates.almari_id : current.almari_id;
     const preservedAlmariCode = updates.almari_code !== undefined ? updates.almari_code : current.almari_code;
-    const preservedAlmariName = updates.almari_name !== undefined ? updates.almari_name : current.almari_name;
+    const matchedAlmariObj = preservedAlmariId
+      ? AlmariService.getAlmaris().find((a) => a.id === preservedAlmariId)
+      : undefined;
+    const preservedAlmariName =
+      updates.almari_name !== undefined
+        ? updates.almari_name
+        : matchedAlmariObj
+        ? matchedAlmariObj.name_en || matchedAlmariObj.code
+        : preservedAlmariId
+        ? current.almari_name
+        : '';
     const preservedShelfNo = updates.shelf_no !== undefined ? updates.shelf_no : current.shelf_no;
+    const resolvedCallNumber = (
+      updates.dewey_call_number ??
+      updates.dewey_call_no ??
+      updates.call_number ??
+      current.dewey_call_number ??
+      current.dewey_call_no ??
+      current.call_number ??
+      ''
+    ).trim();
 
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const now = getLocalDateTimeIso();
     books[index] = {
       ...current,
       ...updates,
@@ -1414,6 +1548,9 @@ export class LibraryStorage {
       title_sort,
       author_sort,
       search_text,
+      dewey_call_number: resolvedCallNumber,
+      dewey_call_no: resolvedCallNumber,
+      call_number: resolvedCallNumber,
       almari_id: preservedAlmariId,
       almari_code: preservedAlmariCode,
       almari_name: preservedAlmariName,
@@ -1521,6 +1658,63 @@ export class LibraryStorage {
     });
 
     if (targetBooks.length === 0) {
+      // Disk-paged catalog (> 10,000 books): target may live in UnlimitedStorageDriver outside the 36-row RAM window
+      const statsBefore = await UnlimitedStorageDriver.getStats().catch(() => null);
+      if ((statsBefore?.totalBooks || 0) > 0) {
+        const directDeleted = await UnlimitedStorageDriver.deleteByIds('books', rawTargets).catch(
+          () => ({ deleted: 0 })
+        );
+        await UnlimitedStorageDriver.deleteByIds('placements', rawTargets).catch(() => ({ deleted: 0 }));
+
+        if (directDeleted.deleted > 0) {
+          try {
+            const placements = AlmariService.getMasterPlacements();
+            let pChanged = false;
+            for (const key of rawTargets) {
+              if (key in placements) {
+                delete placements[key];
+                pChanged = true;
+              }
+            }
+            if (pChanged) AlmariService.saveMasterPlacements(placements);
+          } catch {}
+
+          const freshStats = await UnlimitedStorageDriver.getStats().catch(() => null);
+          const nextTotal =
+            typeof freshStats?.totalBooks === 'number'
+              ? freshStats.totalBooks
+              : Math.max(0, (statsBefore?.totalBooks || 0) - directDeleted.deleted);
+
+          if (typeof window !== 'undefined') {
+            try {
+              localStorage.setItem('ulm_catalog_total_count_v1', String(nextTotal));
+            } catch {}
+            window.dispatchEvent(
+              new CustomEvent('ulm-library-sync', {
+                detail: {
+                  reason: 'delete',
+                  deletedIds: rawTargets,
+                  deletedCount: directDeleted.deleted,
+                  totalBooksInDb: nextTotal,
+                  timestamp: Date.now(),
+                },
+              })
+            );
+          }
+
+          return {
+            success: true,
+            deletedCount: directDeleted.deleted,
+            skippedCheckedOut: [],
+            remainingBooks: currentBooks,
+            message:
+              directDeleted.deleted === 1
+                ? '✓ Deleted 1 volume from database.'
+                : `✓ Deleted ${directDeleted.deleted} volumes from database.`,
+          };
+        }
+      }
+
       return {
         success: false,
         deletedCount: 0,
@@ -1582,7 +1776,23 @@ export class LibraryStorage {
   ): { success: boolean; message: string } {
     const books = this.getBooks();
     const index = books.findIndex(b => b.id === id);
-    if (index === -1) return { success: false, message: 'Book record not found in repository.' };
+    if (index === -1) {
+      // Allow deletion of disk-paged records that are outside the current in-memory RAM window
+      let catalogCountHint = 0;
+      try {
+        catalogCountHint = parseInt(localStorage.getItem('ulm_catalog_total_count_v1') || '0', 10) || 0;
+      } catch {}
+      if (catalogCountHint > books.length && String(id || '').trim()) {
+        void this.deleteBooksByIds([id], permanent ? 'purge' : 'archive', forceCloseActiveLoan);
+        return {
+          success: true,
+          message: permanent
+            ? 'Book permanently removed from database.'
+            : 'Book removed from active catalog.',
+        };
+      }
+      return { success: false, message: 'Book record not found in repository.' };
+    }
 
     const targetBook = books[index];
     const bookTitle = targetBook.book_name;
@@ -1635,79 +1845,123 @@ export class LibraryStorage {
   }
 
   // --- Borrowers ---
+  private static normalizeBorrowerRecord(b: Borrower): Borrower {
+    const role = b.role || (b.name?.includes('Dr.') || b.name?.includes('Prof') ? 'Faculty' : 'Student');
+    const uid = b.university_id || b.student_id || `ULM-${b.id}`;
+    const barcode = b.barcode || uid;
+    const status = b.status || (b.is_active ? 'active' : 'left');
+    const limit = b.borrow_limit || (role === 'Faculty' ? 10 : role === 'Staff' ? 5 : 3);
+    const joined = b.joined_date || b.created_at || getLocalTodayIso();
+    const canonicalPhoto =
+      b.photo_url ||
+      b.photo_path ||
+      b.photoDataUrl ||
+      b.photoUrl ||
+      b.photo ||
+      undefined;
+
+    const clean: Borrower = {
+      ...b,
+      role: role as BorrowerRole,
+      university_id: uid,
+      student_id: uid,
+      barcode,
+      status: status as BorrowerStatus,
+      borrow_limit: limit,
+      joined_date: joined,
+      phone: b.phone ? this.normalizePakistaniPhone(b.phone) : '',
+      department: b.department || 'General',
+      program: b.program || (role === 'Student' ? 'BCS' : role),
+      photo_url: canonicalPhoto,
+    };
+    delete clean.photo_path;
+    delete clean.photoUrl;
+    delete clean.photoDataUrl;
+    delete clean.photo;
+    return clean;
+  }
+
   static getBorrowers(): Borrower[] {
+    if (this.borrowersCache !== null) {
+      return this.borrowersCache;
+    }
     try {
       const data = localStorage.getItem(STORAGE_KEYS.BORROWERS);
-      let list: Borrower[];
-      if (!data) {
-        list = INITIAL_BORROWERS;
-        localStorage.setItem(STORAGE_KEYS.BORROWERS, JSON.stringify(list));
+      if (data) {
+        const parsed: Borrower[] = JSON.parse(data);
+        const list = Array.isArray(parsed) ? parsed.map((b) => this.normalizeBorrowerRecord(b)) : [];
+        this.borrowersCache = list;
         return list;
       }
-      list = JSON.parse(data);
-      // Migration: ensure role, university_id, barcode, borrow_limit, status, etc.
-      let changed = false;
-      list = list.map(b => {
-        let mod = false;
-        const role = b.role || (b.name?.includes('Dr.') || b.name?.includes('Prof') ? 'Faculty' : 'Student');
-        const uid = b.university_id || b.student_id || `ULM-${b.id}`;
-        const barcode = b.barcode || uid;
-        const status = b.status || (b.is_active ? 'active' : 'left');
-        const limit = b.borrow_limit || (role === 'Faculty' ? 10 : role === 'Staff' ? 5 : 3);
-        const joined = b.joined_date || b.created_at || new Date().toISOString().split('T')[0];
-
-        if (b.role !== role || b.university_id !== uid || b.barcode !== barcode || b.status !== status || b.borrow_limit !== limit || !b.joined_date) {
-          mod = true;
-          changed = true;
-        }
-
-        return {
-          ...b,
-          role: role as any,
-          university_id: uid,
-          student_id: uid,
-          barcode,
-          status: status as any,
-          borrow_limit: limit,
-          joined_date: joined,
-          phone: b.phone ? this.normalizePakistaniPhone(b.phone) : '0300-0000000',
-          department: b.department || 'Computer Science',
-          program: b.program || (role === 'Student' ? 'BCS' : role),
-        };
-      });
-
-      if (changed) {
-        localStorage.setItem(STORAGE_KEYS.BORROWERS, JSON.stringify(list));
+      if (this.isExplicitlyCleared()) {
+        this.borrowersCache = [];
+        return [];
       }
-      return list;
+      const seeded = INITIAL_BORROWERS.map((b) => this.normalizeBorrowerRecord(b));
+      this.borrowersCache = seeded;
+      try {
+        localStorage.setItem(STORAGE_KEYS.BORROWERS, JSON.stringify(seeded));
+      } catch {}
+      void idbSet('borrowers_registry', seeded).catch(() => {});
+      return seeded;
     } catch {
-      return INITIAL_BORROWERS;
+      return this.isExplicitlyCleared() ? [] : INITIAL_BORROWERS;
     }
   }
 
   static saveBorrowers(borrowers: Borrower[]): void {
+    const normalized = (Array.isArray(borrowers) ? borrowers : []).map((b) =>
+      this.normalizeBorrowerRecord(b)
+    );
+    this.borrowersMutationVersion += 1;
+    this.borrowersCache = normalized;
+    void idbSet('borrowers_registry', normalized).catch((err) => {
+      console.error('[ULM-Storage] Failed writing borrowers to IndexedDB:', err);
+      notifyGlassToast({
+        type: 'danger',
+        title: 'Member Save Error',
+        message: 'Could not save member registry to local database. Please check disk space.',
+      });
+    });
+
     try {
-      localStorage.setItem(STORAGE_KEYS.BORROWERS, JSON.stringify(borrowers));
-    } catch {}
-    this.notifyMutation();
+      localStorage.setItem(STORAGE_KEYS.BORROWERS, JSON.stringify(normalized));
+    } catch {
+      // If portraits exceed 5MB localStorage quota, store lightweight metadata in localStorage while full photos remain safely in IndexedDB
+      try {
+        const stripped = normalized.map(({ photo_url: _omit, ...rest }) => rest);
+        localStorage.setItem(STORAGE_KEYS.BORROWERS, JSON.stringify(stripped));
+      } catch (innerErr) {
+        console.warn('[ULM-Storage] localStorage mirror skipped for borrowers (stored safely in IndexedDB):', innerErr);
+      }
+    }
+    this.notifyMutation({ skipBookReconcile: true });
   }
 
   static addBorrower(borrower: Omit<Borrower, 'id' | 'created_at' | 'updated_at' | 'is_active'>): { success: boolean; message: string; borrower?: Borrower; existingBorrowerId?: string } {
-    const borrowers = this.getBorrowers();
+    const borrowers = [...this.getBorrowers()];
     const uid = (borrower.university_id || borrower.student_id || '').trim().toUpperCase();
+    if (!uid) {
+      return {
+        success: false,
+        message: 'University / Registration ID is required.',
+      };
+    }
 
     // Check duplicate university ID
-    const existing = borrowers.find(b => (b.university_id || b.student_id).trim().toUpperCase() === uid && b.status !== 'left');
+    const existing = borrowers.find(
+      (b) => (b.university_id || b.student_id || '').trim().toUpperCase() === uid && b.status !== 'left'
+    );
     if (existing) {
-      return { 
-        success: false, 
+      return {
+        success: false,
         message: `Member with Registration / Employee ID "${uid}" is already registered (${existing.name}).`,
         existingBorrowerId: existing.id
       };
     }
 
-    const normPhone = this.normalizePakistaniPhone(borrower.phone);
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const normPhone = borrower.phone ? this.normalizePakistaniPhone(borrower.phone) : '';
+    const now = getLocalDateTimeIso();
     const resolvedPhoto =
       borrower.photo_url ||
       borrower.photo_path ||
@@ -1715,7 +1969,7 @@ export class LibraryStorage {
       borrower.photoUrl ||
       borrower.photo ||
       undefined;
-    const newBorrower: Borrower = {
+    const newBorrower: Borrower = this.normalizeBorrowerRecord({
       ...borrower,
       id: this.generateId('bor'),
       role: borrower.role || 'Student',
@@ -1724,35 +1978,39 @@ export class LibraryStorage {
       barcode: borrower.barcode || uid,
       phone: normPhone,
       photo_url: resolvedPhoto,
-      photo_path: resolvedPhoto,
-      photoUrl: resolvedPhoto,
-      photoDataUrl: resolvedPhoto,
-      photo: resolvedPhoto,
       borrow_limit: borrower.borrow_limit || (borrower.role === 'Faculty' ? 10 : borrower.role === 'Staff' ? 5 : 3),
-      joined_date: borrower.joined_date || new Date().toISOString().split('T')[0],
+      joined_date: borrower.joined_date || getLocalTodayIso(),
       valid_until: borrower.valid_until || null,
       status: borrower.status || 'active',
       created_at: now,
       updated_at: now,
       is_active: true,
-    };
+    });
 
     borrowers.unshift(newBorrower);
     this.saveBorrowers(borrowers);
+    void UnlimitedStorageDriver.upsertBatch('borrowers', [
+      newBorrower as unknown as Record<string, unknown>,
+    ]).catch((err) => {
+      console.error('[ULM-Storage] Failed mirroring new borrower to UnlimitedStorageDriver:', err);
+    });
+    if (newBorrower.photo_url) {
+      void UnlimitedStorageDriver.savePortrait(newBorrower.id, newBorrower.photo_url).catch(() => {});
+    }
 
     this.logHistory({
       action: 'BORROWER_ADDED',
       description: `Registered ${newBorrower.role} "${newBorrower.name}" (${newBorrower.university_id})`,
       barcode: newBorrower.university_id,
       borrower_id: newBorrower.id,
-      user: 'Desk-Registrar',
+      user: this.getOperatorName(),
     });
 
     return { success: true, message: 'Person enrolled successfully.', borrower: newBorrower };
   }
 
   static updateBorrower(id: string, updates: Partial<Borrower>): { success: boolean; message: string; borrower?: Borrower } {
-    const borrowers = this.getBorrowers();
+    const borrowers = [...this.getBorrowers()];
     const index = borrowers.findIndex(b => b.id === id);
     if (index === -1) {
       return { success: false, message: 'Borrower record not found in database.' };
@@ -1760,7 +2018,9 @@ export class LibraryStorage {
 
     if (updates.university_id) {
       const targetUid = updates.university_id.trim().toUpperCase();
-      const duplicate = borrowers.find(b => b.id !== id && (b.university_id || b.student_id).trim().toUpperCase() === targetUid && b.status !== 'left');
+      const duplicate = borrowers.find(
+        (b) => b.id !== id && (b.university_id || b.student_id || '').trim().toUpperCase() === targetUid && b.status !== 'left'
+      );
       if (duplicate) {
         return { success: false, message: `University ID "${updates.university_id}" is already assigned to "${duplicate.name}".` };
       }
@@ -1779,36 +2039,33 @@ export class LibraryStorage {
         updates.photoUrl ||
         updates.photo ||
         undefined
-      : borrowers[index].photo_url ||
-        borrowers[index].photo_path ||
-        borrowers[index].photoDataUrl ||
-        borrowers[index].photoUrl ||
-        borrowers[index].photo ||
-        undefined;
+      : borrowers[index].photo_url || undefined;
 
-    const updated: Borrower = {
+    const updated: Borrower = this.normalizeBorrowerRecord({
       ...borrowers[index],
       ...updates,
       photo_url: syncedPhoto,
-      photo_path: syncedPhoto,
-      photoUrl: syncedPhoto,
-      photoDataUrl: syncedPhoto,
-      photo: syncedPhoto,
       student_id: updates.university_id || borrowers[index].university_id || borrowers[index].student_id,
       barcode: updates.barcode || updates.university_id || borrowers[index].barcode,
       phone: updates.phone ? this.normalizePakistaniPhone(updates.phone) : borrowers[index].phone,
-      updated_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
-    };
+      updated_at: getLocalDateTimeIso(),
+    });
 
     borrowers[index] = updated;
     this.saveBorrowers(borrowers);
+    void UnlimitedStorageDriver.upsertBatch('borrowers', [
+      updated as unknown as Record<string, unknown>,
+    ]).catch(() => {});
+    if (updated.photo_url) {
+      void UnlimitedStorageDriver.savePortrait(updated.id, updated.photo_url).catch(() => {});
+    }
 
     this.logHistory({
       action: 'BORROWER_UPDATED',
       description: `Updated borrower profile "${updated.name}" (${updated.university_id})`,
       barcode: updated.university_id,
       borrower_id: id,
-      user: 'Librarian-Admin',
+      user: this.getOperatorName(),
     });
 
     return { success: true, message: 'Borrower profile updated successfully.', borrower: updated };
@@ -1823,22 +2080,27 @@ export class LibraryStorage {
 
     borrowers[index].status = newStatus;
     borrowers[index].is_active = newStatus === 'active';
-    borrowers[index].updated_at = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    borrowers[index].updated_at = getLocalDateTimeIso();
     this.saveBorrowers(borrowers);
+    void UnlimitedStorageDriver.upsertBatch('borrowers', [
+      borrowers[index] as unknown as Record<string, unknown>,
+    ]).catch((err) => {
+      console.error('[ULM-Storage] Failed syncing borrower status to UnlimitedStorageDriver:', err);
+    });
 
     this.logHistory({
       action: 'BORROWER_STATUS_CHANGED',
       description: `Changed status of "${borrowers[index].name}" to ${newStatus}`,
       barcode: borrowers[index].university_id,
       borrower_id: id,
-      user: 'Librarian-Admin'
+      user: this.getOperatorName(),
     });
 
     return { success: true, message: `Member status updated to "${newStatus}".` };
   }
 
   static deleteBorrower(id: string, permanent: boolean = true): { success: boolean; message: string } {
-    const borrowers = this.getBorrowers();
+    const borrowers = [...this.getBorrowers()];
     const index = borrowers.findIndex(b => b.id === id);
     if (index === -1) {
       return { success: false, message: 'Borrower record not found in database.' };
@@ -1864,15 +2126,20 @@ export class LibraryStorage {
     if (hasHistory) {
       borrowers[index].status = 'left';
       borrowers[index].is_active = false;
-      borrowers[index].updated_at = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      borrowers[index].updated_at = getLocalDateTimeIso();
       this.saveBorrowers(borrowers);
+      void UnlimitedStorageDriver.upsertBatch('borrowers', [
+        borrowers[index] as unknown as Record<string, unknown>,
+      ]).catch((err) => {
+        console.error('[ULM-Storage] Failed syncing archived borrower to UnlimitedStorageDriver:', err);
+      });
 
       this.logHistory({
         action: 'BORROWER_ARCHIVED',
         description: `Member "${memberName}" (${studentId}) has loan transaction history. Ledger preserved and status set to 'left'.`,
         barcode: studentId,
         borrower_id: id,
-        user: 'Librarian-Admin',
+        user: this.getOperatorName(),
       });
 
       return {
@@ -1883,18 +2150,28 @@ export class LibraryStorage {
 
     if (permanent) {
       borrowers.splice(index, 1);
+      this.saveBorrowers(borrowers);
+      void UnlimitedStorageDriver.deleteByIds('borrowers', [id]).catch((err) => {
+        console.error('[ULM-Storage] Failed deleting borrower from UnlimitedStorageDriver:', err);
+      });
     } else {
       borrowers[index].status = 'left';
       borrowers[index].is_active = false;
+      borrowers[index].updated_at = getLocalDateTimeIso();
+      this.saveBorrowers(borrowers);
+      void UnlimitedStorageDriver.upsertBatch('borrowers', [
+        borrowers[index] as unknown as Record<string, unknown>,
+      ]).catch((err) => {
+        console.error('[ULM-Storage] Failed syncing deactivated borrower to UnlimitedStorageDriver:', err);
+      });
     }
-    this.saveBorrowers(borrowers);
 
     this.logHistory({
       action: 'BORROWER_DELETED',
       description: `${permanent ? 'Purged' : 'Deactivated'} borrower profile "${memberName}" (${studentId})`,
       barcode: studentId,
       borrower_id: id,
-      user: 'Librarian-Admin',
+      user: this.getOperatorName(),
     });
 
     return {
@@ -1954,34 +2231,67 @@ export class LibraryStorage {
 
   // --- Transactions & Circulation ---
   static getTransactions(): Transaction[] {
+    if (this.transactionsCache !== null) {
+      return this.transactionsCache;
+    }
     try {
       const data =
         localStorage.getItem(STORAGE_KEYS.TRANSACTIONS) ||
         localStorage.getItem('ulm_circulation_records_v1');
-      if (!data) {
-        localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(INITIAL_TRANSACTIONS));
-        localStorage.setItem('ulm_circulation_records_v1', JSON.stringify(INITIAL_TRANSACTIONS));
-        return INITIAL_TRANSACTIONS;
+      if (data) {
+        const parsed = JSON.parse(data);
+        const list = Array.isArray(parsed) ? parsed : [];
+        this.transactionsCache = list;
+        return list;
       }
-      return JSON.parse(data);
-    } catch {
+      if (this.isExplicitlyCleared()) {
+        this.transactionsCache = [];
+        return [];
+      }
+      this.transactionsCache = INITIAL_TRANSACTIONS;
+      try {
+        const ser = JSON.stringify(INITIAL_TRANSACTIONS);
+        localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, ser);
+        localStorage.setItem('ulm_circulation_records_v1', ser);
+      } catch {}
+      void idbSet('circulation_loans', INITIAL_TRANSACTIONS).catch(() => {});
       return INITIAL_TRANSACTIONS;
+    } catch {
+      return this.isExplicitlyCleared() ? [] : INITIAL_TRANSACTIONS;
     }
   }
 
-  static saveTransactions(txs: Transaction[]): void {
-    void idbSet('circulation_loans', txs).catch(() => {});
-    if (txs.length <= 1500) {
+  static saveTransactions(
+    txs: Transaction[],
+    options?: { skipBookReconcile?: boolean }
+  ): void {
+    const safeList = Array.isArray(txs) ? txs : [];
+    this.transactionsCache = safeList;
+    void idbSet('circulation_loans', safeList).catch((err) => {
+      console.error('[ULM-Storage] Failed writing circulation_loans to IndexedDB:', err);
+      notifyGlassToast({
+        type: 'danger',
+        title: 'Loan Save Error',
+        message: 'Could not save circulation records to local database.',
+      });
+    });
+
+    if (safeList.length <= 1500) {
       try {
-        const serializedTxs = JSON.stringify(txs);
+        const serializedTxs = JSON.stringify(safeList);
         localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, serializedTxs);
         localStorage.setItem('ulm_circulation_records_v1', serializedTxs);
       } catch {}
+    } else {
+      try {
+        localStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
+        localStorage.removeItem('ulm_circulation_records_v1');
+      } catch {}
     }
 
-    // Reconcile books against the updated loans and persist asynchronously to IndexedDB
-    if (this.booksCache) {
-      const reconciledBooks = reconcileBooksWithLoans(this.booksCache, txs);
+    // Reconcile books against the updated loans once (skipped when issueBook/returnBook already patched the single affected copy)
+    if (!options?.skipBookReconcile && this.booksCache) {
+      const reconciledBooks = reconcileBooksWithLoans(this.booksCache, safeList);
       this.booksCache = reconciledBooks;
       void idbSet('books_catalog', reconciledBooks).catch(() => {});
       if (reconciledBooks.length <= 1500) {
@@ -1994,111 +2304,114 @@ export class LibraryStorage {
       }
     }
 
-    this.notifyMutation();
+    this.notifyMutation({ skipBookReconcile: Boolean(options?.skipBookReconcile) });
+  }
+
+  private static persistBooksCacheSilent(books: Book[]): void {
+    this.booksCache = books;
+    void idbSet('books_catalog', books).catch(() => {});
+    if (books.length <= 1500) {
+      try {
+        const serializedBooks = JSON.stringify(books);
+        localStorage.setItem(STORAGE_KEYS.BOOKS, serializedBooks);
+        localStorage.setItem(STORAGE_KEYS.MASTER_BOOKS, serializedBooks);
+        localStorage.setItem('ulm_storage_engine_books_v1', serializedBooks);
+      } catch {}
+    }
   }
 
   static issueBook(
     bookId: string,
     borrowerId: string,
     daysOrDueDate: number | string = 14,
-    options?: { overrideQuota?: boolean; overrideReason?: string }
-  ): { success: boolean; message: string; transaction?: Transaction; quotaExceeded?: boolean; activeCount?: number; limit?: number } {
-    const books = this.getBooks();
-    const bookIndex = books.findIndex(b => (b.id === bookId || b.barcode === bookId) && b.is_active);
-    if (bookIndex === -1) return { success: false, message: 'Book not found in database.' };
+    options?: { overrideQuota?: boolean; overrideReason?: string; bookOverride?: Book }
+  ): {
+    success: boolean;
+    message: string;
+    transaction?: Transaction;
+    updatedBook?: Book;
+    quotaExceeded?: boolean;
+    activeCount?: number;
+    limit?: number;
+  } {
+    const books = [...this.getBooks()];
+    const cleanLookup = String(bookId || '').trim();
+    const bookIndex = books.findIndex(
+      (b) =>
+        (b.id === cleanLookup || b.barcode === cleanLookup) &&
+        b.is_active !== false
+    );
 
-    const book = books[bookIndex];
-    const transactions = this.getTransactions();
+    const book: Book | undefined =
+      bookIndex !== -1
+        ? books[bookIndex]
+        : options?.bookOverride && options.bookOverride.is_active !== false
+        ? options.bookOverride
+        : undefined;
+
+    if (!book) return { success: false, message: 'Book not found in database.' };
+
+    const loanableCheck = isCopyLoanable(book);
+    if (!loanableCheck.ok) {
+      return { success: false, message: loanableCheck.reason || 'Book copy is not available for circulation.' };
+    }
+
+    const transactions = [...this.getTransactions()];
     const existingBookActiveLoans = transactions.filter(
-      t =>
+      (t) =>
         (t.book_id === book.id || (book.barcode && t.barcode === book.barcode)) &&
         String(t.status || '').toUpperCase() !== 'RETURNED' &&
         !t.return_date
     );
-    if (
-      book.is_checked_out ||
-      book.available_quantity <= 0 ||
-      String(book.status || '').toUpperCase() === 'ISSUED' ||
-      existingBookActiveLoans.length >= 1
-    ) {
-      return { success: false, message: `Copy "${book.book_name}" (Acc #${book.accession_no || book.barcode}) is already checked out.` };
+    if (existingBookActiveLoans.length >= 1) {
+      return {
+        success: false,
+        message: `Copy "${book.book_name}" (Acc #${book.accession_no || book.barcode}) is already checked out.`,
+      };
     }
 
     const borrowers = this.getBorrowers();
-    const borrower = borrowers.find(b => b.id === borrowerId);
+    const borrower = borrowers.find((b) => b.id === borrowerId);
     if (!borrower) return { success: false, message: 'Borrower record not found.' };
 
-    // CIRCULATION RULES ENFORCEMENT:
-    // 1. Status is not active (STRICT BLOCK — cannot be overridden)
-    if (borrower.status !== 'active') {
+    // UNIFIED CIRCULATION POLICY ENFORCEMENT
+    const settings = this.getSettings();
+    const eligibility = evaluateBorrowerEligibility(borrower, transactions, settings, {
+      allowQuotaOverride: Boolean(options?.overrideQuota),
+    });
+
+    if (eligibility.hardBlock) {
       return {
         success: false,
-        message: `Issuing blocked: Member account status is "${borrower.status.toUpperCase()}". Only active members can borrow library books.`
+        message: `Issuing blocked: ${eligibility.reasons.join(' ')}`,
       };
     }
 
-    // 2. Valid until has passed (STRICT BLOCK — cannot be overridden)
-    const todayStr = new Date().toISOString().split('T')[0];
-    if (borrower.valid_until && borrower.valid_until < todayStr) {
-      return {
-        success: false,
-        message: `Issuing blocked: Membership card expired on ${borrower.valid_until}. Please renew membership credentials at registration desk.`
-      };
-    }
-
-    // 3. Borrow limit reached (Allow confirmed Librarian Quota Override with mandatory audit log)
-    const activeLoans = transactions.filter(
-      t => t.borrower_id === borrowerId && String(t.status || '').toUpperCase() !== 'RETURNED' && !t.return_date
-    );
-    const limit = Math.max(1, Number(borrower.borrow_limit) || (borrower.role === 'Faculty' ? 10 : borrower.role === 'Staff' ? 5 : 3));
-    const quotaExceeded = activeLoans.length >= limit;
+    const quotaExceeded = eligibility.activeLoanCount >= eligibility.borrowLimit;
     if (quotaExceeded && !options?.overrideQuota) {
       return {
         success: false,
         quotaExceeded: true,
-        activeCount: activeLoans.length,
-        limit,
-        message: `Issuing blocked: Borrow limit reached (${activeLoans.length} / ${limit} books). Return an existing borrowed item or confirm Librarian Quota Override.`
+        activeCount: eligibility.activeLoanCount,
+        limit: eligibility.borrowLimit,
+        message: `Issuing blocked: Borrow limit reached (${eligibility.activeLoanCount} / ${eligibility.borrowLimit} books). Return an existing borrowed item or confirm Librarian Quota Override.`,
       };
     }
 
-    // 4. Unpaid fines exceed settings threshold (clamped >= 0 and finite)
-    const settings = this.getSettings();
-    const rawFineRate = Number(settings.fine_per_day_pkr);
-    const fineRate = Number.isFinite(rawFineRate) ? Math.max(0, rawFineRate) : 50;
-    const rawMaxFine = Number((settings as any).max_unpaid_fine_pkr);
-    const maxUnpaidFine = Number.isFinite(rawMaxFine) ? Math.max(0, rawMaxFine) : 500;
-    const todayMs = new Date(todayStr).getTime();
-    let unpaidFineTotal = 0;
-    activeLoans.forEach(loan => {
-      if (loan.due_date && loan.due_date < todayStr) {
-        const dueMs = new Date(loan.due_date).getTime();
-        const diffMs = todayMs - dueMs;
-        if (Number.isFinite(diffMs) && diffMs > 0) {
-          const days = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
-          unpaidFineTotal += days * fineRate;
-        }
-      }
-    });
-
-    if (unpaidFineTotal > maxUnpaidFine) {
-      return {
-        success: false,
-        message: `Issuing blocked: Outstanding overdue fines (Rs ${unpaidFineTotal}) exceed institutional limit of Rs ${maxUnpaidFine}. Settle overdue fines to restore circulation privileges.`
-      };
-    }
-
-    const now = new Date();
-    const issueDateStr = now.toISOString().split('T')[0];
+    const issueDateStr = getLocalTodayIso();
     let dueDateStr: string;
     if (typeof daysOrDueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(daysOrDueDate)) {
       dueDateStr = daysOrDueDate;
     } else {
-      const daysCount = typeof daysOrDueDate === 'number' && Number.isFinite(daysOrDueDate) ? Math.max(1, Math.round(daysOrDueDate)) : 14;
-      const dueDate = new Date(now.getTime() + daysCount * 24 * 60 * 60 * 1000);
-      dueDateStr = dueDate.toISOString().split('T')[0];
+      const daysCount =
+        typeof daysOrDueDate === 'number' && Number.isFinite(daysOrDueDate)
+          ? Math.max(1, Math.round(daysOrDueDate))
+          : 14;
+      dueDateStr = addDaysToLocalIso(issueDateStr, daysCount);
     }
-    const nowTimeStr = now.toISOString().replace('T', ' ').substring(0, 19);
+    const nowLocal = getLocalDateTimeIso();
+    const issueTimeStr = nowLocal.slice(11, 19);
+    const nowTimeStr = nowLocal;
 
     const newTx: Transaction = {
       id: this.generateId('tx'),
@@ -2110,26 +2423,57 @@ export class LibraryStorage {
       student_id: borrower.university_id || borrower.student_id,
       action: 'ISSUE',
       issue_date: issueDateStr,
+      issue_time: issueTimeStr,
       due_date: dueDateStr,
       return_date: null,
+      return_time: null,
+      returned_at: null,
       quantity: 1,
       status: 'ACTIVE',
+      renewed_count: 0,
       created_at: nowTimeStr,
+      updated_at: nowTimeStr,
     };
 
-    transactions.unshift(newTx);
-    this.saveTransactions(transactions);
-    this.saveBooks(books);
+    const updatedBook: Book = {
+      ...book,
+      available_quantity: 0,
+      available_copies: 0,
+      status: 'Issued',
+      is_checked_out: true,
+      active_loan_id: newTx.id,
+      borrower_name: borrower.name,
+      due_date: dueDateStr,
+      updated_at: nowTimeStr,
+    };
 
+    // Single-copy O(1) patch in legacy cache ONLY when present (never overwrite disk-paged mode with empty/partial array)
+    if (bookIndex !== -1) {
+      books[bookIndex] = updatedBook;
+      this.persistBooksCacheSilent(books);
+    }
+
+    // Authoritative persistence to UnlimitedStorageDriver (IndexedDB / Desktop SQLite)
+    void UnlimitedStorageDriver.upsertBatch('books', [
+      updatedBook as unknown as Record<string, unknown>,
+    ]).catch(() => {});
+    void UnlimitedStorageDriver.upsertBatch('transactions', [
+      newTx as unknown as Record<string, unknown>,
+    ]).catch(() => {});
+
+    transactions.unshift(newTx);
+    this.saveTransactions(transactions, { skipBookReconcile: true });
+
+    const operator = this.getOperatorName();
     if (quotaExceeded && options?.overrideQuota) {
       const reasonText = options.overrideReason?.trim() ? ` — Reason: ${options.overrideReason.trim()}` : '';
       this.logHistory({
         action: 'QUOTA_OVERRIDE',
-        description: `Librarian Quota Override for ${borrower.name} (${borrower.university_id || borrower.student_id}): issued "${book.book_name}" at ${activeLoans.length + 1}/${limit} active loans${reasonText}`,
+        description: `Librarian Quota Override for ${borrower.name} (${borrower.university_id || borrower.student_id}): issued "${book.book_name}" at ${eligibility.activeLoanCount + 1}/${eligibility.borrowLimit} active loans${reasonText}`,
         barcode: book.barcode,
         book_id: book.id,
         borrower_id: borrower.id,
-        user: 'Circulation-Desk-01',
+        user: operator,
       });
     }
 
@@ -2139,7 +2483,7 @@ export class LibraryStorage {
       barcode: book.barcode,
       book_id: book.id,
       borrower_id: borrower.id,
-      user: 'Circulation-Desk-01',
+      user: operator,
     });
 
     return {
@@ -2148,16 +2492,79 @@ export class LibraryStorage {
         ? `"${book.book_name}" issued to ${borrower.name} (Librarian Quota Override logged).`
         : `"${book.book_name}" issued to ${borrower.name}.`,
       transaction: newTx,
+      updatedBook,
     };
   }
 
-  static returnBook(transactionIdOrBookId: string): { success: boolean; message: string } {
-    const transactions = this.getTransactions();
-    let txIndex = transactions.findIndex(t => t.id === transactionIdOrBookId);
+  /**
+   * Async Unlimited-Paged-Mode-safe wrapper for issueBook().
+   * Resolves books from UnlimitedStorageDriver by id/barcode/accession_no when not in RAM,
+   * executes all circulation rules, and awaits authoritative disk persistence.
+   */
+  static async issueBookUnlimited(
+    bookIdOrBarcode: string,
+    borrowerId: string,
+    daysOrDueDate: number | string = 14,
+    options?: { overrideQuota?: boolean; overrideReason?: string; bookOverride?: Book }
+  ): Promise<{
+    success: boolean;
+    message: string;
+    transaction?: Transaction;
+    updatedBook?: Book;
+    quotaExceeded?: boolean;
+    activeCount?: number;
+    limit?: number;
+  }> {
+    let resolvedBook: Book | undefined = options?.bookOverride;
+
+    if (!resolvedBook) {
+      const legacy = this.getBooks();
+      const clean = String(bookIdOrBarcode || '').trim();
+      resolvedBook = legacy.find(
+        (b) => (b.id === clean || b.barcode === clean) && b.is_active !== false
+      );
+    }
+
+    if (!resolvedBook) {
+      const diskHit = await UnlimitedStorageDriver.findBookByCodeOrId<Book>(bookIdOrBarcode).catch(
+        () => null
+      );
+      if (diskHit) resolvedBook = diskHit;
+    }
+
+    const res = this.issueBook(
+      resolvedBook ? resolvedBook.id : bookIdOrBarcode,
+      borrowerId,
+      daysOrDueDate,
+      { ...options, bookOverride: resolvedBook }
+    );
+
+    if (res.success && res.updatedBook) {
+      await UnlimitedStorageDriver.upsertBatch('books', [
+        res.updatedBook as unknown as Record<string, unknown>,
+      ]).catch(() => {});
+      if (res.transaction) {
+        await UnlimitedStorageDriver.upsertBatch('transactions', [
+          res.transaction as unknown as Record<string, unknown>,
+        ]).catch(() => {});
+      }
+      await UnlimitedStorageDriver.refreshStats().catch(() => {});
+    }
+
+    return res;
+  }
+
+  static returnBook(transactionIdOrBookId: string): {
+    success: boolean;
+    message: string;
+    transaction?: Transaction;
+    updatedBook?: Book;
+  } {
+    const transactions = [...this.getTransactions()];
+    let txIndex = transactions.findIndex((t) => t.id === transactionIdOrBookId);
     if (txIndex === -1) {
-      // Allow returning directly by book_id or barcode when triggered from a Book Card Return button
       txIndex = transactions.findIndex(
-        t =>
+        (t) =>
           (t.book_id === transactionIdOrBookId || t.barcode === transactionIdOrBookId) &&
           String(t.status || '').toUpperCase() !== 'RETURNED' &&
           !t.return_date
@@ -2170,18 +2577,79 @@ export class LibraryStorage {
       return { success: false, message: 'This book has already been marked as returned.' };
     }
 
-    const now = new Date();
-    const returnDateStr = now.toISOString().split('T')[0];
+    const returnDateStr = getLocalTodayIso();
+    const nowTimeStr = getLocalDateTimeIso();
+    const returnTimeStr = nowTimeStr.slice(11, 19);
 
-    transactions[txIndex] = {
+    const returnedTx: Transaction = {
       ...tx,
       status: 'RETURNED',
       return_date: returnDateStr,
+      return_time: returnTimeStr,
+      returned_at: nowTimeStr,
+      updated_at: nowTimeStr,
     };
-    this.saveTransactions(transactions);
+    transactions[txIndex] = returnedTx;
 
-    const books = this.getBooks();
-    this.saveBooks(books);
+    const buildRestoredBook = (src: Book): Book => {
+      const restoredQty = Math.max(1, Number(src.total_quantity ?? src.total_copies ?? 1) || 1);
+      return {
+        ...src,
+        available_quantity: restoredQty,
+        available_copies: restoredQty,
+        status: 'Available',
+        is_checked_out: false,
+        active_loan_id: undefined,
+        borrower_name: undefined,
+        due_date: undefined,
+        updated_at: nowTimeStr,
+      };
+    };
+
+    // Single-copy O(1) patch in legacy cache if present
+    const books = [...this.getBooks()];
+    const bIdx = books.findIndex(
+      (b) => b.id === tx.book_id || (tx.barcode && b.barcode === tx.barcode)
+    );
+    let restoredBook: Book | undefined;
+    if (bIdx !== -1) {
+      restoredBook = buildRestoredBook(books[bIdx]);
+      books[bIdx] = restoredBook;
+      this.persistBooksCacheSilent(books);
+      void UnlimitedStorageDriver.upsertBatch('books', [
+        restoredBook as unknown as Record<string, unknown>,
+      ]).catch(() => {});
+    } else {
+      // Unlimited Paged Mode: look up book directly in UnlimitedStorageDriver & persist Available state
+      const lookupCode = tx.book_id || tx.barcode || transactionIdOrBookId;
+      void (async () => {
+        try {
+          const diskBook = await UnlimitedStorageDriver.findBookByCodeOrId<Book>(lookupCode);
+          if (diskBook) {
+            const patched = buildRestoredBook(diskBook);
+            await UnlimitedStorageDriver.upsertBatch('books', [
+              patched as unknown as Record<string, unknown>,
+            ]);
+            await UnlimitedStorageDriver.refreshStats().catch(() => {});
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('ulm-library-sync', {
+                  detail: { updatedBooks: [patched], reason: 'book_return' },
+                })
+              );
+            }
+          }
+        } catch {
+          // ignore async persistence warning
+        }
+      })();
+    }
+
+    void UnlimitedStorageDriver.upsertBatch('transactions', [
+      returnedTx as unknown as Record<string, unknown>,
+    ]).catch(() => {});
+
+    this.saveTransactions(transactions, { skipBookReconcile: true });
 
     this.logHistory({
       action: 'BOOK_RETURNED',
@@ -2189,10 +2657,250 @@ export class LibraryStorage {
       barcode: tx.barcode || '',
       book_id: tx.book_id,
       borrower_id: tx.borrower_id,
-      user: 'Circulation-Desk-01',
+      user: this.getOperatorName(),
     });
 
-    return { success: true, message: `Book returned and shelf quantity replenished (+1).` };
+    return {
+      success: true,
+      message: `Book returned and shelf quantity replenished (+1).`,
+      transaction: returnedTx,
+      updatedBook: restoredBook,
+    };
+  }
+
+  /**
+   * Renews an active loan by extending due_date by `extraDays` (default 14 days).
+   * Enforces max_renewals (default 2) and blocks renewal for suspended/expired members.
+   */
+  static renewLoan(
+    transactionId: string,
+    extraDays: number = 14
+  ): { success: boolean; message: string; transaction?: Transaction } {
+    const transactions = [...this.getTransactions()];
+    const txIndex = transactions.findIndex((t) => t.id === transactionId);
+    if (txIndex === -1) {
+      return { success: false, message: 'Loan record not found.' };
+    }
+    const tx = transactions[txIndex];
+    if (tx.status === 'RETURNED' || tx.return_date) {
+      return { success: false, message: 'Cannot renew a loan that has already been returned.' };
+    }
+
+    const settings = this.getSettings();
+    const maxRenewals = Number.isFinite(Number(settings.max_renewals))
+      ? Math.max(0, Number(settings.max_renewals))
+      : 2;
+    const currentRenewals = Number(tx.renewed_count || 0);
+    if (currentRenewals >= maxRenewals) {
+      return {
+        success: false,
+        message: `Renewal limit reached (${currentRenewals}/${maxRenewals} renewals used). Please return the book.`,
+      };
+    }
+
+    const borrower = this.getBorrowers().find((b) => b.id === tx.borrower_id);
+    if (borrower && (borrower.status !== 'active' || borrower.is_active === false)) {
+      return {
+        success: false,
+        message: `Cannot renew: Member account status is "${borrower.status.toUpperCase()}".`,
+      };
+    }
+
+    const todayIso = getLocalTodayIso();
+    const baseDate = tx.due_date && tx.due_date > todayIso ? tx.due_date : todayIso;
+    const nextDueDate = addDaysToLocalIso(baseDate, Math.max(1, Math.round(extraDays)));
+    const nowTimeStr = getLocalDateTimeIso();
+
+    const updatedTx: Transaction = {
+      ...tx,
+      due_date: nextDueDate,
+      status: 'ACTIVE',
+      renewed_count: currentRenewals + 1,
+      renewed_at: nowTimeStr,
+      last_renewed_at: nowTimeStr,
+      updated_at: nowTimeStr,
+    };
+    transactions[txIndex] = updatedTx;
+
+    const books = [...this.getBooks()];
+    const bIdx = books.findIndex(
+      (b) => b.id === tx.book_id || (tx.barcode && b.barcode === tx.barcode)
+    );
+    if (bIdx !== -1) {
+      const updatedBook: Book = { ...books[bIdx], due_date: nextDueDate, updated_at: nowTimeStr };
+      books[bIdx] = updatedBook;
+      this.persistBooksCacheSilent(books);
+      void UnlimitedStorageDriver.upsertBatch('books', [
+        updatedBook as unknown as Record<string, unknown>,
+      ]).catch(() => {});
+    } else {
+      // Unlimited Paged Mode: sync renewed due_date onto book record inside UnlimitedStorageDriver
+      const lookupCode = tx.book_id || tx.barcode || '';
+      if (lookupCode) {
+        void (async () => {
+          try {
+            const diskBook = await UnlimitedStorageDriver.findBookByCodeOrId<Book>(lookupCode);
+            if (diskBook) {
+              const patched: Book = { ...diskBook, due_date: nextDueDate, updated_at: nowTimeStr };
+              await UnlimitedStorageDriver.upsertBatch('books', [
+                patched as unknown as Record<string, unknown>,
+              ]);
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('ulm-library-sync', {
+                    detail: { updatedBooks: [patched], reason: 'loan_renew' },
+                  })
+                );
+              }
+            }
+          } catch {
+            // ignore async sync warning
+          }
+        })();
+      }
+    }
+
+    void UnlimitedStorageDriver.upsertBatch('transactions', [
+      updatedTx as unknown as Record<string, unknown>,
+    ]).catch(() => {});
+
+    this.saveTransactions(transactions, { skipBookReconcile: true });
+
+    this.logHistory({
+      action: 'LOAN_RENEWED',
+      description: `Renewed "${tx.book_name || 'Book'}" for ${tx.borrower_name || 'Member'} (Renewal #${updatedTx.renewed_count}) — New Due Date: ${nextDueDate}`,
+      barcode: tx.barcode || '',
+      book_id: tx.book_id,
+      borrower_id: tx.borrower_id,
+      user: this.getOperatorName(),
+    });
+
+    return {
+      success: true,
+      message: `Loan renewed until ${nextDueDate} (${updatedTx.renewed_count}/${maxRenewals} renewals used).`,
+      transaction: updatedTx,
+    };
+  }
+
+  // --- Fine Ledger & Settlement ---
+  static getFineLedger(): FineLedgerEntry[] {
+    if (this.fineLedgerCache !== null) {
+      return this.fineLedgerCache;
+    }
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.FINE_LEDGER);
+      if (!raw) {
+        this.fineLedgerCache = [];
+        return [];
+      }
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed) ? parsed : [];
+      this.fineLedgerCache = list;
+      return list;
+    } catch {
+      return [];
+    }
+  }
+
+  static saveFineLedger(entries: FineLedgerEntry[]): void {
+    const safeList = Array.isArray(entries) ? entries : [];
+    this.fineLedgerCache = safeList;
+    void idbSet('fine_ledger_v1', safeList).catch(() => {});
+    try {
+      localStorage.setItem(STORAGE_KEYS.FINE_LEDGER, JSON.stringify(safeList.slice(0, 2000)));
+    } catch {}
+  }
+
+  static getUnpaidFineForBorrower(borrowerId: string): number {
+    const settings = this.getSettings();
+    const rate = getEffectiveFinePerDay(settings);
+    const todayIso = getLocalTodayIso();
+    const txs = this.getTransactions().filter((t) => t.borrower_id === borrowerId);
+    return txs.reduce((sum, tx) => sum + computeLoanFine(tx, rate, todayIso).outstandingPkr, 0);
+  }
+
+  static recordFineSettlement(
+    transactionId: string,
+    action: 'PAYMENT' | 'WAIVER',
+    amountPkr?: number,
+    note?: string
+  ): { success: boolean; message: string; entry?: FineLedgerEntry; transaction?: Transaction } {
+    const transactions = [...this.getTransactions()];
+    const txIndex = transactions.findIndex((t) => t.id === transactionId);
+    if (txIndex === -1) {
+      return { success: false, message: 'Loan record not found.' };
+    }
+
+    const tx = transactions[txIndex];
+    const settings = this.getSettings();
+    const rate = getEffectiveFinePerDay(settings);
+    const fineBreakdown = computeLoanFine(tx, rate);
+
+    if (fineBreakdown.outstandingPkr <= 0) {
+      return { success: false, message: 'No outstanding fine balance remains on this loan.' };
+    }
+
+    const appliedAmount =
+      amountPkr !== undefined && Number.isFinite(amountPkr) && amountPkr > 0
+        ? Math.min(fineBreakdown.outstandingPkr, Math.round(amountPkr))
+        : fineBreakdown.outstandingPkr;
+
+    const nextPaid = (tx.fine_paid_pkr || 0) + (action === 'PAYMENT' ? appliedAmount : 0);
+    const nextWaived = (tx.fine_waived_pkr || 0) + (action === 'WAIVER' ? appliedAmount : 0);
+    const remainingAfter = Math.max(0, fineBreakdown.grossFinePkr - nextPaid - nextWaived);
+
+    const updatedTx: Transaction = {
+      ...tx,
+      fine_paid_pkr: nextPaid,
+      fine_waived_pkr: nextWaived,
+      fine_settled: remainingAfter === 0,
+    };
+    transactions[txIndex] = updatedTx;
+
+    const shortCode = getSanitizedShortCode();
+    const receiptNo = `${shortCode}-FN-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+    const operator = this.getOperatorName();
+    const nowTimeStr = getLocalDateTimeIso();
+    updatedTx.updated_at = nowTimeStr;
+
+    const entry: FineLedgerEntry = {
+      id: this.generateId('fine'),
+      transaction_id: tx.id,
+      borrower_id: tx.borrower_id,
+      borrower_name: tx.borrower_name || 'Member',
+      book_id: tx.book_id,
+      book_name: tx.book_name || 'Book',
+      amount_pkr: appliedAmount,
+      action,
+      operator,
+      receipt_no: receiptNo,
+      note: note?.trim() || undefined,
+      created_at: nowTimeStr,
+    };
+
+    const ledger = [entry, ...this.getFineLedger()];
+    this.saveFineLedger(ledger);
+    this.saveTransactions(transactions, { skipBookReconcile: true });
+
+    const formattedAmount = formatLibraryCurrency(appliedAmount, settings);
+    this.logHistory({
+      action: action === 'PAYMENT' ? 'FINE_PAID' : 'FINE_WAIVED',
+      description: `${action === 'PAYMENT' ? 'Collected' : 'Waived'} ${formattedAmount} fine (${receiptNo}) for ${entry.borrower_name} — "${entry.book_name}"${entry.note ? ` (${entry.note})` : ''}`,
+      barcode: tx.barcode || '',
+      book_id: tx.book_id,
+      borrower_id: tx.borrower_id,
+      user: operator,
+    });
+
+    return {
+      success: true,
+      message:
+        action === 'PAYMENT'
+          ? `Fine payment of ${formattedAmount} recorded (Receipt ${receiptNo}).`
+          : `Fine of ${formattedAmount} waived (Ref ${receiptNo}).`,
+      entry,
+      transaction: updatedTx,
+    };
   }
 
   // --- History ---
@@ -2219,7 +2927,7 @@ export class LibraryStorage {
 
   static logHistory(entry: Omit<HistoryEntry, 'id' | 'created_at'>): void {
     const history = this.getHistory();
-    const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const now = getLocalDateTimeIso();
     const newEntry: HistoryEntry = {
       ...entry,
       id: `hist-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -2243,8 +2951,13 @@ export class LibraryStorage {
     this.notifyMutation();
   }
 
+  private static settingsQuotaFallback: SystemSettings | null = null;
+
   // --- Settings ---
   static getSettings(): SystemSettings {
+    if (this.settingsQuotaFallback) {
+      return { ...this.settingsQuotaFallback };
+    }
     try {
       const data = localStorage.getItem(STORAGE_KEYS.SETTINGS);
       const rawIdentity = localStorage.getItem('ulm_institutional_identity_v1');
@@ -2259,23 +2972,131 @@ export class LibraryStorage {
         delete parsed.theme;
         delete parsed.light_theme_style;
       }
+      const resolvedLogo =
+        parsedIdentity?.customLogoDataUri !== undefined
+          ? parsedIdentity.customLogoDataUri || undefined
+          : parsedIdentity?.customCrestUrl !== undefined
+          ? parsedIdentity.customCrestUrl || undefined
+          : parsed.custom_logo_data_uri ?? parsed.customLogoDataUri;
+
+      const resolvedDeptName =
+        parsedIdentity?.libraryDepartmentName ||
+        parsed.library_department_name ||
+        parsed.library_name ||
+        INITIAL_SETTINGS.library_department_name ||
+        INITIAL_SETTINGS.library_name;
+
+      const resolvedFinePerDay = Number.isFinite(Number(parsed.fine_per_day))
+        ? Number(parsed.fine_per_day)
+        : Number.isFinite(Number(parsed.fine_per_day_pkr))
+        ? Number(parsed.fine_per_day_pkr)
+        : Number(INITIAL_SETTINGS.fine_per_day ?? 10);
+
+      const resolvedMaxUnpaidFine = Number.isFinite(Number(parsed.max_unpaid_fine))
+        ? Number(parsed.max_unpaid_fine)
+        : Number.isFinite(Number(parsed.max_unpaid_fine_pkr))
+        ? Number(parsed.max_unpaid_fine_pkr)
+        : Number(INITIAL_SETTINGS.max_unpaid_fine ?? 500);
+
+      const defaultPolicies = INITIAL_SETTINGS.role_policies!;
+      const savedPolicies = parsed.role_policies || {};
+      const mergedPolicies = {
+        Student: {
+          max_books: Math.max(1, Number(savedPolicies.Student?.max_books ?? defaultPolicies.Student.max_books)),
+          loan_days: Math.max(1, Number(savedPolicies.Student?.loan_days ?? defaultPolicies.Student.loan_days)),
+        },
+        Faculty: {
+          max_books: Math.max(1, Number(savedPolicies.Faculty?.max_books ?? defaultPolicies.Faculty.max_books)),
+          loan_days: Math.max(1, Number(savedPolicies.Faculty?.loan_days ?? defaultPolicies.Faculty.loan_days)),
+        },
+        Staff: {
+          max_books: Math.max(1, Number(savedPolicies.Staff?.max_books ?? defaultPolicies.Staff.max_books)),
+          loan_days: Math.max(1, Number(savedPolicies.Staff?.loan_days ?? defaultPolicies.Staff.loan_days)),
+        },
+        Visitor: {
+          max_books: Math.max(1, Number(savedPolicies.Visitor?.max_books ?? defaultPolicies.Visitor.max_books)),
+          loan_days: Math.max(1, Number(savedPolicies.Visitor?.loan_days ?? defaultPolicies.Visitor.loan_days)),
+        },
+      };
+
       const merged: SystemSettings = {
         ...INITIAL_SETTINGS,
         ...parsed,
-        ...(parsedIdentity
-          ? {
-              university_name: parsedIdentity.universityName || parsed.university_name || INITIAL_SETTINGS.university_name,
-              library_name: parsedIdentity.libraryDepartmentName || parsed.library_name || INITIAL_SETTINGS.library_name,
-              campus_address: parsedIdentity.campusAddress || parsed.campus_address || INITIAL_SETTINGS.campus_address,
-              phone: parsedIdentity.contactPhone || parsed.phone || INITIAL_SETTINGS.phone,
-              email: parsedIdentity.circulationEmail || parsed.email || INITIAL_SETTINGS.email,
-              station_id: parsedIdentity.workstationNodeId || parsed.station_id || INITIAL_SETTINGS.station_id,
-              customLogoDataUri:
-                parsedIdentity.customCrestUrl !== undefined
-                  ? parsedIdentity.customCrestUrl || undefined
-                  : parsed.customLogoDataUri,
-            }
-          : {}),
+        university_name:
+          parsedIdentity?.universityName || parsed.university_name || INITIAL_SETTINGS.university_name,
+        short_code:
+          parsedIdentity?.shortCode || parsed.short_code || INITIAL_SETTINGS.short_code,
+        library_name: resolvedDeptName,
+        library_department_name: resolvedDeptName,
+        campus_address:
+          parsedIdentity?.campusAddress || parsed.campus_address || INITIAL_SETTINGS.campus_address,
+        phone:
+          parsedIdentity?.phone ??
+          parsedIdentity?.contactPhone ??
+          parsed.phone ??
+          INITIAL_SETTINGS.phone,
+        email:
+          parsedIdentity?.email ??
+          parsedIdentity?.circulationEmail ??
+          parsed.email ??
+          INITIAL_SETTINGS.email,
+        signatory_title:
+          parsedIdentity?.signatoryTitle ||
+          parsedIdentity?.signatory_title ||
+          parsed.signatory_title ||
+          INITIAL_SETTINGS.signatory_title ||
+          'Chief Librarian',
+        signatory_signature_data_uri:
+          parsedIdentity?.signatory_signature_data_uri !== undefined
+            ? parsedIdentity.signatory_signature_data_uri || undefined
+            : parsed.signatory_signature_data_uri || undefined,
+        station_id:
+          parsedIdentity?.workstationNodeId || parsed.station_id || INITIAL_SETTINGS.station_id,
+        customLogoDataUri: resolvedLogo,
+        custom_logo_data_uri: resolvedLogo,
+        currency_code: (parsed.currency_code || INITIAL_SETTINGS.currency_code || 'PKR').trim(),
+        currency_symbol: (parsed.currency_symbol || INITIAL_SETTINGS.currency_symbol || 'Rs.').trim(),
+        fine_per_day: resolvedFinePerDay,
+        fine_per_day_pkr: resolvedFinePerDay,
+        max_unpaid_fine: resolvedMaxUnpaidFine,
+        max_unpaid_fine_pkr: resolvedMaxUnpaidFine,
+        max_renewals: Number.isFinite(Number(parsed.max_renewals))
+          ? Math.max(0, Number(parsed.max_renewals))
+          : Number(INITIAL_SETTINGS.max_renewals ?? 2),
+        role_policies: mergedPolicies,
+        departments:
+          Array.isArray(parsed.departments) && parsed.departments.length > 0
+            ? parsed.departments
+            : [...(INITIAL_SETTINGS.departments || [])],
+        degree_levels:
+          Array.isArray(parsed.degree_levels) && parsed.degree_levels.length > 0
+            ? parsed.degree_levels
+            : [...(INITIAL_SETTINGS.degree_levels || [])],
+        academic_sessions:
+          Array.isArray(parsed.academic_sessions) && parsed.academic_sessions.length > 0
+            ? parsed.academic_sessions
+            : [...(INITIAL_SETTINGS.academic_sessions || [])],
+        barcode_prefix:
+          parsed.barcode_prefix !== undefined
+            ? String(parsed.barcode_prefix)
+            : INITIAL_SETTINGS.barcode_prefix || 'UCL',
+        accession_prefix:
+          parsed.accession_prefix !== undefined
+            ? String(parsed.accession_prefix)
+            : INITIAL_SETTINGS.accession_prefix || '',
+        member_id_pattern:
+          (parsed.member_id_pattern || INITIAL_SETTINGS.member_id_pattern || '{SHORTCODE}-{SESSION}-{ROLL}').trim(),
+        storage_unit_label: parsed.storage_unit_label || INITIAL_SETTINGS.storage_unit_label || 'Almari',
+        enable_rtl_secondary_fields:
+          parsed.enable_rtl_secondary_fields !== undefined
+            ? Boolean(parsed.enable_rtl_secondary_fields)
+            : INITIAL_SETTINGS.enable_rtl_secondary_fields !== false,
+        secondary_script_label:
+          (parsed.secondary_script_label || INITIAL_SETTINGS.secondary_script_label || 'Urdu').trim(),
+        id_card_terms:
+          Array.isArray(parsed.id_card_terms) && parsed.id_card_terms.length > 0
+            ? parsed.id_card_terms
+            : [...(INITIAL_SETTINGS.id_card_terms || [])],
       };
       return merged;
     } catch {
@@ -2284,39 +3105,198 @@ export class LibraryStorage {
   }
 
   static saveSettings(settings: SystemSettings): void {
-    const cleanSettings = { ...settings };
+    const universityName = (settings.university_name || INITIAL_SETTINGS.university_name).trim();
+    const rawShortCode = String(settings.short_code || settings.barcode_prefix || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 8);
+    const shortCode = rawShortCode.length >= 2 ? rawShortCode : INITIAL_SETTINGS.short_code || 'UCL';
+    const deptName = (
+      settings.library_department_name ||
+      settings.library_name ||
+      INITIAL_SETTINGS.library_name
+    ).trim();
+    const phone = (settings.phone || '').trim();
+    const email = (settings.email || '').trim();
+    const signatoryTitle = (settings.signatory_title || INITIAL_SETTINGS.signatory_title || 'Chief Librarian').trim();
+    const rawSignature = settings.signatory_signature_data_uri;
+    const signatorySignature =
+      typeof rawSignature === 'string' && rawSignature.trim() ? rawSignature.trim() : undefined;
+    const rawLogo =
+      settings.custom_logo_data_uri !== undefined
+        ? settings.custom_logo_data_uri
+        : settings.customLogoDataUri;
+    const customLogo = rawLogo && rawLogo.trim() ? rawLogo.trim() : null;
+
+    const finePerDay = Number.isFinite(Number(settings.fine_per_day))
+      ? Math.max(0, Number(settings.fine_per_day))
+      : Number.isFinite(Number(settings.fine_per_day_pkr))
+      ? Math.max(0, Number(settings.fine_per_day_pkr))
+      : Number(INITIAL_SETTINGS.fine_per_day ?? 10);
+
+    const maxUnpaidFine = Number.isFinite(Number(settings.max_unpaid_fine))
+      ? Math.max(0, Number(settings.max_unpaid_fine))
+      : Number.isFinite(Number(settings.max_unpaid_fine_pkr))
+      ? Math.max(0, Number(settings.max_unpaid_fine_pkr))
+      : Number(INITIAL_SETTINGS.max_unpaid_fine ?? 500);
+
+    const cleanSettings: SystemSettings = {
+      ...INITIAL_SETTINGS,
+      ...settings,
+      university_name: universityName,
+      short_code: shortCode,
+      library_name: deptName,
+      library_department_name: deptName,
+      campus_address: (settings.campus_address || INITIAL_SETTINGS.campus_address).trim(),
+      phone,
+      email,
+      signatory_title: signatoryTitle,
+      signatory_signature_data_uri: signatorySignature,
+      customLogoDataUri: customLogo || undefined,
+      custom_logo_data_uri: customLogo || undefined,
+      currency_code: (settings.currency_code || INITIAL_SETTINGS.currency_code || 'PKR').trim(),
+      currency_symbol: (settings.currency_symbol || INITIAL_SETTINGS.currency_symbol || 'Rs.').trim(),
+      fine_per_day: finePerDay,
+      fine_per_day_pkr: finePerDay,
+      max_unpaid_fine: maxUnpaidFine,
+      max_unpaid_fine_pkr: maxUnpaidFine,
+      max_renewals: Number.isFinite(Number(settings.max_renewals))
+        ? Math.max(0, Number(settings.max_renewals))
+        : Number(INITIAL_SETTINGS.max_renewals ?? 2),
+      role_policies: settings.role_policies || INITIAL_SETTINGS.role_policies,
+      departments:
+        Array.isArray(settings.departments) && settings.departments.length > 0
+          ? settings.departments
+          : INITIAL_SETTINGS.departments,
+      degree_levels:
+        Array.isArray(settings.degree_levels) && settings.degree_levels.length > 0
+          ? settings.degree_levels
+          : INITIAL_SETTINGS.degree_levels,
+      academic_sessions:
+        Array.isArray(settings.academic_sessions) && settings.academic_sessions.length > 0
+          ? settings.academic_sessions
+          : INITIAL_SETTINGS.academic_sessions,
+      barcode_prefix: String(settings.barcode_prefix ?? shortCode).trim(),
+      accession_prefix: String(settings.accession_prefix ?? '').trim(),
+      member_id_pattern: (
+        settings.member_id_pattern ||
+        INITIAL_SETTINGS.member_id_pattern ||
+        '{SHORTCODE}-{SESSION}-{ROLL}'
+      ).trim(),
+      storage_unit_label: settings.storage_unit_label || INITIAL_SETTINGS.storage_unit_label || 'Almari',
+      enable_rtl_secondary_fields:
+        settings.enable_rtl_secondary_fields !== undefined
+          ? Boolean(settings.enable_rtl_secondary_fields)
+          : true,
+      secondary_script_label: (settings.secondary_script_label || 'Urdu').trim(),
+      id_card_terms:
+        Array.isArray(settings.id_card_terms) && settings.id_card_terms.length > 0
+          ? settings.id_card_terms
+          : INITIAL_SETTINGS.id_card_terms,
+    };
     delete (cleanSettings as any).theme;
     delete (cleanSettings as any).light_theme_style;
+
+    const serializableSettings = {
+      ...cleanSettings,
+      signatory_signature_data_uri: signatorySignature ?? '',
+    };
+    let localStorageWriteFailed = false;
     try {
-      localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(cleanSettings));
-    } catch {}
+      localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(serializableSettings));
+    } catch {
+      localStorageWriteFailed = true;
+    }
+    void idbSet('system_settings', serializableSettings).catch(() => {});
 
     try {
       const updatedIdentity = {
-        universityName: (cleanSettings.university_name || 'University of Lakki Marwat').trim(),
-        libraryDepartmentName: (cleanSettings.library_name || 'Central Campus Library').trim(),
-        campusAddress: (cleanSettings.campus_address || 'Main Campus, Bannu-Mianwali Road, Lakki Marwat, Khyber Pakhtunkhwa, Pakistan').trim(),
-        contactPhone: (cleanSettings.phone || '+92 969 511819').trim(),
-        circulationEmail: (cleanSettings.email || 'library@ulm.edu.pk').trim(),
+        universityName,
+        shortCode,
+        short_code: shortCode,
+        libraryDepartmentName: deptName,
+        campusAddress: cleanSettings.campus_address,
+        phone,
+        email,
+        signatoryTitle,
+        signatory_title: signatoryTitle,
+        signatory_signature_data_uri: signatorySignature ?? '',
+        contactPhone: phone,
+        circulationEmail: email,
         workstationNodeId: (cleanSettings.station_id || 'LMS-WIN-01').trim(),
-        customCrestUrl: cleanSettings.customLogoDataUri || null,
+        customLogoDataUri: customLogo || undefined,
+        customCrestUrl: customLogo,
       };
-      localStorage.setItem('ulm_institutional_identity_v1', JSON.stringify(updatedIdentity));
+      try {
+        localStorage.setItem('ulm_institutional_identity_v1', JSON.stringify(updatedIdentity));
+      } catch {
+        localStorageWriteFailed = true;
+      }
+      this.settingsQuotaFallback = localStorageWriteFailed ? { ...cleanSettings } : null;
+      void idbSet('institutional_identity', updatedIdentity).catch(() => {});
       if (typeof document !== 'undefined') {
         document.title = `${updatedIdentity.universityName} — ${updatedIdentity.libraryDepartmentName}`;
       }
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('ulm-branding-sync', { detail: updatedIdentity }));
+        window.dispatchEvent(
+          new CustomEvent('ulm-branding-sync', {
+            detail: {
+              ...updatedIdentity,
+              signatory_signature_data_uri: signatorySignature,
+            },
+          })
+        );
       }
     } catch {
-      // ignore
+      this.settingsQuotaFallback = { ...cleanSettings };
     }
 
     this.notifyMutation();
   }
 
+  static async hydrateSettingsFromIndexedDb(): Promise<SystemSettings> {
+    try {
+      const idbSettings = await idbGet<Partial<SystemSettings>>('system_settings');
+      if (idbSettings && typeof idbSettings === 'object') {
+        const current = this.getSettings();
+        const localRaw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
+        const localParsed = localRaw ? JSON.parse(localRaw) : {};
+        const merged: SystemSettings = {
+          ...INITIAL_SETTINGS,
+          ...idbSettings,
+          ...localParsed,
+          customLogoDataUri:
+            localParsed.custom_logo_data_uri ||
+            localParsed.customLogoDataUri ||
+            current.customLogoDataUri ||
+            idbSettings.custom_logo_data_uri ||
+            idbSettings.customLogoDataUri,
+          custom_logo_data_uri:
+            localParsed.custom_logo_data_uri ||
+            localParsed.customLogoDataUri ||
+            current.custom_logo_data_uri ||
+            idbSettings.custom_logo_data_uri ||
+            idbSettings.customLogoDataUri,
+          signatory_signature_data_uri:
+            localParsed.signatory_signature_data_uri !== undefined
+              ? localParsed.signatory_signature_data_uri
+              : current.signatory_signature_data_uri || idbSettings.signatory_signature_data_uri,
+        };
+        try {
+          localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(merged));
+        } catch {}
+        this.notifyMutation();
+        return this.getSettings();
+      }
+    } catch {
+      // fallback to localStorage
+    }
+    return this.getSettings();
+  }
+
   // --- Complete Factory Reset & Demo Purge Routine ---
   public static purgeAllDataAndResetFactory(): void {
+    this.settingsQuotaFallback = null;
     const keysToRemove = [
       'ulm_lms_books_v1',
       'ulm_library_books_master_v1',
@@ -2354,10 +3334,13 @@ export class LibraryStorage {
       localStorage.removeItem('ulm_active_almari_id_v3');
       localStorage.setItem('ulm_highest_serial_number_v1', '0');
       localStorage.setItem('ulm_setup_completed_v1', 'false');
+      localStorage.setItem(STORAGE_KEYS.FINE_LEDGER, '[]');
     } catch {}
 
     AlmariService.clearAllToZero();
+    AlmariService.clearMasterPlacementsCache();
     this.clearBooksCache();
+    void idbClearAll().catch(() => {});
 
     if (typeof window !== 'undefined') {
       window.location.reload();
@@ -2682,18 +3665,13 @@ export class LibraryStorage {
     if (!data.length) return;
     const headers = Object.keys(data[0]);
     const csvRows = [
-      headers.join(','),
-      ...data.map(row => 
-        headers.map(field => {
-          const val = row[field];
-          if (val === null || val === undefined) return '""';
-          const str = String(val).replace(/"/g, '""');
-          return `"${str}"`;
-        }).join(',')
-      )
+      headers.map(h => SharedCsvWriter.sanitizeCellValue(h)).join(','),
+      ...data.map(row =>
+        headers.map(field => SharedCsvWriter.sanitizeCellValue(row[field])).join(',')
+      ),
     ];
 
-    const blob = new Blob([csvRows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(['\uFEFF' + csvRows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
@@ -2707,93 +3685,106 @@ export class LibraryStorage {
 
   // --- PC-to-PC Master Data Migration Suite ---
   static exportMasterMigrationCsv(): void {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayIso();
     const books = this.getBooks();
     const borrowers = this.getBorrowers();
     const transactions = this.getTransactions();
     const settings = this.getSettings();
+    const shortCode = getSanitizedShortCode();
+    const uniUpper = (settings.university_name || 'UNIVERSITY LIBRARY').toUpperCase();
+    const esc = (val: unknown) => SharedCsvWriter.sanitizeCellValue(val);
 
     const lines: string[] = [];
-    lines.push("# ====================================================================");
-    lines.push("# UNIVERSITY OF LAKKI MARWAT - LIBRARY MANAGEMENT SYSTEM (LMS)");
-    lines.push("# MASTER PC-TO-PC DATA MIGRATION PACKAGE");
+    lines.push('# ====================================================================');
+    lines.push(`# ${uniUpper} - LIBRARY MANAGEMENT SYSTEM (LMS)`);
+    lines.push('# MASTER PC-TO-PC DATA MIGRATION PACKAGE');
     lines.push(`# EXPORT DATE: ${new Date().toISOString()}`);
-    lines.push("# INSTRUCTIONS: Transfer this file to another PC via USB, email, or network drive.");
-    lines.push("# On the destination PC, open LMS -> Excel Center -> Ingest Master Migration File.");
-    lines.push("# ====================================================================");
-    lines.push("");
+    lines.push('# INSTRUCTIONS: Transfer this file to another PC via USB, email, or network drive.');
+    lines.push('# On the destination PC, open LMS -> Excel Center -> Ingest Master Migration File.');
+    lines.push('# ====================================================================');
+    lines.push('');
 
     // Section 1: Settings
-    lines.push("# === SECTION: SETTINGS ===");
-    lines.push("StationID,LibraryName,UniversityName,CampusAddress,Phone,Email,ScannerSound,ErrorSound,WalMode");
-    lines.push(`"${settings.station_id}","${(settings.library_name || '').replace(/"/g, '""')}","${(settings.university_name || '').replace(/"/g, '""')}","${(settings.campus_address || '').replace(/"/g, '""')}","${settings.phone}","${settings.email}",${settings.scanner_sound},${settings.error_sound},${settings.wal_mode}`);
-    lines.push("");
+    lines.push('# === SECTION: SETTINGS ===');
+    lines.push('StationID,LibraryName,UniversityName,CampusAddress,Phone,Email,ScannerSound,ErrorSound,WalMode');
+    lines.push([
+      esc(settings.station_id),
+      esc(settings.library_name || ''),
+      esc(settings.university_name || ''),
+      esc(settings.campus_address || ''),
+      esc(settings.phone || ''),
+      esc(settings.email || ''),
+      settings.scanner_sound,
+      settings.error_sound,
+      settings.wal_mode,
+    ].join(','));
+    lines.push('');
 
     // Section 2: Books
-    lines.push("# === SECTION: BOOKS ===");
-    lines.push("Barcode,ISBN,BookTitle,Author,Category,TotalCopies,AvailableCopies,Shelf,Row,DeweyCallNumber,Publisher,Edition,Year,Language,IsActive");
+    lines.push('# === SECTION: BOOKS ===');
+    lines.push('Barcode,ISBN,BookTitle,Author,Category,TotalCopies,AvailableCopies,Shelf,Row,DeweyCallNumber,Publisher,Edition,Year,Language,IsActive');
     books.forEach(b => {
       lines.push([
-        `"${b.barcode || ''}"`,
-        `"${b.isbn || ''}"`,
-        `"${(b.book_name || '').replace(/"/g, '""')}"`,
-        `"${(b.author || '').replace(/"/g, '""')}"`,
-        `"${(b.category || '').replace(/"/g, '""')}"`,
+        esc(b.barcode || ''),
+        esc(b.isbn || ''),
+        esc(b.book_name || ''),
+        esc(b.author || ''),
+        esc(b.category || ''),
         b.total_quantity,
         b.available_quantity,
-        `"${(b.shelf || '').replace(/"/g, '""')}"`,
-        `"${b.row || '1'}"`,
-        `"${(b.dewey_call_number || '').replace(/"/g, '""')}"`,
-        `"${(b.publisher || '').replace(/"/g, '""')}"`,
-        `"${(b.edition || '').replace(/"/g, '""')}"`,
+        esc(b.shelf || ''),
+        esc(b.row || '1'),
+        esc(b.dewey_call_number || ''),
+        esc(b.publisher || ''),
+        esc(b.edition || ''),
         b.publication_year || 2024,
-        `"${b.language || 'English'}"`,
+        esc(b.language || 'English'),
         b.is_active ? 1 : 0,
       ].join(','));
     });
-    lines.push("");
+    lines.push('');
 
     // Section 3: Borrowers
-    lines.push("# === SECTION: BORROWERS ===");
-    lines.push("StudentID,FullName,Department,Program,ClassName,Phone,Email,IsActive");
+    lines.push('# === SECTION: BORROWERS ===');
+    lines.push('StudentID,FullName,Department,Program,ClassName,Phone,Email,IsActive');
     borrowers.forEach(br => {
       lines.push([
-        `"${br.student_id || ''}"`,
-        `"${(br.name || '').replace(/"/g, '""')}"`,
-        `"${(br.department || '').replace(/"/g, '""')}"`,
-        `"${(br.program || '').replace(/"/g, '""')}"`,
-        `"${br.class_name || ''}"`,
-        `"${br.phone || ''}"`,
-        `"${br.email || ''}"`,
+        esc(br.student_id || ''),
+        esc(br.name || ''),
+        esc(br.department || ''),
+        esc(br.program || ''),
+        esc(br.class_name || ''),
+        esc(br.phone || ''),
+        esc(br.email || ''),
         br.is_active ? 1 : 0,
       ].join(','));
     });
-    lines.push("");
+    lines.push('');
 
     // Section 4: Transactions
-    lines.push("# === SECTION: TRANSACTIONS ===");
-    lines.push("TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,ReturnDate,Quantity,Status");
+    lines.push('# === SECTION: TRANSACTIONS ===');
+    lines.push('TransactionID,Barcode,BookTitle,BorrowerName,StudentID,Action,IssueDate,DueDate,ReturnDate,Quantity,Status');
     transactions.forEach(t => {
       lines.push([
-        `"${t.id || ''}"`,
-        `"${t.barcode || ''}"`,
-        `"${(t.book_name || '').replace(/"/g, '""')}"`,
-        `"${(t.borrower_name || '').replace(/"/g, '""')}"`,
-        `"${t.student_id || ''}"`,
-        `"${t.action || 'ISSUE'}"`,
-        `"${t.issue_date || ''}"`,
-        `"${t.due_date || ''}"`,
-        `"${t.return_date || ''}"`,
+        esc(t.id || ''),
+        esc(t.barcode || ''),
+        esc(t.book_name || ''),
+        esc(t.borrower_name || ''),
+        esc(t.student_id || ''),
+        esc(t.action || 'ISSUE'),
+        esc(t.issue_date || ''),
+        esc(t.due_date || ''),
+        esc(t.return_date || ''),
         t.quantity || 1,
-        `"${t.status || 'ACTIVE'}"`,
+        esc(t.status || 'ACTIVE'),
       ].join(','));
     });
 
-    const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', `ULM_LMS_Master_Migration_Package_${today}.csv`);
+    link.setAttribute('download', `${shortCode}_LMS_Master_Migration_Package_${today}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -2801,12 +3792,13 @@ export class LibraryStorage {
   }
 
   static exportMasterMigrationJson(): void {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayIso();
+    const settings = this.getSettings();
     const packageData = {
-      app: "University of Lakki Marwat Library Management System",
-      version: "2.4.0",
+      app: `${settings.university_name || 'University'} Library Management System`,
+      version: '2.4.0',
       export_timestamp: new Date().toISOString(),
-      migration_format: "ULM_SQLITE_PORTABLE_PACKAGE_V1",
+      migration_format: 'ULM_SQLITE_PORTABLE_PACKAGE_V1',
       data: {
         books: this.getBooks(),
         borrowers: this.getBorrowers(),
@@ -3042,8 +4034,8 @@ export class LibraryStorage {
             description: 'Imported from Master Migration Package',
             book_image_path: '',
             is_active,
-            created_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
-            updated_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
+            created_at: getLocalDateTimeIso(),
+            updated_at: getLocalDateTimeIso(),
           });
         } else if (currentSection === 'BORROWERS' && cols.length >= 2) {
           const student_id = cols[0];
@@ -3068,11 +4060,11 @@ export class LibraryStorage {
             phone,
             email,
             borrow_limit: 3,
-            joined_date: new Date().toISOString().split('T')[0],
+            joined_date: getLocalTodayIso(),
             status: is_active ? 'active' : 'suspended',
             is_active,
-            created_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
-            updated_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
+            created_at: getLocalDateTimeIso(),
+            updated_at: getLocalDateTimeIso(),
           });
         } else if (currentSection === 'TRANSACTIONS' && cols.length >= 3) {
           const id = cols[0] || `tx-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
@@ -3081,8 +4073,8 @@ export class LibraryStorage {
           const borrower_name = cols[3] || 'Campus Student';
           const student_id = cols[4] || '';
           const action = (cols[5] as 'ISSUE' | 'RETURN') || 'ISSUE';
-          const issue_date = cols[6] || new Date().toISOString().split('T')[0];
-          const due_date = cols[7] || new Date().toISOString().split('T')[0];
+          const issue_date = cols[6] || getLocalTodayIso();
+          const due_date = cols[7] || getLocalTodayIso();
           const return_date = cols[8] && cols[8] !== 'N/A' && cols[8] !== 'null' ? cols[8] : null;
           const quantity = parseInt(cols[9], 10) || 1;
           const status = (cols[10] as 'ACTIVE' | 'RETURNED' | 'OVERDUE') || 'ACTIVE';
@@ -3101,7 +4093,7 @@ export class LibraryStorage {
             return_date,
             quantity,
             status,
-            created_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
+            created_at: getLocalDateTimeIso(),
           });
         }
       }
@@ -3131,11 +4123,11 @@ export class LibraryStorage {
               phone: cols[5] || '',
               email: cols[6] || '',
               borrow_limit: 3,
-              joined_date: new Date().toISOString().split('T')[0],
+              joined_date: getLocalTodayIso(),
               status: 'active',
               is_active: true,
-              created_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
-              updated_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
+              created_at: getLocalDateTimeIso(),
+              updated_at: getLocalDateTimeIso(),
             });
           } else if (isLoansSheet && cols.length >= 4) {
             parsedTransactions.push({
@@ -3147,12 +4139,12 @@ export class LibraryStorage {
               borrower_name: cols[3],
               student_id: cols[4] || '',
               action: (cols[5] as 'ISSUE' | 'RETURN') || 'ISSUE',
-              issue_date: cols[6] || new Date().toISOString().split('T')[0],
-              due_date: cols[7] || new Date().toISOString().split('T')[0],
+              issue_date: cols[6] || getLocalTodayIso(),
+              due_date: cols[7] || getLocalTodayIso(),
               return_date: cols[8] && cols[8] !== 'N/A' ? cols[8] : null,
               quantity: 1,
               status: (cols[10] as 'ACTIVE' | 'RETURNED' | 'OVERDUE') || 'ACTIVE',
-              created_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
+              created_at: getLocalDateTimeIso(),
             });
           } else if (cols.length >= 3) {
             // Default to books catalog
@@ -3184,8 +4176,8 @@ export class LibraryStorage {
               description: 'Imported via CSV',
               book_image_path: '',
               is_active: true,
-              created_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
-              updated_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
+              created_at: getLocalDateTimeIso(),
+              updated_at: getLocalDateTimeIso(),
             });
           }
         }
@@ -3355,7 +4347,7 @@ export class LibraryStorage {
       const book_name = sanitizeBidiOverrides(rawTitle).trim();
       const author = sanitizeBidiOverrides(authorIdx !== -1 && cols[authorIdx] ? cols[authorIdx].trim() : 'Anonymous').trim();
       const category = sanitizeBidiOverrides(categoryIdx !== -1 && cols[categoryIdx] ? cols[categoryIdx].trim() : 'General').trim();
-      const publisher = sanitizeBidiOverrides(publisherIdx !== -1 && cols[publisherIdx] ? cols[publisherIdx].trim() : 'ULM Press').trim();
+      const publisher = sanitizeBidiOverrides(publisherIdx !== -1 && cols[publisherIdx] ? cols[publisherIdx].trim() : 'Academic Press').trim();
       const edition = sanitizeBidiOverrides(editionIdx !== -1 && cols[editionIdx] ? cols[editionIdx].trim() : '1st Edition').trim();
       const isbn = sanitizeBidiOverrides(isbnIdx !== -1 && cols[isbnIdx] ? cols[isbnIdx].trim() : `ISBN-${barcode}`).trim();
       const shelf = sanitizeBidiOverrides(shelfIdx !== -1 && cols[shelfIdx] ? cols[shelfIdx].trim() : 'General').trim();
@@ -3438,8 +4430,8 @@ export class LibraryStorage {
         section: 'Main Stacks',
         dewey_call_number,
         date_added: dateRes.date!,
-        created_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
-        updated_at: new Date().toISOString().replace('T', ' ').substring(0, 19),
+        created_at: getLocalDateTimeIso(),
+        updated_at: getLocalDateTimeIso(),
         is_active: true,
       };
 
@@ -3543,8 +4535,11 @@ export function generateUniqueBarcodeCopies(
   }
 
   const createdCopies: Book[] = [];
-  const nowStr = new Date().toISOString().replace('T', ' ').substring(0, 19);
-  const effectiveDateAdded = formInput.date_added || new Date().toISOString().split('T')[0];
+  const nowStr = getLocalDateTimeIso();
+  const effectiveDateAdded = formInput.date_added || getLocalTodayIso();
+  const sysSettings = LibraryStorage.getSettings();
+  const shortCode = getSanitizedShortCode() || 'LIB';
+  const defaultPlace = (sysSettings.campus_address || '').trim();
   const resolvedShelfLevel = Number(formInput.shelf_no) || 1;
   const computedShelfStr = formInput.almari_code
     ? `${formInput.almari_code} · Shelf ${resolvedShelfLevel}`
@@ -3564,11 +4559,11 @@ export function generateUniqueBarcodeCopies(
     usedBarcodes.add(uniqueBarcode);
 
     const cleanTitle = (formInput.title || 'Untitled Volume').trim();
-    const cleanAuthor = (formInput.author || 'ULM Library Collection').trim();
-    const cleanPublisher = (formInput.publisher || 'ULM Press').trim();
+    const cleanAuthor = (formInput.author || 'General Collection').trim();
+    const cleanPublisher = (formInput.publisher || 'Academic Press').trim();
     const cleanCategory = (formInput.category || 'General Reference').trim();
     const cleanIsbn = (formInput.isbn || '').trim();
-    const cleanDewey = (formInput.dewey_call_no || '005.133 ULM').trim();
+    const cleanDewey = (formInput.dewey_call_no || `005.133 ${shortCode}`).trim();
 
     createdCopies.push({
       id: `book-acc-${currentAcc}-${Date.now()}-${i}`,
@@ -3578,8 +4573,8 @@ export function generateUniqueBarcodeCopies(
       title: cleanTitle,
       author: cleanAuthor,
       publisher: cleanPublisher,
-      place: (formInput.place_of_pub || 'Lakki Marwat').trim(),
-      place_of_pub: (formInput.place_of_pub || 'Lakki Marwat').trim(),
+      place: (formInput.place_of_pub || defaultPlace).trim(),
+      place_of_pub: (formInput.place_of_pub || defaultPlace).trim(),
       publication_year: Number(formInput.publication_year) || new Date().getFullYear(),
       edition: (formInput.edition || '1st Edition').trim(),
       isbn: cleanIsbn,
@@ -3657,6 +4652,7 @@ export interface HardDeleteBooksResult {
   deletedBooks: Book[];
   skippedCheckedOut: Book[];
   forceClosedLoanCount: number;
+  totalBooksInDb?: number;
 }
 
 /**
@@ -3772,7 +4768,9 @@ export async function hardDeleteBooksCascade(
   // 2. Force-close matching active loans if explicitly authorized
   let forceClosedLoanCount = 0;
   if (forceDeleteCheckedOut && workingLoans.length > 0) {
-    const todayIso = new Date().toISOString().split('T')[0];
+    const todayIso = getLocalTodayIso();
+    const forceCloseNow = getLocalDateTimeIso();
+    const forceCloseTime = forceCloseNow.slice(11, 19);
     let loansMutated = false;
     for (let i = 0; i < workingLoans.length; i++) {
       const loan = workingLoans[i];
@@ -3787,6 +4785,9 @@ export async function hardDeleteBooksCascade(
           ...loan,
           status: 'RETURNED',
           return_date: todayIso,
+          return_time: forceCloseTime,
+          returned_at: forceCloseNow,
+          updated_at: forceCloseNow,
         };
         loansMutated = true;
         forceClosedLoanCount++;
@@ -3880,6 +4881,36 @@ export async function hardDeleteBooksCascade(
   const idsArr = Array.from(deletedIds);
   const barcodesArr = Array.from(deletedBarcodes);
   const accessionsArr = Array.from(new Set([...deletedAccessionsRaw, ...deletedAccessionsDigits]));
+  const targetIds = deletable
+    .map((b) => String(b.id || '').trim())
+    .filter(Boolean);
+
+  // Detect disk-paged mode BEFORE deleting so we never overwrite a 300K+ catalog with a 35-row page slice
+  const preDeleteStats = await UnlimitedStorageDriver.getStats().catch(() => null);
+  const preTotalInUnlimited = preDeleteStats?.totalBooks || 0;
+
+  // 6. Authoritatively delete from UnlimitedStorageDriver (ulm_unlimited_db_v4 + native Codex SQLite)
+  // Atomically removes book + placement records AND decrements stats_counters in one transaction!
+  if (targetIds.length > 0) {
+    try {
+      await Promise.all([
+        UnlimitedStorageDriver.deleteByIds('books', targetIds),
+        UnlimitedStorageDriver.deleteByIds('placements', targetIds),
+      ]);
+    } catch (err) {
+      console.warn('[ULM-Delete] UnlimitedStorageDriver deleteByIds note:', err);
+    }
+  }
+
+  const freshStats = await UnlimitedStorageDriver.getStats().catch(() => null);
+  const isDiskPaged =
+    preTotalInUnlimited > 10000 ||
+    (freshStats?.totalBooks || 0) > 10000 ||
+    (preTotalInUnlimited > safeCurrentBooks.length && safeCurrentBooks.length <= 100);
+  const authoritativeTotal =
+    isDiskPaged || (freshStats && freshStats.totalBooks > 0)
+      ? freshStats!.totalBooks
+      : remainingBooks.length;
 
   // 6A. Purge from active in-memory SQLite WASM database (`Library.ulmlib`) if mounted
   try {
@@ -3918,10 +4949,13 @@ export async function hardDeleteBooksCascade(
   }
 
   // 6D. Purge from primary IndexedDB (`books_catalog`) & legacy IndexedDB (`ulm_library_idb_v1`)
-  try {
-    await idbSet('books_catalog', remainingBooks);
-  } catch (err) {
-    console.warn('[ULM-Delete] IndexedDB books_catalog write note:', err);
+  // NEVER overwrite books_catalog with a 35-row page slice when in disk-paged mode!
+  if (!isDiskPaged) {
+    try {
+      await idbSet('books_catalog', remainingBooks);
+    } catch (err) {
+      console.warn('[ULM-Delete] IndexedDB books_catalog write note:', err);
+    }
   }
 
   try {
@@ -3930,26 +4964,30 @@ export async function hardDeleteBooksCascade(
       deletedBarcodes,
       deletedAccessionsRaw,
       deletedAccessionsDigits,
-      remainingBooks.length === 0
+      authoritativeTotal === 0
     );
   } catch {}
 
   options.onProgress?.(70, 100, 'Updating local mirrors & accession serials...');
 
-  // 6E. Recompute highest accession serial strictly from remainingBooks & update ALL 3 localStorage book keys
-  let maxSerial = 0;
-  for (let i = 0; i < remainingBooks.length; i++) {
-    const num = parseInt(String(remainingBooks[i].accession_no || '').replace(/\D+/g, ''), 10);
-    if (!Number.isNaN(num) && num > maxSerial) maxSerial = num;
-  }
-
+  // 6E. Update authoritative catalog total count & local mirrors (never clobber serials/count with 35-row slice)
   if (typeof window !== 'undefined') {
+    if (!isDiskPaged) {
+      let maxSerial = 0;
+      for (let i = 0; i < remainingBooks.length; i++) {
+        const num = parseInt(String(remainingBooks[i].accession_no || '').replace(/\D+/g, ''), 10);
+        if (!Number.isNaN(num) && num > maxSerial) maxSerial = num;
+      }
+      try {
+        localStorage.setItem('ulm_highest_serial_number_v1', String(maxSerial));
+      } catch {}
+    }
+
     try {
-      localStorage.setItem('ulm_highest_serial_number_v1', String(maxSerial));
-      localStorage.setItem('ulm_catalog_total_count_v1', String(remainingBooks.length));
+      localStorage.setItem('ulm_catalog_total_count_v1', String(authoritativeTotal));
     } catch {}
 
-    if (remainingBooks.length === 0) {
+    if (authoritativeTotal === 0) {
       try {
         localStorage.setItem('ulm_database_cleared', 'true');
         localStorage.setItem('ulm_initialized_empty', 'true');
@@ -3963,7 +5001,7 @@ export async function hardDeleteBooksCascade(
         localStorage.removeItem('ulm_initialized_empty');
       } catch {}
 
-      if (remainingBooks.length <= 1500) {
+      if (!isDiskPaged && remainingBooks.length <= 1500) {
         try {
           const serialized = JSON.stringify(remainingBooks);
           localStorage.setItem(STORAGE_KEYS.BOOKS, serialized);
@@ -3998,19 +5036,22 @@ export async function hardDeleteBooksCascade(
 
   options.onProgress?.(85, 100, 'Syncing live Master Excel (.xlsx) & AutoBackup...');
 
-  // 8. Immediately sync Master Excel (.xlsx) & AutoBackup JSON
-  try {
-    await syncMasterExcelToDisk(
-      remainingBooks,
-      LibraryStorage.getBorrowers(),
-      workingLoans,
-      AlmariService.getAlmaris()
-    );
-  } catch (excelErr) {
-    console.warn('[ULM-Delete] Master Excel sync note:', excelErr);
+  // 8. Immediately sync Master Excel (.xlsx) & AutoBackup JSON (skip 35-row slice overwrite in disk-paged mode)
+  if (!isDiskPaged) {
+    try {
+      await syncMasterExcelToDisk(
+        remainingBooks,
+        LibraryStorage.getBorrowers(),
+        workingLoans,
+        AlmariService.getAlmaris()
+      );
+    } catch (excelErr) {
+      console.warn('[ULM-Delete] Master Excel sync note:', excelErr);
+    }
   }
 
-  // 9. Broadcast authoritative remainingBooks across every component & view
+  // 9. Broadcast authoritative deletion across every component & view
+  // NEVER pass a 35-element books array inside ulm-library-sync when in disk-paged mode!
   LibraryStorage.invokeMutationListeners();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
@@ -4020,13 +5061,24 @@ export async function hardDeleteBooksCascade(
     );
     window.dispatchEvent(
       new CustomEvent('ulm-library-sync', {
-        detail: {
-          books: remainingBooks,
-          loans: workingLoans,
-          deletedCount: actualRemovedCount,
-          reason: 'delete',
-          timestamp: Date.now(),
-        },
+        detail: isDiskPaged
+          ? {
+              reason: 'delete',
+              deletedIds: targetIds,
+              deletedCount: actualRemovedCount,
+              totalBooksInDb: authoritativeTotal,
+              loans: workingLoans,
+              timestamp: Date.now(),
+            }
+          : {
+              books: remainingBooks,
+              loans: workingLoans,
+              deletedIds: targetIds,
+              deletedCount: actualRemovedCount,
+              totalBooksInDb: authoritativeTotal,
+              reason: 'delete',
+              timestamp: Date.now(),
+            },
       })
     );
   }
@@ -4040,6 +5092,7 @@ export async function hardDeleteBooksCascade(
     deletedBooks: deletable,
     skippedCheckedOut,
     forceClosedLoanCount,
+    totalBooksInDb: authoritativeTotal,
   };
 }
 

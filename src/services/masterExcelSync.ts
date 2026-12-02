@@ -1,10 +1,43 @@
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import type { Almari, Book, Borrower, Transaction } from '../types/library';
 import { saveAutoBackupToDisk, writeFileToRepoFolder } from './desktopBridge';
+import { sanitizeSpreadsheetCell } from '../utils/csvWriter';
+import { getInstitutionalIdentity, getSanitizedShortCode } from '../utils/themeTransition';
 
 export const MASTER_EXCEL_DISK_FILENAME = 'ULM_Master_Books_Register.xlsx';
 export const AUTO_BACKUP_DISK_FILENAME = 'ULM_Library_AutoBackup.json';
+
+export function getMasterExcelDiskFilename(): string {
+  return `${getSanitizedShortCode()}_Master_Books_Register.xlsx`;
+}
+
+export function getAutoBackupDiskFilename(): string {
+  return `${getSanitizedShortCode()}_Library_AutoBackup.json`;
+}
 const LAST_SYNC_META_KEY = 'ulm_last_master_excel_sync_v1';
+const LARGE_CATALOG_AUTO_SYNC_THRESHOLD = 2000;
+
+let masterExcelDirty = false;
+
+export function isMasterExcelDirty(): boolean {
+  return masterExcelDirty;
+}
+
+export function clearMasterExcelDirty(): void {
+  masterExcelDirty = false;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('ulm-master-excel-dirty', { detail: { dirty: false } }));
+  }
+}
+
+export function markMasterExcelDirty(): void {
+  if (!masterExcelDirty) {
+    masterExcelDirty = true;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('ulm-master-excel-dirty', { detail: { dirty: true } }));
+    }
+  }
+}
 
 export interface MasterExcelSyncResult {
   ok: boolean;
@@ -32,168 +65,126 @@ export async function syncMasterExcelToDisk(
   const safeAlmaris = Array.isArray(almaris) ? almaris : [];
 
   try {
-    const wb = XLSX.utils.book_new();
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'Digital Library Management System';
+    wb.created = new Date();
 
-    // Sheet 1: Books Catalog
-    const bookRows = safeBooks.map((b, idx) => ({
-      'S.No': idx + 1,
-      'Accession No': b.accession_no || '',
-      'Barcode': b.barcode || '',
-      'Title': b.book_name || '',
-      'Author': b.author || '',
-      'Category': b.category || '',
-      'ISBN': b.isbn || '',
-      'Dewey Call No': b.dewey_call_number || '',
-      'Publisher': b.publisher || '',
-      'Edition': b.edition || '',
-      'Year': b.publication_year || '',
-      'Language': b.language || 'English',
-      'Almari': (b as Book & { almari_code?: string }).almari_code || b.almari_id || '',
-      'Shelf No': b.shelf_no || b.shelf || '',
-      'Status': b.is_checked_out || Number(b.available_quantity ?? 1) === 0 ? 'CHECKED OUT' : 'AVAILABLE',
-      'Date Added': b.date_added || (b.created_at ? b.created_at.slice(0, 10) : ''),
-    }));
-    const booksSheet = XLSX.utils.json_to_sheet(
-      bookRows.length > 0
-        ? bookRows
-        : [
-            {
-              'S.No': '',
-              'Accession No': '',
-              'Barcode': '',
-              'Title': '',
-              'Author': '',
-              'Category': '',
-              'ISBN': '',
-              'Dewey Call No': '',
-              'Publisher': '',
-              'Edition': '',
-              'Year': '',
-              'Language': '',
-              'Almari': '',
-              'Shelf No': '',
-              'Status': '',
-              'Date Added': '',
-            },
-          ]
+    const addSheet = (
+      name: string,
+      headers: string[],
+      rows: Array<Array<string | number | boolean>>
+    ) => {
+      const ws = wb.addWorksheet(name);
+      ws.addRow(headers);
+      for (const row of rows) {
+        ws.addRow(row);
+      }
+      ws.getRow(1).font = { bold: true };
+    };
+
+    // Sheet 1: Books Catalog (all string cells formula-sanitized)
+    addSheet(
+      'Books Catalog',
+      [
+        'S.No', 'Accession No', 'Barcode', 'Title', 'Author', 'Category', 'ISBN',
+        'Dewey Call No', 'Publisher', 'Edition', 'Year', 'Language', 'Almari',
+        'Shelf No', 'Status', 'Date Added',
+      ],
+      safeBooks.map((b, idx) => [
+        idx + 1,
+        sanitizeSpreadsheetCell(b.accession_no || ''),
+        sanitizeSpreadsheetCell(b.barcode || ''),
+        sanitizeSpreadsheetCell(b.book_name || ''),
+        sanitizeSpreadsheetCell(b.author || ''),
+        sanitizeSpreadsheetCell(b.category || ''),
+        sanitizeSpreadsheetCell(b.isbn || ''),
+        sanitizeSpreadsheetCell(b.dewey_call_number || ''),
+        sanitizeSpreadsheetCell(b.publisher || ''),
+        sanitizeSpreadsheetCell(b.edition || ''),
+        b.publication_year || '',
+        sanitizeSpreadsheetCell(b.language || 'English'),
+        sanitizeSpreadsheetCell((b as Book & { almari_code?: string }).almari_code || b.almari_id || ''),
+        sanitizeSpreadsheetCell(b.shelf_no || b.shelf || ''),
+        b.is_checked_out || Number(b.available_quantity ?? 1) === 0 ? 'CHECKED OUT' : 'AVAILABLE',
+        sanitizeSpreadsheetCell(b.date_added || (b.created_at ? b.created_at.slice(0, 10) : '')),
+      ])
     );
-    XLSX.utils.book_append_sheet(wb, booksSheet, 'Books Catalog');
 
     // Sheet 2: Members
-    const memberRows = safeMembers.map((m, idx) => ({
-      'S.No': idx + 1,
-      'Member ID': m.university_id || m.student_id || '',
-      'Barcode': m.barcode || m.university_id || m.student_id || '',
-      'Full Name': m.name || '',
-      'Role': m.role || 'Student',
-      'Department': m.department || '',
-      'Program': m.program || '',
-      'Roll No': m.roll_number || '',
-      'Session': m.session || '',
-      'Phone': m.phone || '',
-      'Email': m.email || '',
-      'Status': m.status || 'active',
-      'Borrow Limit': m.borrow_limit ?? 3,
-      'Valid Until': m.valid_until || '',
-    }));
-    const membersSheet = XLSX.utils.json_to_sheet(
-      memberRows.length > 0
-        ? memberRows
-        : [
-            {
-              'S.No': '',
-              'Member ID': '',
-              'Barcode': '',
-              'Full Name': '',
-              'Role': '',
-              'Department': '',
-              'Program': '',
-              'Roll No': '',
-              'Session': '',
-              'Phone': '',
-              'Email': '',
-              'Status': '',
-              'Borrow Limit': '',
-              'Valid Until': '',
-            },
-          ]
+    addSheet(
+      'Members',
+      [
+        'S.No', 'Member ID', 'Barcode', 'Full Name', 'Role', 'Department', 'Program',
+        'Roll No', 'Session', 'Phone', 'Email', 'Status', 'Borrow Limit', 'Valid Until',
+      ],
+      safeMembers.map((m, idx) => [
+        idx + 1,
+        sanitizeSpreadsheetCell(m.university_id || m.student_id || ''),
+        sanitizeSpreadsheetCell(m.barcode || m.university_id || m.student_id || ''),
+        sanitizeSpreadsheetCell(m.name || ''),
+        sanitizeSpreadsheetCell(m.role || 'Student'),
+        sanitizeSpreadsheetCell(m.department || ''),
+        sanitizeSpreadsheetCell(m.program || ''),
+        sanitizeSpreadsheetCell(m.roll_number || ''),
+        sanitizeSpreadsheetCell(m.session || ''),
+        sanitizeSpreadsheetCell(m.phone || ''),
+        sanitizeSpreadsheetCell(m.email || ''),
+        sanitizeSpreadsheetCell(m.status || 'active'),
+        m.borrow_limit ?? 3,
+        sanitizeSpreadsheetCell(m.valid_until || ''),
+      ])
     );
-    XLSX.utils.book_append_sheet(wb, membersSheet, 'Members');
 
     // Sheet 3: Circulation Loans
-    const loanRows = safeLoans.map((t, idx) => ({
-      'S.No': idx + 1,
-      'Loan ID': t.id || '',
-      'Book Title': t.book_name || '',
-      'Barcode': t.barcode || '',
-      'Borrower Name': t.borrower_name || '',
-      'Member ID': t.student_id || t.borrower_id || '',
-      'Issue Date': t.issue_date || '',
-      'Due Date': t.due_date || '',
-      'Return Date': t.return_date || '',
-      'Status': t.status || '',
-      'Fine Amount': (t as Transaction & { fine_amount?: number }).fine_amount ?? 0,
-    }));
-    const loansSheet = XLSX.utils.json_to_sheet(
-      loanRows.length > 0
-        ? loanRows
-        : [
-            {
-              'S.No': '',
-              'Loan ID': '',
-              'Book Title': '',
-              'Barcode': '',
-              'Borrower Name': '',
-              'Member ID': '',
-              'Issue Date': '',
-              'Due Date': '',
-              'Return Date': '',
-              'Status': '',
-              'Fine Amount': '',
-            },
-          ]
+    addSheet(
+      'Circulation Loans',
+      [
+        'S.No', 'Loan ID', 'Book Title', 'Barcode', 'Borrower Name', 'Member ID',
+        'Issue Date', 'Due Date', 'Return Date', 'Status', 'Fine Amount',
+      ],
+      safeLoans.map((t, idx) => [
+        idx + 1,
+        sanitizeSpreadsheetCell(t.id || ''),
+        sanitizeSpreadsheetCell(t.book_name || ''),
+        sanitizeSpreadsheetCell(t.barcode || ''),
+        sanitizeSpreadsheetCell(t.borrower_name || ''),
+        sanitizeSpreadsheetCell(t.student_id || t.borrower_id || ''),
+        sanitizeSpreadsheetCell(t.issue_date || ''),
+        sanitizeSpreadsheetCell(t.due_date || ''),
+        sanitizeSpreadsheetCell(t.return_date || ''),
+        sanitizeSpreadsheetCell(t.status || ''),
+        (t as Transaction & { fine_amount?: number }).fine_amount ?? 0,
+      ])
     );
-    XLSX.utils.book_append_sheet(wb, loansSheet, 'Circulation Loans');
 
     // Sheet 4: Almaris
-    const almariRows = safeAlmaris.map((a, idx) => ({
-      'S.No': idx + 1,
-      'Code': a.code || '',
-      'Name': a.name_en || '',
-      'Shelves': a.shelf_count || 5,
-      'Books Per Shelf': a.books_per_shelf || 30,
-      'Location': a.location_note || '',
-      'Active': a.is_active !== false ? 'Yes' : 'No',
-    }));
-    const almarisSheet = XLSX.utils.json_to_sheet(
-      almariRows.length > 0
-        ? almariRows
-        : [
-            {
-              'S.No': '',
-              'Code': '',
-              'Name': '',
-              'Shelves': '',
-              'Books Per Shelf': '',
-              'Location': '',
-              'Active': '',
-            },
-          ]
+    addSheet(
+      'Almaris',
+      ['S.No', 'Code', 'Name', 'Shelves', 'Books Per Shelf', 'Location', 'Active'],
+      safeAlmaris.map((a, idx) => [
+        idx + 1,
+        sanitizeSpreadsheetCell(a.code || ''),
+        sanitizeSpreadsheetCell(a.name_en || ''),
+        a.shelf_count || 5,
+        a.books_per_shelf || 30,
+        sanitizeSpreadsheetCell(a.location_note || ''),
+        a.is_active !== false ? 'Yes' : 'No',
+      ])
     );
-    XLSX.utils.book_append_sheet(wb, almarisSheet, 'Almaris');
 
-    const xlsxArrayBuffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+    const xlsxArrayBuffer = await wb.xlsx.writeBuffer();
     const xlsxBytes = new Uint8Array(xlsxArrayBuffer);
 
+    const identity = getInstitutionalIdentity();
     const excelWriteRes = await writeFileToRepoFolder(
-      MASTER_EXCEL_DISK_FILENAME,
+      getMasterExcelDiskFilename(),
       xlsxBytes,
       true
     );
 
     const backupPayload = {
       schema_version: '2.0',
-      application: 'ULM Central Campus Library Management System',
+      application: `${identity.universityName || 'University Library Management System'} — ${identity.libraryDepartmentName || 'Central Campus Library'}`,
       synced_at: syncedAt,
       counts: {
         books: safeBooks.length,
@@ -207,7 +198,7 @@ export async function syncMasterExcelToDisk(
       almaris: safeAlmaris,
     };
 
-    const backupWriteRes = await saveAutoBackupToDisk(backupPayload, AUTO_BACKUP_DISK_FILENAME);
+    const backupWriteRes = await saveAutoBackupToDisk(backupPayload, getAutoBackupDiskFilename());
 
     try {
       localStorage.setItem(
@@ -226,6 +217,8 @@ export async function syncMasterExcelToDisk(
     } catch {
       // Ignore storage quota restrictions
     }
+
+    clearMasterExcelDirty();
 
     return {
       ok: excelWriteRes.ok || backupWriteRes.ok,
@@ -251,7 +244,8 @@ let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * Debounced (800ms) live Master Excel & AutoBackup disk sync.
- * Call after any add, copy, edit, delete, import, or initial setup action.
+ * For large catalogs (>2,000 books), marks `masterExcelDirty = true` instead of
+ * running synchronous `XLSX.write()` on the UI thread after every edit or loan.
  */
 export function scheduleMasterExcelSync(
   getSnapshot: () => {
@@ -268,6 +262,10 @@ export function scheduleMasterExcelSync(
     debounceTimer = null;
     try {
       const snap = getSnapshot();
+      if (Array.isArray(snap.books) && snap.books.length > LARGE_CATALOG_AUTO_SYNC_THRESHOLD) {
+        markMasterExcelDirty();
+        return;
+      }
       void syncMasterExcelToDisk(snap.books, snap.members, snap.loans, snap.almaris);
     } catch {
       // Never block UI on background disk sync

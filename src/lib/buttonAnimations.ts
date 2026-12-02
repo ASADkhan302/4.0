@@ -12,9 +12,10 @@ export function initButtonRippleEngine(): () => void {
     const button = target.closest('button, [role="button"], .btn-interactive') as HTMLElement | null;
     if (!button) return;
 
-    // Skip label elements, file triggers, disabled elements or elements with .no-anim
+    // Skip label elements, toggle switches, file triggers, disabled elements or elements with .no-anim
     if (
       button.tagName === 'LABEL' ||
+      button.getAttribute('role') === 'switch' ||
       button.hasAttribute('for') ||
       button.hasAttribute('disabled') || 
       button.getAttribute('aria-disabled') === 'true' ||

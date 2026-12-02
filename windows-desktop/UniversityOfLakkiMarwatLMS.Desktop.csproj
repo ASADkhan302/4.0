@@ -6,19 +6,19 @@
     <Nullable>enable</Nullable>
     <UseWPF>true</UseWPF>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <AssemblyName>UniversityOfLakkiMarwatLMS</AssemblyName>
+    <AssemblyName>DigitalLibrarySystem</AssemblyName>
     <RootNamespace>UniversityOfLakkiMarwatLMS.Desktop</RootNamespace>
-    <Company>University of Lakki Marwat</Company>
-    <Product>University of Lakki Marwat Library Management System (ULM-LMS)</Product>
+    <Company>Digital Library Systems</Company>
+    <Product>Digital Library Management System</Product>
     <Description>Enterprise Desktop Library Management System with Offline SQLite Storage, USB Barcode Scanner, and Circulation Desk</Description>
     <Version>1.0.0</Version>
-    <Authors>ULM Library Information Technology Services</Authors>
-    <Copyright>Copyright © 2026 University of Lakki Marwat. All rights reserved.</Copyright>
+    <Authors>Digital Library Workstation Team</Authors>
+    <Copyright>Copyright © 2026 Digital Library Management System. All rights reserved.</Copyright>
     
     <!-- Single-File Windows Desktop Executable Publishing Config -->
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile>
-    <SelfContained>false</SelfContained>
+    <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <PublishReadyToRun>true</PublishReadyToRun>
@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2792.45" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
   </ItemGroup>
 
   <!-- Auto-bundles frontend dist assets into output wwwroot directory -->

@@ -15,8 +15,8 @@ interface WindowsTitleBarProps {
 
 export const WindowsTitleBar: React.FC<WindowsTitleBarProps> = ({
   stationId = 'LMS-WIN-01',
-  universityName = 'University of Lakki Marwat',
-  libraryName = 'Library Management System',
+  universityName = 'University Library Management System',
+  libraryName = 'Central Campus Library',
   onReplayOpeningAnimation,
 }) => {
   const [isMaximized, setIsMaximized] = useState(true);

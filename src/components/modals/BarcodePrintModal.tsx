@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Printer, Bookmark, FileDown, Loader2, AlertTriangle, Layers, CheckCircle2 } from 'lucide-react';
-import { Book } from '../../types/library';
+import { X, Printer, Bookmark, FileDown, AlertTriangle, Layers, CheckCircle2 } from 'lucide-react';
+import { Almari, Book } from '../../types/library';
+import { AlmariService } from '../../services/almariService';
 import { PdfGeneratorService } from '../../services/pdfGeneratorService';
 import {
   buildBarcodeLabelsPrintHtml,
@@ -9,9 +10,17 @@ import {
   printIsolatedHtml,
   saveJsPdfDocument,
 } from '../../services/printAndPdfEngine';
-import { useInstitutionalIdentity } from '../../utils/themeTransition';
+import { UnlimitedStorageDriver } from '../../services/unlimitedStorageDriver';
+import {
+  applyMasterPlacementToBook,
+  getAllKnownAlmaris,
+  resolveBookLabelMetadata,
+  type MasterPlacementRecord,
+} from '../../utils/labelMetadata';
+import { getSanitizedShortCode, useInstitutionalIdentity } from '../../utils/themeTransition';
 import { CrispCode128BarcodeSvg } from '../shared/CrispCode128BarcodeSvg';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
+import { Button } from '../ui/cnippet-button';
 
 interface BarcodePrintModalProps {
   book: Book | null;
@@ -28,35 +37,84 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
 }) => {
   const identity = useInstitutionalIdentity();
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [almaris, setAlmaris] = useState<Almari[]>([]);
+  const [liveBook, setLiveBook] = useState<Book | null>(book);
   const [statusNotice, setStatusNotice] = useState<{ type: 'warn' | 'success'; text: string } | null>(
     null
   );
 
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
     setStatusNotice(null);
+    const initialAlmaris = getAllKnownAlmaris();
+    setAlmaris(initialAlmaris);
+    setLiveBook(book ? applyMasterPlacementToBook(book, undefined, initialAlmaris) : book);
+
+    if (book) {
+      const lookupKey = book.id || book.barcode || book.accession_no || '';
+      void (async () => {
+        try {
+          const [placementsMap, freshByLookup, idbPlacement] = await Promise.all([
+            AlmariService.hydratePlacementsFromIndexedDb().catch(() =>
+              AlmariService.getMasterPlacements()
+            ),
+            lookupKey
+              ? UnlimitedStorageDriver.findBookByCodeOrId<Book>(lookupKey).catch(() => null)
+              : Promise.resolve(null),
+            book.id
+              ? UnlimitedStorageDriver.getById<MasterPlacementRecord>('placements', book.id).catch(
+                  () => null
+                )
+              : Promise.resolve(null),
+          ]);
+          if (cancelled) return;
+          const freshAlmaris = getAllKnownAlmaris();
+          setAlmaris(freshAlmaris);
+
+          const baseBook = freshByLookup || book;
+          const effectiveMap: Record<string, MasterPlacementRecord> = { ...(placementsMap || {}) };
+          if (idbPlacement && baseBook.id) {
+            effectiveMap[baseBook.id] = idbPlacement;
+          }
+          setLiveBook(applyMasterPlacementToBook(baseBook, effectiveMap, freshAlmaris));
+        } catch {
+          // keep baseline book on lookup failure
+        }
+      })();
+    }
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen, book, onClose]);
 
-  if (!isOpen || !book) return null;
+  const activeBook = liveBook || book;
+  if (!isOpen || !activeBook) return null;
+
+  const shortCode = getSanitizedShortCode(identity) || 'LIB';
+  const labelMeta = resolveBookLabelMetadata(activeBook, almaris, shortCode);
 
   const handleSaveAsPdf = async () => {
     setIsGeneratingPdf(true);
     setStatusNotice(null);
     try {
-      const res = await PdfGeneratorService.generateLabelsPdf([book], {
+      const res = await PdfGeneratorService.generateLabelsPdf([activeBook], {
         sizePreset: 'standard',
         sheetLayout: 'thermal_roll',
         universityName: identity.universityName,
         libraryName: identity.libraryDepartmentName,
+        almaris,
       });
-      const filename = `ULM_Spine_Label_${(book.barcode || book.accession_no || 'book').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+      const uniqueSuffix = Date.now().toString().slice(-4);
+      const filename = `${shortCode}_Spine_Label_${(labelMeta.barcode || labelMeta.accessionNo || 'book').replace(/[^a-zA-Z0-9_-]/g, '_')}_${uniqueSuffix}.pdf`;
       const saved = await saveJsPdfDocument(res.doc, filename);
       setStatusNotice(
         saved
@@ -67,7 +125,7 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
         notifyGlassToast({
           type: 'success',
           title: 'Spine Label PDF Saved',
-          message: `Exported barcode label for "${book.book_name}".`,
+          message: `Exported barcode label for "${activeBook.book_name}".`,
           meta: filename,
         });
       }
@@ -90,32 +148,35 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
     setIsGeneratingPdf(true);
     setStatusNotice(null);
     try {
-      const { html, pageCss } = buildBarcodeLabelsPrintHtml([book], {
+      const { html, pageCss } = buildBarcodeLabelsPrintHtml([activeBook], {
         sizePreset: 'standard',
         sheetLayout: 'thermal_roll',
         showCutLines: false,
         universityName: identity.universityName,
         libraryName: identity.libraryDepartmentName,
+        almaris,
       });
       const printRes = await printIsolatedHtml(
-        `${identity.universityName} — Spine Label ${book.barcode}`,
+        `${identity.universityName} — Spine Label ${labelMeta.barcode}`,
         html,
         pageCss,
         async () => {
-          const res = await PdfGeneratorService.generateLabelsPdf([book], {
+          const res = await PdfGeneratorService.generateLabelsPdf([activeBook], {
             sizePreset: 'standard',
             sheetLayout: 'thermal_roll',
             universityName: identity.universityName,
             libraryName: identity.libraryDepartmentName,
+            almaris,
           });
-          const filename = `ULM_Spine_Label_${(book.barcode || book.accession_no || 'book').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+          const uniqueSuffix = Date.now().toString().slice(-4);
+          const filename = `${shortCode}_Spine_Label_${(labelMeta.barcode || labelMeta.accessionNo || 'book').replace(/[^a-zA-Z0-9_-]/g, '_')}_${uniqueSuffix}.pdf`;
           await openPrintablePdfDocument(res.doc, filename);
         }
       );
       if (printRes.usedPdfFallback) {
         setStatusNotice({
           type: 'success',
-          text: `Opened printable PDF label (${book.barcode}) — press Ctrl+P to print.`,
+          text: `Opened printable PDF label (${labelMeta.barcode}) — press Ctrl+P to print.`,
         });
       } else if (!printRes.success && printRes.blocked) {
         setStatusNotice({
@@ -130,13 +191,13 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
       } else {
         setStatusNotice({
           type: 'success',
-          text: `Print dialog dispatched for 1 spine label (${book.barcode}).`,
+          text: `Print dialog dispatched for 1 spine label (${labelMeta.barcode}).`,
         });
         notifyGlassToast({
           type: 'info',
           title: 'Spine Label Print Ready',
           message: `Dispatched 1 spine label to print dialog.`,
-          meta: book.barcode,
+          meta: labelMeta.barcode,
         });
       }
     } catch {
@@ -153,27 +214,37 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 ulm-modal-backdrop bg-black/80 backdrop-blur-md"
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 ulm-glass-backdrop bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md"
       onClick={onClose}
     >
       <div
-        className="ulm-modal-dialog w-full max-w-md bg-white dark:bg-[#18151D] border border-slate-300 dark:border-white/10 rounded-[20px] shadow-2xl overflow-hidden flex flex-col text-slate-900 dark:text-slate-200"
+        className="ulm-glass-modal-65 w-full max-w-md rounded-[26px] overflow-hidden flex flex-col text-slate-900 dark:text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="px-5 py-3.5 bg-slate-50 dark:bg-[#121014] border-b border-slate-200 dark:border-white/[0.08] flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-mono text-amber-700 dark:text-[#E0B450] font-semibold uppercase tracking-wider">
-            <Printer className="w-4 h-4" />
-            <span>BARCODE LABEL THERMAL GENERATOR</span>
+        <div className="px-5 py-3.5 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <Printer className="w-4 h-4" strokeWidth={2} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white leading-tight truncate">
+                Barcode Label Generator
+              </h3>
+              <p className="text-[11px] font-mono text-slate-600 dark:text-slate-300 truncate">
+                Thermal Spine Sticker · 63.5 × 38.1 mm
+              </p>
+            </div>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
             aria-label="Close dialog"
           >
-            <X className="w-4 h-4" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
         {statusNotice && (
@@ -185,17 +256,17 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
             }`}
           >
             {statusNotice.type === 'warn' ? (
-              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" strokeWidth={2} />
             ) : (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
             )}
             <span>{statusNotice.text}</span>
           </div>
         )}
 
         {/* Printable Label Preview Area */}
-        <div className="p-6 bg-slate-100 dark:bg-[#0E0D10] flex flex-col items-center justify-center space-y-3">
-          <span className="text-xs font-mono text-slate-600 dark:text-[#B3AABD]">
+        <div className="p-6 bg-slate-900/[0.03] dark:bg-black/25 flex flex-col items-center justify-center space-y-3">
+          <span className="text-xs font-mono text-slate-600 dark:text-slate-300">
             Standard 63.5 × 38.1 mm Adhesive Spine Label (1 Volume):
           </span>
 
@@ -215,17 +286,17 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
             {/* Book Name */}
             <div>
               <p className="font-semibold text-xs text-slate-950 line-clamp-1">
-                {book.book_name}
+                {activeBook.book_name}
               </p>
-              <p className="text-xs text-slate-700 font-mono font-medium mt-0.5">
-                Call: {book.dewey_call_number || '000 ULM'} · Shelf: {book.shelf || 'Main'}
+              <p className="text-[11px] text-blue-900 font-mono font-bold mt-0.5 truncate">
+                {labelMeta.almariDisplayLine}
               </p>
             </div>
 
             {/* Barcode vector graphic (Pure-White Crisp Code-128) */}
             <div className="py-1 flex flex-col items-center justify-center">
               <CrispCode128BarcodeSvg
-                value={book.barcode}
+                value={labelMeta.barcode}
                 height={38}
                 showValue={true}
                 className="w-full max-w-[210px] mx-auto drop-shadow-2xs"
@@ -233,62 +304,73 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
             </div>
 
             {/* Footer */}
-            <div className="border-t border-slate-300 pt-1 text-[9.5px] font-mono font-bold text-slate-700 uppercase tracking-wider truncate">
-              {identity.libraryDepartmentName} • {identity.workstationNodeId || 'ULM'}
+            <div className="border-t border-slate-300 pt-1 flex items-center justify-between gap-2 text-[9.5px] font-mono font-bold text-slate-800">
+              <span>ACC: {labelMeta.accessionNo}</span>
+              <span
+                className={
+                  labelMeta.isAssigned
+                    ? 'text-indigo-950 font-bold truncate max-w-[58%] text-right'
+                    : 'text-slate-400 font-normal truncate max-w-[58%] text-right'
+                }
+                title={labelMeta.almariShelfLabelLong}
+              >
+                {labelMeta.shelfDisplayFooter}
+              </span>
             </div>
           </div>
         </div>
 
         {/* Action Footer */}
-        <div className="px-5 py-3.5 bg-slate-50 dark:bg-[#121014] border-t border-slate-200 dark:border-white/[0.08] flex items-center justify-between gap-2">
-          <button
+        <div className="px-5 py-3.5 border-t border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <Button
             type="button"
+            variant="light-white"
+            size="sm"
             onClick={onClose}
-            className="px-3.5 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
           >
             Cancel
-          </button>
+          </Button>
 
           <div className="flex items-center gap-2">
             {onOpenBatchStudio && (
-              <button
+              <Button
                 type="button"
+                variant="secondary"
+                size="sm"
                 onClick={() => {
                   onClose();
-                  onOpenBatchStudio(book.id);
+                  onOpenBatchStudio(activeBook.id);
                 }}
-                className="px-3 py-1.5 rounded-xl bg-purple-900/40 hover:bg-purple-900/60 text-purple-200 border border-purple-500/30 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
                 title="Open this volume in Batch Label Studio"
               >
-                <Layers className="w-3.5 h-3.5 text-amber-400" />
+                <Layers className="w-3.5 h-3.5" strokeWidth={2} />
                 <span className="hidden sm:inline">Batch</span>
                 <span>Studio</span>
-              </button>
+              </Button>
             )}
 
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="sm"
               disabled={isGeneratingPdf}
+              loading={isGeneratingPdf}
               onClick={handleSaveAsPdf}
-              className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] text-[#1A1A1A] font-bold text-xs shadow-md flex items-center gap-1.5 transition-all cursor-pointer"
             >
-              {isGeneratingPdf ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <FileDown className="w-3.5 h-3.5" />
-              )}
+              {!isGeneratingPdf && <FileDown className="w-3.5 h-3.5" strokeWidth={2} />}
               <span>Save as PDF</span>
-            </button>
+            </Button>
 
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="sm"
               disabled={isGeneratingPdf}
               onClick={handlePrint}
-              className="px-3.5 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-xs flex items-center gap-1.5 border border-slate-300 dark:border-slate-700 transition-colors cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+              <Printer className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Print</span>
-            </button>
+            </Button>
           </div>
         </div>
       </div>

@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { X, ZoomIn, ZoomOut, Check, RotateCcw, Image as ImageIcon, Maximize2 } from 'lucide-react';
+import { Button } from '../ui/cnippet-button';
 
 interface PhotoCropModalProps {
   isOpen: boolean;
@@ -197,21 +198,21 @@ export const PhotoCropModal: React.FC<PhotoCropModalProps> = ({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[100000] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-150"
+      className="fixed inset-0 z-[100000] flex items-center justify-center p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop animate-in fade-in duration-150"
       role="dialog"
       aria-modal="true"
       aria-labelledby="crop-portrait-dialog-title"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[440px] rounded-[24px] bg-white/95 dark:bg-[#170E2C]/96 backdrop-blur-2xl backdrop-saturate-[190%] border border-white/80 dark:border-amber-400/35 shadow-[0_28px_80px_rgba(15,23,42,0.45)] dark:shadow-[0_28px_80px_rgba(0,0,0,0.9)] overflow-hidden flex flex-col text-slate-900 dark:text-slate-100"
+        className="ulm-glass-modal-65 w-full max-w-[440px] rounded-[26px] overflow-hidden flex flex-col text-slate-900 dark:text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-3.5 bg-white/75 dark:bg-white/[0.04] border-b border-slate-200/80 dark:border-white/[0.10] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-700 dark:text-[#FFD147] shrink-0">
-              <ImageIcon className="w-4 h-4" />
+        <div className="px-5 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <ImageIcon className="w-4 h-4" strokeWidth={2} />
             </div>
             <div className="min-w-0">
               <h4
@@ -220,19 +221,20 @@ export const PhotoCropModal: React.FC<PhotoCropModalProps> = ({
               >
                 Crop Portrait Photo (4:5)
               </h4>
-              <p className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
+              <p className="text-[10.5px] text-slate-600 dark:text-slate-300 truncate">
                 CR80 Smart Card · 300 × 375 px print output
               </p>
             </div>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
             aria-label="Close portrait cropper"
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-white/[0.10] transition-colors cursor-pointer shrink-0"
           >
-            <X className="w-4 h-4" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
         {/* Fixed 4:5 Portrait Drag-and-Zoom Viewport */}
@@ -294,10 +296,10 @@ export const PhotoCropModal: React.FC<PhotoCropModalProps> = ({
         </div>
 
         {/* Zoom Controls & Footer Actions */}
-        <div className="px-5 py-4 bg-white/80 dark:bg-white/[0.03] border-t border-slate-200/80 dark:border-white/[0.10] space-y-3.5">
+        <div className="px-5 py-4 border-t border-slate-300/70 dark:border-white/12 space-y-3.5">
           {/* Zoom Slider + Reset */}
           <div className="flex items-center gap-2.5">
-            <ZoomOut className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+            <ZoomOut className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" strokeWidth={2} />
             <input
               type="range"
               min="1"
@@ -306,51 +308,43 @@ export const PhotoCropModal: React.FC<PhotoCropModalProps> = ({
               value={zoom}
               onChange={(e) => handleZoomChange(parseFloat(e.target.value))}
               aria-label="Zoom portrait photo"
-              className="flex-1 accent-[#C8963E] dark:accent-[#FFD147] cursor-pointer"
+              className="flex-1 accent-violet-700 dark:accent-amber-400 cursor-pointer"
             />
-            <ZoomIn className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+            <ZoomIn className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" strokeWidth={2} />
             <span className="text-[11px] font-mono font-bold text-slate-700 dark:text-slate-200 w-10 text-right tabular-nums">
               {zoom.toFixed(1)}×
             </span>
-            <button
+            <Button
               type="button"
+              variant="light-white"
+              size="xs"
               onClick={handleReset}
-              className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.07] dark:hover:bg-white/[0.13] border border-slate-300/80 dark:border-white/[0.14] text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
-              title="Reset zoom and position"
             >
-              <RotateCcw className="w-3 h-3" />
+              <RotateCcw className="w-3 h-3" strokeWidth={2} />
               <span>Reset</span>
-            </button>
+            </Button>
           </div>
 
           {/* Action Buttons */}
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <button
+          <div className="pt-3 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-between gap-2">
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               onClick={handleUseFullPhoto}
-              className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/90 dark:bg-white/[0.07] dark:hover:bg-white/[0.14] border border-slate-300/80 dark:border-white/[0.14] text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
-              title="Auto center-crop full photo to 4:5 immediately"
             >
-              <Maximize2 className="w-3.5 h-3.5 text-amber-600 dark:text-[#FFD147]" />
+              <Maximize2 className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Use Full Photo</span>
-            </button>
+            </Button>
 
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="h-9 px-3.5 rounded-xl bg-slate-200/80 hover:bg-slate-300/80 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-300/80 dark:border-white/[0.12] text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer transition-colors"
-              >
+              <Button type="button" variant="light-white" onClick={onClose}>
                 Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleApplyPhoto}
-                className="h-9 px-4 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:brightness-110 active:scale-[0.98] text-[#1A1A1A] text-xs font-bold inline-flex items-center gap-1.5 shadow-md border border-[#FFD147]/60 cursor-pointer transition-all whitespace-nowrap"
-              >
-                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+              </Button>
+              <Button type="button" variant="default" onClick={handleApplyPhoto}>
+                <Check className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Apply Photo</span>
-              </button>
+              </Button>
             </div>
           </div>
         </div>

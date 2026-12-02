@@ -12,6 +12,7 @@ import {
   BookOpen
 } from 'lucide-react';
 import { Borrower, Transaction } from '../../types/library';
+import { Button } from '../ui/cnippet-button';
 
 interface DeleteBorrowerConfirmModalProps {
   borrower: Borrower | null;
@@ -63,37 +64,39 @@ export const DeleteBorrowerConfirmModal: React.FC<DeleteBorrowerConfirmModalProp
   if (typeof document === 'undefined') return null;
 
   return createPortal(
-    <div 
-      className="ulm-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md"
+    <div
+      className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md ulm-glass-backdrop"
       onClick={onClose}
     >
-      <div 
-        className="ulm-modal-dialog w-full max-w-lg bg-white/95 dark:bg-[#0F172A] border border-rose-200 dark:border-rose-900/60 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] text-slate-900 dark:text-[#F1F5F9]"
+      <div
+        className="ulm-glass-modal-65 w-full max-w-lg rounded-[26px] overflow-hidden flex flex-col max-h-[92vh] text-slate-900 dark:text-white"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-6 py-4 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-900/50 flex items-center justify-between">
-          <div className="flex items-center gap-2.5 text-rose-700 dark:text-rose-400 font-semibold">
-            <div className="w-8 h-8 rounded-lg bg-rose-500/15 flex items-center justify-center">
-              <Trash2 className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+        <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <Trash2 className="w-4 h-4" strokeWidth={2} />
             </div>
             <div>
-              <h3 className="font-header text-sm sm:text-base font-bold text-slate-900 dark:text-[#F1F5F9]">
+              <h3 className="font-header text-sm sm:text-base font-bold text-slate-900 dark:text-white">
                 Delete Member / Student Record
               </h3>
-              <p className="text-[11px] text-rose-600 dark:text-rose-400 font-mono-code font-normal">
-                ACTION: BORROWER DIRECTORY DE-REGISTRATION
+              <p className="text-[11px] text-rose-700 dark:text-rose-300 font-mono-code font-normal">
+                BORROWER DIRECTORY DE-REGISTRATION
               </p>
             </div>
           </div>
 
-          <button
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
-            className="p-1.5 rounded-lg bg-slate-200/70 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
             aria-label="Close dialog"
           >
-            <X className="w-4 h-4" />
-          </button>
+            <X className="w-4 h-4" strokeWidth={2} />
+          </Button>
         </div>
 
         {/* Modal Body */}
@@ -170,11 +173,11 @@ export const DeleteBorrowerConfirmModal: React.FC<DeleteBorrowerConfirmModalProp
 
               <div className="space-y-2.5">
                 {/* Option 1: Soft Delete (Archive / Deactivate) */}
-                <label 
+                <label
                   className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-all ${
-                    !isPermanent 
-                      ? 'bg-amber-500/10 border-amber-500/40 text-[#F1F5F9] shadow-2xs' 
-                      : 'bg-slate-50 dark:bg-[#020617] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-700'
+                    !isPermanent
+                      ? 'bg-violet-500/10 border-violet-500/35 dark:bg-amber-400/10 dark:border-amber-400/35 shadow-2xs'
+                      : 'bg-white/60 dark:bg-white/[0.04] border-slate-300/80 dark:border-white/12 text-slate-600 dark:text-slate-400'
                   }`}
                 >
                   <input
@@ -182,25 +185,25 @@ export const DeleteBorrowerConfirmModal: React.FC<DeleteBorrowerConfirmModalProp
                     name="borrowerDeleteMode"
                     checked={!isPermanent}
                     onChange={() => setIsPermanent(false)}
-                    className="mt-0.5 text-amber-500 focus:ring-amber-500"
+                    className="mt-0.5 accent-violet-700 dark:accent-amber-400"
                   />
                   <div className="space-y-0.5 flex-1 text-xs">
-                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-[#F1F5F9]">
-                      <Archive className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Deactivate & Archive Profile (Recommended)</span>
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                      <Archive className="w-3.5 h-3.5 text-violet-700 dark:text-amber-400" strokeWidth={2} />
+                      <span>Deactivate &amp; Archive Profile (Recommended)</span>
                     </div>
-                    <p className="text-[11.5px] text-slate-500 dark:text-slate-400 leading-normal">
+                    <p className="text-[11.5px] text-slate-600 dark:text-slate-300 leading-normal">
                       Hides member from the active directory and circulation desk, but preserves past loan history and circulation ledgers in SQLite.
                     </p>
                   </div>
                 </label>
 
                 {/* Option 2: Permanent Purge */}
-                <label 
+                <label
                   className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-all ${
-                    isPermanent 
-                      ? 'bg-rose-500/10 border-rose-500/50 text-[#F1F5F9] shadow-2xs' 
-                      : 'bg-slate-50 dark:bg-[#020617] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-700'
+                    isPermanent
+                      ? 'bg-rose-500/10 border-rose-500/45 shadow-2xs'
+                      : 'bg-white/60 dark:bg-white/[0.04] border-slate-300/80 dark:border-white/12 text-slate-600 dark:text-slate-400'
                   }`}
                 >
                   <input
@@ -208,14 +211,14 @@ export const DeleteBorrowerConfirmModal: React.FC<DeleteBorrowerConfirmModalProp
                     name="borrowerDeleteMode"
                     checked={isPermanent}
                     onChange={() => setIsPermanent(true)}
-                    className="mt-0.5 text-rose-500 focus:ring-rose-500"
+                    className="mt-0.5 accent-rose-600"
                   />
                   <div className="space-y-0.5 flex-1 text-xs">
-                    <div className="flex items-center gap-1.5 font-semibold text-rose-700 dark:text-rose-400">
-                      <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
+                    <div className="flex items-center gap-1.5 font-semibold text-rose-700 dark:text-rose-300">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-500" strokeWidth={2} />
                       <span>Permanent Database Purge</span>
                     </div>
-                    <p className="text-[11.5px] text-slate-500 dark:text-slate-400 leading-normal">
+                    <p className="text-[11.5px] text-slate-600 dark:text-slate-300 leading-normal">
                       Permanently wipes the student profile and photo from SQLite. This operation cannot be undone.
                     </p>
                   </div>
@@ -224,12 +227,12 @@ export const DeleteBorrowerConfirmModal: React.FC<DeleteBorrowerConfirmModalProp
 
               {/* Extra confirmation safeguard for permanent deletion */}
               {isPermanent && (
-                <div className="p-3 bg-rose-500/10 border border-rose-500/25 rounded-xl space-y-1.5 animate-in fade-in duration-150">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-400">
-                    <ShieldAlert className="w-3.5 h-3.5" />
+                <div className="p-3.5 bg-rose-500/10 border border-rose-500/25 rounded-xl space-y-2 animate-in fade-in duration-150">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                    <ShieldAlert className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>Permanent Purge Safeguard</span>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
                     To confirm permanent deletion, type <code className="px-1.5 py-0.5 bg-rose-100 dark:bg-rose-950 font-mono-code font-bold text-rose-800 dark:text-rose-300 rounded">DELETE</code> below:
                   </p>
                   <input
@@ -237,7 +240,7 @@ export const DeleteBorrowerConfirmModal: React.FC<DeleteBorrowerConfirmModalProp
                     value={confirmInput}
                     onChange={(e) => setConfirmInput(e.target.value)}
                     placeholder="Type DELETE to confirm"
-                    className="w-full bg-[#020617] border border-rose-300 dark:border-rose-900 rounded-lg px-3 py-1.5 text-xs font-mono-code text-[#F1F5F9] placeholder:text-slate-400 focus:outline-hidden focus:border-rose-500"
+                    className="w-full h-10 px-3.5 rounded-xl text-[13px] font-mono-code font-medium outline-none transition-all bg-white/88 border border-slate-300/90 text-slate-900 placeholder:text-slate-400 focus:border-violet-600 focus:ring-4 focus:ring-violet-500/15 dark:bg-[#0b071b]/80 dark:border-white/15 dark:text-white dark:placeholder:text-slate-400 dark:focus:border-amber-400/80 dark:focus:ring-4 dark:focus:ring-amber-400/15"
                   />
                 </div>
               )}
@@ -246,28 +249,20 @@ export const DeleteBorrowerConfirmModal: React.FC<DeleteBorrowerConfirmModalProp
         </div>
 
         {/* Action Footer */}
-        <div className="px-6 py-4 bg-slate-50 dark:bg-[#020617] border-t border-slate-200 dark:border-[#1E293B] flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold tracking-wide transition-colors cursor-pointer"
-          >
+        <div className="px-6 pb-5 pt-4 border-t border-slate-300/70 dark:border-white/12 flex items-center justify-end gap-2.5">
+          <Button type="button" variant="light-white" onClick={onClose}>
             Cancel
-          </button>
+          </Button>
 
-          <button
+          <Button
             type="button"
+            variant="destructive"
             onClick={handleDelete}
             disabled={hasActiveLoans || (isPermanent && confirmInput.trim().toUpperCase() !== 'DELETE')}
-            className={`px-6 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 tracking-wide transition-all cursor-pointer shadow-md ${
-              hasActiveLoans || (isPermanent && confirmInput.trim().toUpperCase() !== 'DELETE')
-                ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-600 cursor-not-allowed border border-slate-300 dark:border-slate-700'
-                : 'bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-[#F1F5F9] shadow-rose-600/30'
-            }`}
           >
-            <Trash2 className="w-4 h-4" />
+            <Trash2 className="w-4 h-4" strokeWidth={2} />
             <span>{isPermanent ? 'Purge Member Record' : 'Confirm Delete Student'}</span>
-          </button>
+          </Button>
         </div>
       </div>
     </div>,

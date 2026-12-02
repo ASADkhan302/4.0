@@ -1,4 +1,10 @@
 import { Book, Borrower, Transaction } from '../types/library';
+import { LibraryStorage } from './storage';
+import {
+  computeLoanFine,
+  getEffectiveFinePerDay,
+  getLocalTodayIso,
+} from '../utils/circulationRules';
 
 export interface LibraryCounts {
   totalTitles: number;
@@ -26,7 +32,7 @@ export class SharedCountService {
     transactions: Transaction[],
     currentDate?: string
   ): LibraryCounts {
-    const todayStr = currentDate || new Date().toISOString().split('T')[0];
+    const todayStr = currentDate || getLocalTodayIso();
 
     // 1. Titles & Copies (Active bibliographic records)
     const activeBooks = books.filter(b => b.is_active === undefined || b.is_active === true || (b.is_active as any) === 1 || (b.is_active as any) === '1' || b.is_active !== false);
@@ -55,6 +61,8 @@ export class SharedCountService {
     // Distinct borrowers holding active loans
     const borrowersWithActiveLoans = new Set<string>();
 
+    const fineRate = getEffectiveFinePerDay(LibraryStorage.getSettings());
+
     for (const t of transactions) {
       const isReturned = t.status === 'RETURNED' || Boolean(t.return_date);
 
@@ -73,16 +81,11 @@ export class SharedCountService {
           borrowersWithActiveLoans.add(t.borrower_id);
         }
 
-        const isOverdue = t.status === 'OVERDUE' || (t.due_date && t.due_date < todayStr);
+        const fineInfo = computeLoanFine(t, fineRate, todayStr);
+        const isOverdue = t.status === 'OVERDUE' || fineInfo.overdueDays > 0;
         if (isOverdue) {
           overdueLoans += 1;
-          // Calculate fine if overdue (Standard campus policy: Rs 10 per day overdue beyond grace)
-          if (t.due_date) {
-            const daysOver = Math.max(0, Math.floor((new Date(todayStr).getTime() - new Date(t.due_date).getTime()) / (1000 * 3600 * 24)));
-            if (daysOver > 0) {
-              finesDue += daysOver * 10;
-            }
-          }
+          finesDue += fineInfo.outstandingPkr;
         }
       }
     }

@@ -13,9 +13,11 @@ import {
   Layers, 
   ShieldCheck, 
   FileText,
-  Loader2,
   Check,
-  Ban
+  Ban,
+  ChevronUp,
+  ChevronDown,
+  RotateCcw
 } from 'lucide-react';
 import { ImporterEngine, ImportPreviewReport, CleanedBookRow, RowProblem } from '../../services/importerEngine';
 import { SmartBookImporter, SmartImportResult } from '../../services/smartBookImporter';
@@ -23,7 +25,21 @@ import { StagedImportEngine, StagedImportProgressUpdate } from '../../services/s
 import { AlmariService } from '../../services/almariService';
 import { ImportJob } from '../../types/library';
 import { LibraryStorage } from '../../services/storage';
+import {
+  ACCEPTED_UNIVERSAL_IMPORT_EXTENSIONS,
+  isSupportedImportFileName,
+} from '../../utils/importEtaCalculator';
+import {
+  startUniversalStreamImport,
+  type UniversalImportHandle,
+  type UniversalImportProgressState,
+} from '../../services/universalStreamImporter';
+import { UniversalImportLoadingOverlay } from './UniversalImportLoadingOverlay';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
+import { Button } from '../ui/cnippet-button';
+import { TwinOrbit } from '../ui/twin-orbit';
+import { getLocalTodayIso } from '../../utils/circulationRules';
+import { getSanitizedShortCode } from '../../utils/themeTransition';
 
 interface BookImportModalProps {
   isOpen: boolean;
@@ -53,9 +69,11 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
   const [stagedProgress, setStagedProgress] = useState<StagedImportProgressUpdate | null>(null);
   const [autoArrangeNew] = useState(false);
   const [undoStatusMsg, setUndoStatusMsg] = useState<string | null>(null);
+  const [overlayState, setOverlayState] = useState<UniversalImportProgressState | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const shouldCancelRef = useRef<{ current: boolean }>({ current: false });
+  const activeImportHandleRef = useRef<UniversalImportHandle | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -82,41 +100,100 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
     shouldCancelRef.current.current = false;
   };
 
+  const handleCancelUniversalImport = () => {
+    if (activeImportHandleRef.current) {
+      activeImportHandleRef.current.cancel();
+      setOverlayState((prev) => (prev ? { ...prev, isCancelling: true } : prev));
+    }
+  };
+
   const handleFileSelected = async (file: File) => {
+    if (!isSupportedImportFileName(file.name)) {
+      const msg =
+        'Unsupported file format. Please upload .xlsx, .xlsm, .csv, .tsv, .txt, .json, .ndjson, or .zip.';
+      setErrorMsg(msg);
+      notifyGlassToast({ type: 'warning', title: 'Unsupported File Type', message: msg, meta: file.name });
+      return;
+    }
+
     setErrorMsg(null);
-    setStage('parsing');
-    setProgressPct(10);
-    setProgressMsg('Scanning spreadsheet structure & auto-detecting headers...');
+    setStage('importing');
+    setProgressPct(2);
+    setProgressMsg('Launching streaming Web Worker & calculating live ETA...');
 
     try {
-      const buffer = await file.arrayBuffer();
-      const res = await SmartBookImporter.importSpreadsheet(
-        buffer,
-        file.name,
-        (pct, msg) => {
-          setProgressPct(pct);
-          setProgressMsg(msg);
-        }
-      );
+      const handle = startUniversalStreamImport(file, (nextState) => {
+        setOverlayState(nextState);
+        setProgressPct(Math.round(nextState.progressPercent));
+        setProgressMsg(nextState.stageMessage);
+      });
+      activeImportHandleRef.current = handle;
 
-      if (!res.success && res.acceptedCount === 0) {
-        const msg = res.message || '0 books found: all rows were rejected or the sheet is empty.';
+      const res = await handle.promise;
+      activeImportHandleRef.current = null;
+      setOverlayState(null);
+
+      if (res.cancelled) {
+        const msg = res.errorMessage || 'Import cancelled safely.';
+        setErrorMsg(msg);
+        notifyGlassToast({
+          type: 'warning',
+          title: 'Import Cancelled',
+          message: msg,
+          meta: file.name,
+        });
+        if (res.importedCount > 0) {
+          onImportComplete(
+            res.batchId,
+            res.importedCount,
+            res.bookIds,
+            res.sampleBooks.length > 0 ? res.sampleBooks : undefined
+          );
+        }
+        setStage('upload');
+        return;
+      }
+
+      if (!res.success && res.importedCount === 0) {
+        const msg =
+          res.errorMessage || '0 books found: no valid library records were detected in this file.';
         setErrorMsg(msg);
         notifyGlassToast({ type: 'danger', title: 'Import Failed', message: msg, meta: file.name });
         setStage('upload');
         return;
       }
 
-      setSmartResult(res);
+      const mappedSmartResult: SmartImportResult = {
+        success: true,
+        fileName: res.fileName,
+        sheetName: res.isBackupRestore
+          ? 'Verified ZIP Library Backup'
+          : `.${res.formatLabel} Stream (${res.detectedColumns.length || 'Auto'} columns)`,
+        totalRowsRead: res.importedCount + res.skippedCount,
+        acceptedCount: res.importedCount,
+        rejectedCount: res.skippedCount,
+        acceptedBooks: res.sampleBooks,
+        rejectedRows: [],
+        message: `Successfully imported ${res.importedCount.toLocaleString()} record(s).`,
+      };
+
+      setSmartResult(mappedSmartResult);
       setLastBatchResult({
-        batchId: 'batch_' + Date.now(),
-        count: res.acceptedCount,
-        bookIds: res.acceptedBooks.map(b => b.id),
+        batchId: res.batchId,
+        count: res.importedCount,
+        bookIds: res.bookIds,
       });
       setStage('complete');
-      onImportComplete('batch_' + Date.now(), res.acceptedCount, res.acceptedBooks.map(b => b.id), res.acceptedBooks);
+      onImportComplete(
+        res.batchId,
+        res.importedCount,
+        res.bookIds,
+        res.sampleBooks.length > 0 ? res.sampleBooks : undefined
+      );
     } catch (err: any) {
-      const msg = err.message || '0 books found: the sheet is empty or has invalid columns.';
+      activeImportHandleRef.current = null;
+      setOverlayState(null);
+      const msg = err?.message || '0 books found: the file is empty or could not be parsed.';
       setErrorMsg(msg);
       notifyGlassToast({ type: 'danger', title: 'Import Failed', message: msg, meta: file.name });
       setStage('upload');
@@ -150,7 +227,8 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
     const blob = ImporterEngine.generateProblemReportCsv(previewReport);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const filename = `ULM_Import_Problem_Report_${new Date().toISOString().split('T')[0]}.csv`;
+    const shortCode = getSanitizedShortCode() || 'LIB';
+    const filename = `${shortCode}_Import_Problem_Report_${getLocalTodayIso()}.csv`;
     a.href = url;
     a.download = filename;
     a.click();
@@ -326,61 +404,65 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
 
   const modalContent = (
     <div 
-      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md overflow-y-auto ulm-modal-backdrop"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md overflow-y-auto ulm-glass-backdrop"
       onClick={onClose}
     >
       <div 
-        className="w-full max-w-4xl max-h-[92vh] bg-gradient-to-b from-[#221F26] to-[#1A1A1A] border border-[#C8963E]/45 rounded-[26px] shadow-[0_8px_32px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.08)] overflow-hidden flex flex-col relative my-auto ulm-modal-dialog"
+        className="w-full max-w-4xl max-h-[92vh] ulm-glass-modal-65 rounded-[26px] overflow-hidden flex flex-col relative my-auto"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Accent Stripe */}
-        <div className="absolute top-0 left-0 right-0 h-[2.5px] bg-[#BC881B]" />
-
         {/* Modal Header */}
-        <div className="px-6 py-4 border-b border-white/[0.08] flex items-center justify-between shrink-0 bg-[#1A1A1A]/80">
+        <div className="px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-[10px] bg-[#541A72]/30 border border-[#A66BC9]/30 flex items-center justify-center text-[#C084FC]">
-              <FileSpreadsheet className="w-5 h-5 stroke-[2]" />
+            <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <FileSpreadsheet className="w-4 h-4" strokeWidth={2} />
             </div>
             <div>
-              <h2 className="text-sm sm:text-base font-bold text-white tracking-tight">
-                Import Books from Excel or CSV
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
+                Universal Library File Importer
               </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Upload a .xlsx or .csv file to validate and add books to the catalog.
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                Upload .xlsx, .xlsm, .csv, .tsv, .txt, .json, .ndjson, or .zip backup files to stream into your catalog.
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <button
+            <Button
+              type="button"
+              variant="light-white"
+              size="sm"
               onClick={handleDownloadBlankTemplate}
-              className="px-3 h-8 rounded-[8px] bg-white/[0.04] hover:bg-white/[0.08] text-[#E0D8E6] border border-white/10 text-xs font-semibold uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer"
               title="Download standard blank ULM_Book_Entry_Sheet.xlsx template"
             >
-              <Download className="w-3.5 h-3.5 text-[#BC881B]" />
+              <Download className="w-3.5 h-3.5" strokeWidth={2} />
               <span className="hidden sm:inline">Blank Sheet</span>
-            </button>
-            <button
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
               onClick={onClose}
-              className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[#B3AABD] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+              aria-label="Close"
             >
-              <X className="w-5 h-5" />
-            </button>
+              <X className="w-4 h-4" strokeWidth={2} />
+            </Button>
           </div>
         </div>
 
         {/* Error Notification */}
         {errorMsg && (
-          <div className="mx-6 mt-4 p-3.5 rounded-[10px] bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2.5 shadow-sm animate-in fade-in">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <div className="mx-6 mt-4 p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-800 dark:text-rose-200 text-xs flex items-center gap-2.5 shadow-sm animate-in fade-in">
+            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" strokeWidth={2} />
             <span className="flex-1 font-medium">{errorMsg}</span>
-            <button
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
               onClick={() => setErrorMsg(null)}
-              className="text-xs text-rose-300 hover:text-white underline cursor-pointer"
             >
               Dismiss
-            </button>
+            </Button>
           </div>
         )}
 
@@ -391,38 +473,40 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
             <div className="space-y-6">
               {/* Unfinished Import Job Banner */}
               {activeJob && (activeJob.status === 'paused' || activeJob.status === 'pending') && (
-                <div className="p-4 rounded-[12px] bg-[#BC881B]/15 border border-[#BC881B]/40 flex flex-col sm:flex-row items-center justify-between gap-3 animate-in fade-in">
+                <div className="p-4 rounded-xl bg-amber-500/12 border border-amber-500/35 flex flex-col sm:flex-row items-center justify-between gap-3 animate-in fade-in">
                   <div className="space-y-0.5 text-left">
-                    <h4 className="text-sm font-bold text-white flex items-center gap-2">
-                      <AlertTriangle className="w-4 h-4 text-[#E0B450]" />
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" strokeWidth={2} />
                       Unfinished Import Job Detected
                     </h4>
-                    <p className="text-xs text-[#E0D8E6]">
+                    <p className="text-xs text-slate-700 dark:text-slate-200">
                       Paused at row {activeJob.next_row.toLocaleString()} of {activeJob.total_rows.toLocaleString()} (Round {activeJob.rounds_done + 1} of {activeJob.total_rounds}).
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <button
+                    <Button
                       type="button"
+                      variant="default"
+                      size="sm"
                       onClick={handleResumeJob}
-                      className="px-3.5 py-1.5 bg-[#BC881B] hover:bg-[#D4A02A] text-[#1A1A1A] font-bold text-xs rounded-lg shadow cursor-pointer transition-colors"
                     >
                       Resume from row {activeJob.next_row + 1}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
+                      variant="destructive-outline"
+                      size="sm"
                       onClick={handleDiscardJob}
-                      className="px-3 py-1.5 bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 text-xs rounded-lg cursor-pointer transition-colors"
                     >
                       Discard
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
 
               {/* Drop Zone */}
               <div 
-                className="border-2 border-dashed border-white/15 hover:border-[#BC881B]/50 rounded-[14px] p-8 sm:p-12 text-center bg-[#141214] hover:bg-[#141214]/80 transition-all cursor-pointer group flex flex-col items-center justify-center space-y-3"
+                className="border-2 border-dashed border-slate-300/90 hover:border-violet-600/60 dark:border-white/15 dark:hover:border-amber-400/50 rounded-2xl p-8 sm:p-12 text-center bg-white/60 hover:bg-white/80 dark:bg-white/[0.04] dark:hover:bg-white/[0.07] transition-all cursor-pointer group flex flex-col items-center justify-center space-y-3"
                 onClick={() => fileInputRef.current?.click()}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
@@ -431,21 +515,21 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
                   if (file) handleFileSelected(file);
                 }}
               >
-                <div className="w-16 h-16 rounded-[14px] bg-[#541A72]/20 border border-[#A66BC9]/30 flex items-center justify-center text-[#C084FC] group-hover:scale-105 transition-transform shadow-md">
-                  <UploadCloud className="w-8 h-8 stroke-[1.8]" />
+                <div className="w-16 h-16 rounded-2xl bg-violet-600/12 border border-violet-600/20 text-violet-700 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center group-hover:scale-105 transition-transform shadow-sm">
+                  <UploadCloud className="w-8 h-8" strokeWidth={1.8} />
                 </div>
                 <div>
-                  <p className="text-sm font-bold text-white tracking-wide">
-                    Choose Excel / CSV Sheet (.xlsx, .xls, .csv) or drag &amp; drop
+                  <p className="text-sm font-bold text-slate-900 dark:text-white tracking-wide">
+                    Drop any Library File (.xlsx, .xlsm, .csv, .tsv, .json, .ndjson, .zip) or click to browse
                   </p>
-                  <p className="text-xs text-[#B3AABD] mt-1">
-                    Auto-detects title banner rows, fuzzy-matches columns, and assigns barcodes.
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                    Auto-detects format &amp; delimiter, fuzzy-maps university columns, streams in a Web Worker, and assigns barcodes.
                   </p>
                 </div>
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".xlsx,.xls,.csv"
+                  accept={ACCEPTED_UNIVERSAL_IMPORT_EXTENSIONS}
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
@@ -457,32 +541,32 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
 
               {/* Specification checklist cards */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                <div className="p-3.5 rounded-[10px] bg-white/[0.03] border border-white/[0.06] space-y-1">
-                  <p className="text-xs font-semibold text-white flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-[#BC881B]" />
+                <div className="p-3.5 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 space-y-1">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" strokeWidth={2} />
                     <span>Required Columns</span>
                   </p>
-                  <p className="text-xs text-[#B3AABD]">
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
                     Accession No and Title must be present on every row. Author is optional.
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-[10px] bg-white/[0.03] border border-white/[0.06] space-y-1">
-                  <p className="text-xs font-semibold text-white flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-[#C084FC]" />
+                <div className="p-3.5 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 space-y-1">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" strokeWidth={2} />
                     <span>Automatic Barcodes</span>
                   </p>
-                  <p className="text-xs text-[#B3AABD]">
-                    Every volume automatically receives a permanent barcode (e.g. ULM-00123).
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Every volume automatically receives a permanent barcode (e.g. {getSanitizedShortCode() || 'LIB'}-00123).
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-[10px] bg-white/[0.03] border border-white/[0.06] space-y-1">
-                  <p className="text-xs font-semibold text-white flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                <div className="p-3.5 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 space-y-1">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
                     <span>Full Urdu &amp; Script Support</span>
                   </p>
-                  <p className="text-xs text-[#B3AABD]">
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
                     Preserves Nastaliq typography, normalizes variants for search, and auto-detects language.
                   </p>
                 </div>
@@ -493,14 +577,14 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
           {/* STAGE: PARSING */}
           {stage === 'parsing' && (
             <div className="py-12 flex flex-col items-center justify-center space-y-4 text-center">
-              <Loader2 className="w-10 h-10 text-[#BC881B] animate-spin" />
+              <TwinOrbit size="lg" aria-hidden="true" />
               <div className="space-y-1">
-                <p className="text-sm font-bold text-white">{progressMsg}</p>
-                <p className="text-xs text-[#B3AABD]">Validating headers, cleaning text, and detecting duplicates...</p>
+                <p className="text-sm font-bold text-slate-900 dark:text-white">{progressMsg}</p>
+                <p className="text-xs text-slate-600 dark:text-slate-300">Validating headers, cleaning text, and detecting duplicates...</p>
               </div>
-              <div className="w-72 bg-white/10 h-2 rounded-full overflow-hidden">
+              <div className="w-72 bg-slate-200/80 dark:bg-white/10 h-2 rounded-full overflow-hidden">
                 <div 
-                  className="bg-gradient-to-r from-[#BC881B] to-[#C084FC] h-full transition-all duration-200"
+                  className="bg-violet-700 dark:bg-amber-400 h-full transition-all duration-200"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
@@ -512,41 +596,41 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
             <div className="space-y-5">
               {/* Summary KPIs */}
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-                <div className="p-3 rounded-[10px] bg-[#141214] border border-white/[0.08] text-center">
-                  <p className="text-[11px] font-semibold uppercase text-[#B3AABD]">Rows Read</p>
-                  <p className="text-lg font-bold text-white mt-0.5">{previewReport.totalRowsRead.toLocaleString()}</p>
+                <div className="p-3 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 text-center">
+                  <p className="text-[11px] font-semibold uppercase text-slate-600 dark:text-slate-300">Rows Read</p>
+                  <p className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">{previewReport.totalRowsRead.toLocaleString()}</p>
                 </div>
 
-                <div className="p-3 rounded-[10px] bg-emerald-500/10 border border-emerald-500/30 text-center">
-                  <p className="text-[11px] font-semibold uppercase text-emerald-300">Ready to Add</p>
-                  <p className="text-lg font-bold text-emerald-400 mt-0.5">{previewReport.readyToImportCount.toLocaleString()}</p>
+                <div className="p-3 rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-center">
+                  <p className="text-[11px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">Ready to Add</p>
+                  <p className="text-lg font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">{previewReport.readyToImportCount.toLocaleString()}</p>
                 </div>
 
-                <div className="p-3 rounded-[10px] bg-amber-500/10 border border-amber-500/30 text-center">
-                  <p className="text-[11px] font-semibold uppercase text-amber-300">File Duplicates</p>
-                  <p className="text-lg font-bold text-amber-400 mt-0.5">{previewReport.duplicatesInFileCount}</p>
+                <div className="p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-center">
+                  <p className="text-[11px] font-semibold uppercase text-amber-700 dark:text-amber-300">File Duplicates</p>
+                  <p className="text-lg font-bold text-amber-700 dark:text-amber-400 mt-0.5">{previewReport.duplicatesInFileCount}</p>
                 </div>
 
-                <div className="p-3 rounded-[10px] bg-purple-500/10 border border-purple-500/30 text-center">
-                  <p className="text-[11px] font-semibold uppercase text-purple-300">In Catalog</p>
-                  <p className="text-lg font-bold text-purple-400 mt-0.5">{previewReport.alreadyInLibraryCount}</p>
+                <div className="p-3 rounded-xl bg-violet-500/12 border border-violet-500/30 text-center">
+                  <p className="text-[11px] font-semibold uppercase text-violet-700 dark:text-violet-300">In Catalog</p>
+                  <p className="text-lg font-bold text-violet-700 dark:text-violet-400 mt-0.5">{previewReport.alreadyInLibraryCount}</p>
                 </div>
 
-                <div className="p-3 rounded-[10px] bg-rose-500/10 border border-rose-500/30 text-center">
-                  <p className="text-[11px] font-semibold uppercase text-rose-300">Errors (Skipped)</p>
-                  <p className="text-lg font-bold text-rose-400 mt-0.5">{previewReport.errorsCount}</p>
+                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/30 text-center">
+                  <p className="text-[11px] font-semibold uppercase text-rose-700 dark:text-rose-300">Errors (Skipped)</p>
+                  <p className="text-lg font-bold text-rose-700 dark:text-rose-400 mt-0.5">{previewReport.errorsCount}</p>
                 </div>
 
-                <div className="p-3 rounded-[10px] bg-sky-500/10 border border-sky-500/30 text-center">
-                  <p className="text-[11px] font-semibold uppercase text-sky-300">Warnings</p>
-                  <p className="text-lg font-bold text-sky-400 mt-0.5">{previewReport.warningsCount}</p>
+                <div className="p-3 rounded-xl bg-sky-500/12 border border-sky-500/30 text-center">
+                  <p className="text-[11px] font-semibold uppercase text-sky-700 dark:text-sky-300">Warnings</p>
+                  <p className="text-lg font-bold text-sky-700 dark:text-sky-400 mt-0.5">{previewReport.warningsCount}</p>
                 </div>
               </div>
 
               {/* Informational Alerts */}
               {previewReport.leadingZerosCount > 0 && (
-                <div className="p-3 rounded-[10px] bg-[#BC881B]/10 border border-[#BC881B]/30 text-xs text-[#E0B450] flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                <div className="p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={2} />
                   <span>
                     Notice: <strong>{previewReport.leadingZerosCount}</strong> accession numbers had leading zeros. They will appear and sort without leading zeros in the numerical accession ledger.
                   </span>
@@ -554,8 +638,8 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
               )}
 
               {previewReport.blankAuthorCount > 0 && (
-                <div className="p-3 rounded-[10px] bg-white/[0.04] border border-white/10 text-xs text-[#B3AABD] flex items-center gap-2">
-                  <FileText className="w-4 h-4 shrink-0 text-[#C084FC]" />
+                <div className="p-3 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 text-xs text-slate-700 dark:text-slate-300 flex items-center gap-2">
+                  <FileText className="w-4 h-4 shrink-0 text-violet-600 dark:text-violet-400" strokeWidth={2} />
                   <span>
                     Info: <strong>{previewReport.blankAuthorCount}</strong> rows have no author and will be registered as <em>Anonymous / Organization</em>.
                   </span>
@@ -563,8 +647,8 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
               )}
 
               {previewReport.unknownHeaders.length > 0 && (
-                <div className="p-3 rounded-[10px] bg-white/[0.04] border border-white/10 text-xs text-[#B3AABD] flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
+                <div className="p-3 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 text-xs text-slate-700 dark:text-slate-300 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={2} />
                   <span>
                     Ignored unrecognized columns: {previewReport.unknownHeaders.map(h => `"${h}"`).join(', ')}.
                   </span>
@@ -572,13 +656,13 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
               )}
 
               {/* Staged Execution & Auto-Arrange Settings */}
-              <div className="p-4 rounded-[12px] bg-[#141214] border border-white/[0.08] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div className="p-4 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                 <div className="space-y-1">
-                  <span className="text-xs font-bold text-white flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                  <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
                     Staged Import Pipeline (1,000 Volumes per Round)
                   </span>
-                  <p className="text-[11px] text-[#B3AABD]">
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
                     {previewReport.readyToImportCount <= 1000
                       ? `Single atomic batch of ${previewReport.readyToImportCount.toLocaleString()} volumes.`
                       : `Will execute in ${Math.ceil(previewReport.readyToImportCount / 1000)} atomic rounds. Can be paused, resumed, or rolled back.`}
@@ -589,35 +673,35 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
               {/* Filter Tabs & Problem Report Table */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-1.5 p-1 rounded-[10px] bg-[#141214] border border-white/10">
+                  <div className="flex items-center gap-1.5 p-1 rounded-xl bg-white/65 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10">
                     <button
                       onClick={() => setSelectedFilter('ALL')}
-                      className={`px-3 py-1 rounded-[8px] text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
-                        selectedFilter === 'ALL' ? 'bg-[#BC881B] text-white' : 'text-[#B3AABD] hover:text-white'
+                      className={`px-3 py-1 rounded-lg text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
+                        selectedFilter === 'ALL' ? 'bg-violet-700 dark:bg-amber-400 text-white dark:text-slate-950' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
                       All Issues ({previewReport.problems.length})
                     </button>
                     <button
                       onClick={() => setSelectedFilter('ERRORS')}
-                      className={`px-3 py-1 rounded-[8px] text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
-                        selectedFilter === 'ERRORS' ? 'bg-rose-600 text-white' : 'text-[#B3AABD] hover:text-white'
+                      className={`px-3 py-1 rounded-lg text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
+                        selectedFilter === 'ERRORS' ? 'bg-rose-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
                       Errors ({previewReport.errorsCount})
                     </button>
                     <button
                       onClick={() => setSelectedFilter('DUPLICATES')}
-                      className={`px-3 py-1 rounded-[8px] text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
-                        selectedFilter === 'DUPLICATES' ? 'bg-amber-600 text-white' : 'text-[#B3AABD] hover:text-white'
+                      className={`px-3 py-1 rounded-lg text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
+                        selectedFilter === 'DUPLICATES' ? 'bg-amber-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
                       Duplicates ({previewReport.duplicatesInFileCount + previewReport.alreadyInLibraryCount})
                     </button>
                     <button
                       onClick={() => setSelectedFilter('WARNINGS')}
-                      className={`px-3 py-1 rounded-[8px] text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
-                        selectedFilter === 'WARNINGS' ? 'bg-sky-600 text-white' : 'text-[#B3AABD] hover:text-white'
+                      className={`px-3 py-1 rounded-lg text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
+                        selectedFilter === 'WARNINGS' ? 'bg-sky-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
                       Warnings ({previewReport.warningsCount})
@@ -625,25 +709,27 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
                   </div>
 
                   {previewReport.problems.length > 0 && (
-                    <button
+                    <Button
+                      type="button"
+                      variant="light-white"
+                      size="sm"
                       onClick={handleDownloadProblemReport}
-                      className="px-3.5 h-8 rounded-[8px] bg-white/[0.04] hover:bg-white/[0.08] text-[#E0D8E6] border border-white/10 text-xs font-semibold uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer"
                     >
-                      <Download className="w-3.5 h-3.5 text-[#BC881B]" />
+                      <Download className="w-3.5 h-3.5" strokeWidth={2} />
                       <span>Download Problem Report CSV</span>
-                    </button>
+                    </Button>
                   )}
                 </div>
 
                 {/* Table */}
-                <div className="border border-white/10 rounded-[10px] overflow-hidden bg-[#141214] max-h-56 overflow-y-auto">
+                <div className="border border-slate-200/80 dark:border-white/10 rounded-xl overflow-hidden bg-white/70 dark:bg-black/25 max-h-56 overflow-y-auto">
                   {filteredProblems.length === 0 ? (
-                    <div className="p-6 text-center text-xs text-[#B3AABD]">
+                    <div className="p-6 text-center text-xs text-slate-600 dark:text-slate-300">
                       No issues found in this category. All rows in this view are clean.
                     </div>
                   ) : (
                     <table className="w-full text-left text-xs">
-                      <thead className="bg-[#1A1A1A] border-b border-white/10 text-[11px] font-semibold uppercase tracking-wider text-[#D6CFE0] sticky top-0">
+                      <thead className="bg-slate-100/90 dark:bg-white/[0.06] border-b border-slate-200/80 dark:border-white/10 text-[11px] font-semibold uppercase tracking-wider text-slate-700 dark:text-slate-200 sticky top-0">
                         <tr>
                           <th className="px-3.5 py-2.5 w-24">Excel Row</th>
                           <th className="px-3.5 py-2.5 w-32">Accession #</th>
@@ -651,23 +737,23 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
                           <th className="px-3.5 py-2.5">Problem Details</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-white/5">
+                      <tbody className="divide-y divide-slate-200/60 dark:divide-white/5">
                         {filteredProblems.map((prob, idx) => (
-                          <tr key={idx} className="hover:bg-white/[0.02]">
-                            <td className="px-3.5 py-2 font-mono text-[#B3AABD]">Row {prob.excelRowNumber}</td>
-                            <td className="px-3.5 py-2 font-mono text-white">{prob.accessionNo}</td>
+                          <tr key={idx} className="hover:bg-slate-100/60 dark:hover:bg-white/[0.03]">
+                            <td className="px-3.5 py-2 font-mono text-slate-600 dark:text-slate-300">Row {prob.excelRowNumber}</td>
+                            <td className="px-3.5 py-2 font-mono text-slate-900 dark:text-white">{prob.accessionNo}</td>
                             <td className="px-3.5 py-2">
                               <span className={`px-2 py-0.5 rounded-[6px] text-[10px] font-mono font-bold ${
                                 prob.type === 'ERROR'
-                                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/35'
                                   : prob.type === 'DUPLICATE'
-                                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                                  : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35'
+                                  : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/35'
                               }`}>
                                 {prob.type}
                               </span>
                             </td>
-                            <td className="px-3.5 py-2 text-[#E0D8E6]">{prob.message}</td>
+                            <td className="px-3.5 py-2 text-slate-800 dark:text-slate-200">{prob.message}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -681,10 +767,10 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
           {/* STAGE: IMPORTING */}
           {stage === 'importing' && (
             <div className="py-12 flex flex-col items-center justify-center space-y-4 text-center">
-              <Loader2 className="w-10 h-10 text-[#BC881B] animate-spin" />
+              <TwinOrbit size="lg" aria-hidden="true" />
               <div className="space-y-1 max-w-md">
-                <p className="text-sm font-bold text-white">{progressMsg}</p>
-                <div className="flex items-center justify-center gap-3 text-xs text-[#B3AABD] pt-1 font-mono">
+                <p className="text-sm font-bold text-slate-900 dark:text-white">{progressMsg}</p>
+                <div className="flex items-center justify-center gap-3 text-xs text-slate-600 dark:text-slate-300 pt-1 font-mono">
                   <span>Round {stagedProgress?.roundNo || 1} of {stagedProgress?.totalRounds || 1}</span>
                   <span>•</span>
                   <span>{progressPct}% Completed</span>
@@ -696,24 +782,25 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
                   )}
                 </div>
                 {stagedProgress?.placedSummaryText && (
-                  <p className="text-xs text-amber-300 font-mono mt-1">{stagedProgress.placedSummaryText}</p>
+                  <p className="text-xs text-amber-700 dark:text-amber-300 font-mono mt-1">{stagedProgress.placedSummaryText}</p>
                 )}
               </div>
-              <div className="w-80 bg-white/10 h-2.5 rounded-full overflow-hidden">
+              <div className="w-80 bg-slate-200/80 dark:bg-white/10 h-2.5 rounded-full overflow-hidden">
                 <div 
-                  className="bg-gradient-to-r from-[#BC881B] to-emerald-400 h-full transition-all duration-150"
+                  className="bg-emerald-500 h-full transition-all duration-150"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
               <div className="flex items-center gap-3 mt-4">
-                <button
+                <Button
                   type="button"
+                  variant="destructive-outline"
+                  size="sm"
                   onClick={handleCancelImport}
-                  className="px-4 py-2 rounded-[8px] bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 text-xs font-semibold uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer"
                 >
-                  <Ban className="w-3.5 h-3.5" />
+                  <Ban className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Stop After Current Round</span>
-                </button>
+                </Button>
               </div>
             </div>
           )}
@@ -721,24 +808,24 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
           {/* STAGE: COMPLETE (Import Summary Modal) */}
           {stage === 'complete' && lastBatchResult && (
             <div className="py-6 flex flex-col items-center justify-center space-y-5 text-center">
-              <div className="w-14 h-14 rounded-full bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
-                <Check className="w-8 h-8 stroke-[2.5]" />
+              <div className="w-14 h-14 rounded-full bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-600 dark:text-emerald-400">
+                <Check className="w-8 h-8" strokeWidth={2.5} />
               </div>
 
               <div className="space-y-1 max-w-lg">
-                <h3 className="text-lg font-bold text-white">Import Summary Report</h3>
-                <p className="text-xs text-[#B3AABD]">
-                  File: <strong className="text-white">{smartResult?.fileName || 'Spreadsheet'}</strong> (Sheet: {smartResult?.sheetName || 'Default'})
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white">Import Summary Report</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  File: <strong className="text-slate-900 dark:text-white">{smartResult?.fileName || 'Spreadsheet'}</strong> (Sheet: {smartResult?.sheetName || 'Default'})
                 </p>
               </div>
 
               {/* Status Badges */}
               <div className="w-full max-w-lg grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
-                <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/40 flex items-center gap-3">
-                  <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0" />
+                <div className="p-4 rounded-xl bg-emerald-500/12 border border-emerald-500/35 flex items-center gap-3">
+                  <CheckCircle2 className="w-6 h-6 text-emerald-600 dark:text-emerald-400 shrink-0" strokeWidth={2} />
                   <div>
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300 block">Accepted &amp; Cataloged</span>
-                    <span className="text-lg font-bold text-white tabular-nums">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Accepted &amp; Cataloged</span>
+                    <span className="text-lg font-bold text-slate-900 dark:text-white tabular-nums">
                       {smartResult ? smartResult.acceptedCount.toLocaleString() : lastBatchResult.count.toLocaleString()} Valid Books
                     </span>
                   </div>
@@ -746,15 +833,15 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
 
                 <div className={`p-4 rounded-xl border flex items-center gap-3 ${
                   smartResult && smartResult.rejectedCount > 0
-                    ? 'bg-amber-950/40 border-amber-500/40'
-                    : 'bg-white/[0.04] border-white/10'
+                    ? 'bg-amber-500/12 border-amber-500/35'
+                    : 'bg-white/65 dark:bg-white/[0.04] border-slate-200/80 dark:border-white/10'
                 }`}>
                   <AlertTriangle className={`w-6 h-6 shrink-0 ${
-                    smartResult && smartResult.rejectedCount > 0 ? 'text-amber-400' : 'text-slate-400'
-                  }`} />
+                    smartResult && smartResult.rejectedCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'
+                  }`} strokeWidth={2} />
                   <div>
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#B3AABD] block">Rejected Incomplete</span>
-                    <span className="text-lg font-bold text-white tabular-nums">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 block">Rejected Incomplete</span>
+                    <span className="text-lg font-bold text-slate-900 dark:text-white tabular-nums">
                       {smartResult ? smartResult.rejectedCount.toLocaleString() : '0'} Rows
                     </span>
                   </div>
@@ -765,38 +852,44 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
               {smartResult && smartResult.rejectedRows.length > 0 && (
                 <div className="w-full max-w-lg text-left space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-amber-300">
+                    <span className="text-xs font-semibold text-amber-800 dark:text-amber-300">
                       Rejected Incomplete Rows ({smartResult.rejectedRows.length}):
                     </span>
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="xs"
                       onClick={() => setShowRejectedDetails(!showRejectedDetails)}
-                      className="text-xs text-[#BC881B] hover:underline cursor-pointer"
                     >
-                      {showRejectedDetails ? 'Hide Details ▲' : 'View Details ▼'}
-                    </button>
+                      <span>{showRejectedDetails ? 'Hide Details' : 'View Details'}</span>
+                      {showRejectedDetails ? (
+                        <ChevronUp className="w-3.5 h-3.5" strokeWidth={2} />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" strokeWidth={2} />
+                      )}
+                    </Button>
                   </div>
 
                   {showRejectedDetails && (
-                    <div className="max-h-56 overflow-y-auto rounded-xl border border-white/10 bg-[#120F16] text-xs">
+                    <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/75 dark:bg-black/30 text-xs">
                       <table className="w-full text-left border-collapse">
-                        <thead className="bg-white/[0.06] text-[#B3AABD] text-[11px] uppercase tracking-wider sticky top-0">
+                        <thead className="bg-slate-100/90 dark:bg-white/[0.06] text-slate-700 dark:text-slate-300 text-[11px] uppercase tracking-wider sticky top-0">
                           <tr>
-                            <th className="p-2 border-b border-white/10">Row #</th>
-                            <th className="p-2 border-b border-white/10">Accession No</th>
-                            <th className="p-2 border-b border-white/10">Title</th>
-                            <th className="p-2 border-b border-white/10">Author</th>
-                            <th className="p-2 border-b border-white/10">Reason</th>
+                            <th className="p-2 border-b border-slate-200/80 dark:border-white/10">Row #</th>
+                            <th className="p-2 border-b border-slate-200/80 dark:border-white/10">Accession No</th>
+                            <th className="p-2 border-b border-slate-200/80 dark:border-white/10">Title</th>
+                            <th className="p-2 border-b border-slate-200/80 dark:border-white/10">Author</th>
+                            <th className="p-2 border-b border-slate-200/80 dark:border-white/10">Reason</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-white/[0.06] text-slate-200">
+                        <tbody className="divide-y divide-slate-200/60 dark:divide-white/[0.06] text-slate-800 dark:text-slate-200">
                           {smartResult.rejectedRows.map((rej, idx) => (
-                            <tr key={idx} className="hover:bg-white/[0.02]">
-                              <td className="p-2 font-mono text-amber-400">{rej.rowNumber}</td>
-                              <td className="p-2 font-mono text-[11px] text-[#BC881B]">{rej.accessionNo || '(None)'}</td>
+                            <tr key={idx} className="hover:bg-slate-100/60 dark:hover:bg-white/[0.03]">
+                              <td className="p-2 font-mono text-amber-700 dark:text-amber-400">{rej.rowNumber}</td>
+                              <td className="p-2 font-mono text-[11px] text-violet-700 dark:text-amber-300">{rej.accessionNo || '(None)'}</td>
                               <td className="p-2 truncate max-w-[120px]" title={rej.title}>{rej.title}</td>
                               <td className="p-2 truncate max-w-[100px]" title={rej.author}>{rej.author}</td>
-                              <td className="p-2 text-rose-300">{rej.reason}</td>
+                              <td className="p-2 text-rose-700 dark:text-rose-300">{rej.reason}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -807,44 +900,51 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
               )}
 
               {/* Primary Actions */}
-              <div className="flex flex-wrap items-center justify-center gap-3 pt-3">
-                <button
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-3">
+                <Button
                   type="button"
+                  variant="default"
+                  size="default"
                   onClick={onClose}
-                  className="px-5 py-2.5 rounded-[10px] bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] text-[#141214] font-bold text-xs uppercase tracking-wider shadow-md cursor-pointer transition-all hover:scale-105"
                 >
-                  Close &amp; View Catalog
-                </button>
+                  <Check className="w-4 h-4" strokeWidth={2} />
+                  <span>Close &amp; View Catalog</span>
+                </Button>
 
                 {onOpenLabelBatchPrint && (
-                  <button
+                  <Button
                     type="button"
+                    variant="secondary"
+                    size="default"
                     onClick={() => {
                       onClose();
                       onOpenLabelBatchPrint(lastBatchResult.bookIds);
                     }}
-                    className="px-4 py-2.5 rounded-[10px] bg-[#541A72] hover:bg-[#6D2394] text-white text-xs font-semibold uppercase tracking-wider border border-[#A66BC9]/40 flex items-center gap-2 cursor-pointer transition-colors"
                   >
-                    <Printer className="w-4 h-4 text-[#E0B450]" />
+                    <Printer className="w-4 h-4" strokeWidth={2} />
                     <span>Print Barcode Labels</span>
-                  </button>
+                  </Button>
                 )}
 
-                <button
+                <Button
                   type="button"
+                  variant="light-white"
+                  size="default"
                   onClick={handleReset}
-                  className="px-4 py-2.5 rounded-[10px] bg-white/[0.06] hover:bg-white/[0.12] text-[#D8D2DE] hover:text-white text-xs font-semibold uppercase tracking-wider border border-white/10 transition-colors cursor-pointer"
                 >
-                  Import Another Sheet
-                </button>
+                  <RefreshCw className="w-4 h-4" strokeWidth={2} />
+                  <span>Import Another Sheet</span>
+                </Button>
                 {handleUndoImport && (
-                  <button
+                  <Button
                     type="button"
+                    variant="destructive-outline"
+                    size="default"
                     onClick={handleUndoImport}
-                    className="px-4 py-2.5 rounded-[10px] bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer"
                   >
-                    Undo This Import
-                  </button>
+                    <RotateCcw className="w-4 h-4" strokeWidth={2} />
+                    <span>Undo This Import</span>
+                  </Button>
                 )}
               </div>
             </div>
@@ -853,37 +953,45 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({
 
         {/* Modal Footer */}
         {stage === 'preview' && previewReport && (
-          <div className="px-6 py-4 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0 bg-[#1A1A1A]/80">
-            <button
+          <div className="px-6 py-4 border-t border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <Button
+              type="button"
+              variant="light-white"
+              size="default"
               onClick={handleReset}
-              className="px-4 py-2 rounded-[8px] bg-white/[0.04] hover:bg-white/[0.08] text-[#B3AABD] hover:text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer"
             >
               Choose Different File
-            </button>
+            </Button>
 
-            <div className="flex items-center gap-3">
-              <button
+            <div className="flex items-center gap-2.5">
+              <Button
+                type="button"
+                variant="light-white"
+                size="default"
                 onClick={onClose}
-                className="px-4 py-2 rounded-[8px] bg-white/[0.08] hover:bg-white/[0.12] text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer"
               >
                 Cancel
-              </button>
-              <button
+              </Button>
+              <Button
+                type="button"
+                variant="default"
+                size="default"
                 onClick={handleExecuteImport}
                 disabled={previewReport.readyToImportCount === 0}
-                className={`px-5 py-2.5 rounded-[10px] text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
-                  previewReport.readyToImportCount > 0
-                    ? 'bg-gradient-to-b from-[#BC881B] to-[#9E7216] hover:from-[#CD9520] hover:to-[#B07F19] text-white shadow-md hover:-translate-y-0.5 active:scale-[0.98]'
-                    : 'bg-white/10 text-white/40 cursor-not-allowed'
-                }`}
               >
-                <CheckCircle2 className="w-4 h-4 stroke-[2.5]" />
+                <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
                 <span>Import {previewReport.readyToImportCount.toLocaleString()} Books</span>
-              </button>
+              </Button>
             </div>
           </div>
         )}
       </div>
+
+      {/* Flagship 65% Frosted Crystal Streaming Import & ETA Overlay */}
+      <UniversalImportLoadingOverlay
+        state={overlayState}
+        onCancel={handleCancelUniversalImport}
+      />
     </div>
   );
 

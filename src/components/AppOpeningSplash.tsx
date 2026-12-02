@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
+import { ArrowRight, Check } from 'lucide-react';
 import { playClickSound } from '../services/audio';
-import { ULM_OFFICIAL_CREST_SRC } from '../constants/ulmOfficialAssets';
-import { ULM_OFFICIAL_CREST_DATA_URI, handleCrestFallback } from '../constants/ulmOfficialCrest';
-import { useInstitutionalIdentity } from '../utils/themeTransition';
+import { handleCrestFallback } from '../constants/ulmOfficialCrest';
+import { getActiveUniversityLogo, useInstitutionalIdentity } from '../utils/themeTransition';
 
 export interface AppOpeningSplashProps {
   onComplete: () => void;
@@ -138,7 +138,7 @@ export const AppOpeningSplash: React.FC<AppOpeningSplashProps> = ({
     return () => clearInterval(interval);
   }, []);
 
-  const officialCrestUrl = ULM_OFFICIAL_CREST_SRC || ULM_OFFICIAL_CREST_DATA_URI;
+  const activeLogoUrl = getActiveUniversityLogo(identity);
   const primaryCampus =
     (identity.campusAddress || '').split(',')[0]?.trim() || 'Main Campus';
 
@@ -146,7 +146,7 @@ export const AppOpeningSplash: React.FC<AppOpeningSplashProps> = ({
     <div
       id="ulm-boot-splash"
       onClick={handleFinish}
-      className={`ulm-preserve-glass fixed inset-0 z-[99999] flex items-center justify-center p-4 select-none transition-opacity duration-300 bg-slate-900/15 dark:bg-[#090514]/70 backdrop-blur-md dark:backdrop-blur-xl backdrop-saturate-[165%] dark:backdrop-saturate-[180%] ${
+      className={`ulm-preserve-glass fixed inset-0 z-[99990] flex items-center justify-center p-4 select-none transition-opacity duration-300 bg-slate-900/15 dark:bg-[#090514]/70 backdrop-blur-md dark:backdrop-blur-xl backdrop-saturate-[165%] dark:backdrop-saturate-[180%] ${
         isExiting ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
     >
@@ -160,7 +160,8 @@ export const AppOpeningSplash: React.FC<AppOpeningSplashProps> = ({
           }}
           className="ulm-preserve-glass bg-white/80 hover:bg-white text-slate-900 border border-slate-300/85 dark:bg-white/10 dark:hover:bg-white/20 dark:text-white dark:border-white/20 backdrop-blur-xl px-3.5 py-1.5 rounded-xl text-xs font-semibold shadow-sm transition cursor-pointer inline-flex items-center gap-1.5"
         >
-          <span>Skip [Enter] →</span>
+          <span>Skip [Enter]</span>
+          <ArrowRight className="w-3.5 h-3.5" strokeWidth={2} />
         </button>
       </div>
 
@@ -170,23 +171,23 @@ export const AppOpeningSplash: React.FC<AppOpeningSplashProps> = ({
         onClick={handleFinish}
         className="ulm-preserve-glass w-full max-w-[370px] rounded-[26px] px-6 py-7 text-center relative overflow-hidden cursor-pointer bg-gradient-to-br from-white/94 via-white/88 to-white/80 dark:from-[#23173D]/90 dark:via-[#19102E]/90 dark:to-[#120A22]/92 backdrop-blur-2xl backdrop-saturate-[185%] border border-white/90 dark:border-white/[0.16] shadow-[inset_1.5px_1.5px_3px_rgba(255,255,255,0.95),0_24px_70px_rgba(15,23,42,0.16)] dark:shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.22),0_28px_80px_rgba(0,0,0,0.78)]"
       >
-        {/* 1. Larger Centered Live Crest Pedestal (w-20 h-20) */}
+        {/* 1. Larger Centered Live University Logo Pedestal (w-20 h-20) */}
         <div
           id="ulm-boot-logo"
           className="mx-auto w-20 h-20 rounded-2xl p-2 bg-gradient-to-br from-amber-500/15 via-purple-500/10 to-transparent border border-amber-400/35 shadow-[0_0_28px_rgba(245,158,11,0.16)] flex items-center justify-center"
         >
           <img
-            src={identity.customCrestUrl || officialCrestUrl}
+            src={activeLogoUrl}
             alt={identity.universityName}
             onError={handleCrestFallback}
             className="w-full h-full object-contain drop-shadow-sm"
           />
         </div>
 
-        {/* 2. Pill-Shaped Department Badge (rounded-full, Zero Emojis) */}
-        <div className="mt-4 inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-amber-500/[0.08] border border-amber-400/45">
-          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
-          <span className="font-['Plus_Jakarta_Sans'] text-[10px] font-bold uppercase tracking-[0.12em] text-amber-700 dark:text-amber-300">
+        {/* 2. Single-Line Department & Workstation Node Badge */}
+        <div className="mt-4 inline-flex items-center gap-1.5 whitespace-nowrap max-w-full px-3 py-1 rounded-lg bg-amber-500/[0.08] border border-amber-400/45">
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)] shrink-0" />
+          <span className="ulm-kpi-label font-mono text-[10.5px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300 whitespace-nowrap truncate">
             {identity.libraryDepartmentName} · {identity.workstationNodeId || 'LMS-WIN-01'}
           </span>
         </div>
@@ -254,8 +255,9 @@ export const AppOpeningSplash: React.FC<AppOpeningSplashProps> = ({
           <span className="text-emerald-600 dark:text-emerald-400 truncate">
             &gt; [OK] {currentMountStepText}
           </span>
-          <span className="text-emerald-600 dark:text-emerald-400 font-bold shrink-0">
-            ✓ MOUNTED
+          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-bold shrink-0">
+            <Check className="w-3 h-3" strokeWidth={2.5} />
+            <span>MOUNTED</span>
           </span>
         </div>
 

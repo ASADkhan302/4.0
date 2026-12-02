@@ -18,13 +18,19 @@
  *    - Applies `contentVisibility: 'auto'` and GPU layer promotion to keep scrolling smooth.
  */
 
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { startHeavyTask, updateHeavyTaskProgress, finishHeavyTask } from '../utils/heavyTaskRunner';
 import { idbGet, idbClearAll } from './indexedDbStorage';
+import { sanitizeSpreadsheetCell } from '../utils/csvWriter';
+import { getSanitizedShortCode } from '../utils/themeTransition';
+import {
+  UnlimitedStorageDriver,
+  MAX_IN_MEMORY_RECORDS_THRESHOLD,
+} from './unlimitedStorageDriver';
 
 export type BookStatus = 'AVAILABLE' | 'ISSUED' | 'RESERVED' | 'LOST' | 'DAMAGED';
 
-export const DEFAULT_CATALOG_PAGE_SIZE = 50;
+export const DEFAULT_CATALOG_PAGE_SIZE = 36;
 export const DEFAULT_IMPORT_BATCH_SIZE = 250;
 const MAX_RAM_CACHED_PAGES = 20;
 
@@ -375,33 +381,62 @@ export function addImportedSheetLog(entry: Omit<ImportedSheetLogEntry, 'id'>): v
  * Queries database to compute current true max numeric serial number (Issue #3)
  */
 export async function getCurrentMaxSeriesNumber(): Promise<number> {
-  let maxSeries = 0;
-  if (typeof window !== 'undefined' && window.ulmLibraryApi) {
+  if (typeof window !== 'undefined') {
     try {
-      const res = await window.ulmLibraryApi.queryBooks({ page: 1, pageSize: 1_000_000, exportAll: true });
-      for (const b of res.items) {
-        if ((b as any).is_active === false || (b as any).is_active === 0) continue;
-        const s = Number((b as any).serial_no) || parseInt(String(b.accession_number || b.accessionNumber || '').replace(/\D/g, ''), 10) || 0;
-        if (Number.isFinite(s) && s > maxSeries) maxSeries = s;
+      if (localStorage.getItem('ulm_database_cleared') === 'true') {
+        return 0;
       }
     } catch (_) {}
   }
+
+  let storedHighestSerial = 0;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const cached = parseInt(localStorage.getItem('ulm_highest_serial_number_v1') || '0', 10);
+      if (Number.isFinite(cached) && cached > 0) {
+        storedHighestSerial = cached;
+      }
+    } catch (_) {}
+  }
+
+  const [unlimitedStats, cursorMaxSerial] = await Promise.all([
+    UnlimitedStorageDriver.getStats().catch(() => null),
+    UnlimitedStorageDriver.getMaxSerialNumber().catch(() => 0),
+  ]);
+
+  let maxSeries = Math.max(
+    storedHighestSerial,
+    unlimitedStats?.totalBooks || 0,
+    cursorMaxSerial || 0
+  );
+
+  // Small legacy localStorage fallback only when IndexedDB stores are empty
   if (maxSeries === 0 && typeof window !== 'undefined' && window.localStorage) {
     try {
-      const raw = localStorage.getItem('ulm_lms_books_v1') || localStorage.getItem('ulm_library_books_master_v1');
-      if (raw) {
+      const raw =
+        localStorage.getItem('ulm_lms_books_v1') ||
+        localStorage.getItem('ulm_library_books_master_v1');
+      if (raw && raw.length < 2_000_000) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           for (const b of parsed) {
             if (!b || b.is_active === false || b.is_active === 0) continue;
-            const s = parseInt(String(b.accession_no || b.accession_number || '').replace(/\D/g, ''), 10) || 0;
+            const s =
+              parseInt(String(b.accession_no || b.accession_number || '').replace(/\D/g, ''), 10) ||
+              0;
             if (s > maxSeries) maxSeries = s;
           }
         }
       }
+    } catch (_) {}
+  }
+
+  if (maxSeries > 0 && typeof window !== 'undefined' && window.localStorage) {
+    try {
       localStorage.setItem('ulm_highest_serial_number_v1', String(maxSeries));
     } catch (_) {}
   }
+
   return maxSeries;
 }
 
@@ -554,6 +589,24 @@ export async function getNextSequentialSeriesNumber(): Promise<{
 export async function repairAllBookSeriesAndBarcodes(): Promise<{ repairedCount: number; totalCount: number }> {
   if (typeof window === 'undefined' || !window.ulmLibraryApi) return { repairedCount: 0, totalCount: 0 };
   try {
+    if (window.localStorage?.getItem('ulm_barcode_repair_done_v1') === 'true') {
+      return { repairedCount: 0, totalCount: 0 };
+    }
+    const stats = await UnlimitedStorageDriver.getStats().catch(() => null);
+    if (stats && stats.totalBooks > MAX_IN_MEMORY_RECORDS_THRESHOLD) {
+      try {
+        window.localStorage?.setItem('ulm_barcode_repair_done_v1', 'true');
+      } catch {}
+      return { repairedCount: 0, totalCount: stats.totalBooks };
+    }
+    const legacyCount = await getTrueDatabaseBookCount().catch(() => 0);
+    if (legacyCount > MAX_IN_MEMORY_RECORDS_THRESHOLD) {
+      try {
+        window.localStorage?.setItem('ulm_barcode_repair_done_v1', 'true');
+      } catch {}
+      return { repairedCount: 0, totalCount: legacyCount };
+    }
+
     const db = await getIndexedDb();
     const booksRes = await window.ulmLibraryApi.queryBooks({ page: 1, pageSize: 1_000_000, exportAll: true });
     const allBooks = booksRes.items;
@@ -612,6 +665,10 @@ export async function repairAllBookSeriesAndBarcodes(): Promise<{ repairedCount:
       void syncMasterExcelRegister();
     }
 
+    try {
+      window.localStorage?.setItem('ulm_barcode_repair_done_v1', 'true');
+    } catch {}
+
     return { repairedCount, totalCount: sorted.length };
   } catch (err) {
     console.warn('[repairAllBookSeriesAndBarcodes] Error:', err);
@@ -627,7 +684,7 @@ export const MASTER_EXCEL_FILENAME = 'ULM_Master_Books_Register.xlsx';
  * sorted in strict unbroken series order (1, 2, 3, 4 ... Infinite).
  * Standard .xlsx supports 1,048,576 rows per sheet natively.
  */
-export function generateMasterExcelWorkbook(books: UlmBookRecord[]): XLSX.WorkBook {
+export function generateMasterExcelWorkbook(books: UlmBookRecord[]): ExcelJS.Workbook {
   const sorted = [...books].sort((a, b) => {
     const numA = Number((a as any).serial_no) || parseSerialNumber(a.accession_number || a.accessionNumber);
     const numB = Number((b as any).serial_no) || parseSerialNumber(b.accession_number || b.accessionNumber);
@@ -635,54 +692,56 @@ export function generateMasterExcelWorkbook(books: UlmBookRecord[]): XLSX.WorkBo
     return String(a.accession_number || '').localeCompare(String(b.accession_number || ''), undefined, { numeric: true });
   });
 
-  const wb = XLSX.utils.book_new();
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Digital Library Management System';
+  wb.created = new Date();
 
-  if (sorted.length === 0) {
-    const emptyHeaders = [
-      'Series_No', 'Accession_No', 'Barcode', 'Date_And_System_Time_Added', 'Entry_Source_Sheet',
-      'Title', 'Subtitle', 'Author', 'Co_Authors', 'Publisher', 'Place', 'Publication_Year',
-      'Edition', 'Pages', 'Binding', 'Price_Rs', 'Price_Ps', 'Source_Remarks',
-      'Call_Number', 'Category', 'Language', 'Shelf_Label', 'Status', 'Remarks'
-    ];
-    const ws = XLSX.utils.aoa_to_sheet([emptyHeaders]);
-    XLSX.utils.book_append_sheet(wb, ws, 'Master_Books_Register');
-    return wb;
+  const headers = [
+    'Series_No', 'Accession_No', 'Barcode', 'Date_And_System_Time_Added', 'Entry_Source_Sheet',
+    'Title', 'Subtitle', 'Author', 'Co_Authors', 'Publisher', 'Place', 'Publication_Year',
+    'Edition', 'Pages', 'Binding', 'Price_Rs', 'Price_Ps', 'Source_Remarks',
+    'Call_Number', 'Category', 'Language', 'Shelf_Label', 'Status', 'Remarks',
+  ];
+
+  const ws = wb.addWorksheet('Master_Books_Register');
+  ws.addRow(headers);
+  ws.getRow(1).font = { bold: true };
+
+  for (let idx = 0; idx < sorted.length; idx++) {
+    const b = sorted[idx];
+    ws.addRow([
+      Number((b as any).serial_no || idx + 1),
+      sanitizeSpreadsheetCell(String(b.accession_number || b.accessionNumber || idx + 1)),
+      sanitizeSpreadsheetCell(String(b.barcode || generateUniqueBookBarcode(idx + 1))),
+      sanitizeSpreadsheetCell(String(b.date_of_entry || b.dateOfEntry || (b as any).system_timestamp || '')),
+      sanitizeSpreadsheetCell(String((b as any).entry_source || 'Master Catalog')),
+      sanitizeSpreadsheetCell(String(b.title || '')),
+      sanitizeSpreadsheetCell(String(b.subtitle || '')),
+      sanitizeSpreadsheetCell(String(b.author || '')),
+      sanitizeSpreadsheetCell(String(b.co_authors || b.coAuthors || '')),
+      sanitizeSpreadsheetCell(String(b.publisher || '')),
+      sanitizeSpreadsheetCell(String(b.place || '')),
+      sanitizeSpreadsheetCell(String(b.publication_year || b.publicationYear || '')),
+      sanitizeSpreadsheetCell(String(b.edition || '')),
+      sanitizeSpreadsheetCell(String(b.pages || '')),
+      sanitizeSpreadsheetCell(String(b.binding || '')),
+      Number(b.price_rs || b.priceRs || b.price || 0),
+      Number(b.price_ps || b.pricePs || 0),
+      sanitizeSpreadsheetCell(String(b.source_remarks || b.sourceRemarks || '')),
+      sanitizeSpreadsheetCell(String(b.call_number || b.callNumber || '')),
+      sanitizeSpreadsheetCell(String(b.category || '')),
+      sanitizeSpreadsheetCell(String(b.language || '')),
+      sanitizeSpreadsheetCell(String(b.shelf_label || b.shelfLabel || '')),
+      sanitizeSpreadsheetCell(String(b.status || 'AVAILABLE')),
+      sanitizeSpreadsheetCell(String(b.remarks || '')),
+    ]);
   }
 
-  const rows = sorted.map((b, idx) => ({
-    Series_No: Number((b as any).serial_no || idx + 1),
-    Accession_No: String(b.accession_number || b.accessionNumber || idx + 1),
-    Barcode: String(b.barcode || generateUniqueBookBarcode(idx + 1)),
-    Date_And_System_Time_Added: String(b.date_of_entry || b.dateOfEntry || (b as any).system_timestamp || ''),
-    Entry_Source_Sheet: String((b as any).entry_source || 'Master Catalog'),
-    Title: String(b.title || ''),
-    Subtitle: String(b.subtitle || ''),
-    Author: String(b.author || ''),
-    Co_Authors: String(b.co_authors || b.coAuthors || ''),
-    Publisher: String(b.publisher || ''),
-    Place: String(b.place || ''),
-    Publication_Year: String(b.publication_year || b.publicationYear || ''),
-    Edition: String(b.edition || ''),
-    Pages: String(b.pages || ''),
-    Binding: String(b.binding || ''),
-    Price_Rs: Number(b.price_rs || b.priceRs || b.price || 0),
-    Price_Ps: Number(b.price_ps || b.pricePs || 0),
-    Source_Remarks: String(b.source_remarks || b.sourceRemarks || ''),
-    Call_Number: String(b.call_number || b.callNumber || ''),
-    Category: String(b.category || ''),
-    Language: String(b.language || ''),
-    Shelf_Label: String(b.shelf_label || b.shelfLabel || ''),
-    Status: String(b.status || 'AVAILABLE'),
-    Remarks: String(b.remarks || ''),
-  }));
-
-  const ws = XLSX.utils.json_to_sheet(rows);
-  XLSX.utils.book_append_sheet(wb, ws, 'Master_Books_Register');
   return wb;
 }
 
 /**
- * Automatically syncs all books in persistent storage to ULM_Master_Books_Register.xlsx.
+ * Automatically syncs all books in persistent storage to Master Books Register (.xlsx).
  * If user granted a folder handle, writes directly to that folder; otherwise updates sync timestamp.
  */
 export async function syncMasterExcelRegister(booksInput?: UlmBookRecord[]): Promise<{
@@ -712,11 +771,11 @@ export async function syncMasterExcelRegister(booksInput?: UlmBookRecord[]): Pro
       const wb = generateMasterExcelWorkbook(books);
       const fileHandle = await rootHandle.getFileHandle(MASTER_EXCEL_FILENAME, { create: true });
       const writable = await fileHandle.createWritable();
-      const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+      const wbout = await wb.xlsx.writeBuffer();
       await writable.write(wbout);
       await writable.close();
     } catch (err) {
-      console.warn('[ULM-MasterExcel] Directory handle sync note:', err);
+      console.warn('[MasterExcel] Directory handle sync note:', err);
     }
   } else if (!booksInput && typeof window !== 'undefined' && window.ulmLibraryApi) {
     try {
@@ -738,7 +797,7 @@ export async function syncMasterExcelRegister(booksInput?: UlmBookRecord[]): Pro
 }
 
 /**
- * 1-click Download / Export of ULM_Master_Books_Register.xlsx
+ * 1-click Download / Export of Master Books Register (.xlsx)
  */
 export async function downloadMasterExcelRegister(): Promise<void> {
   if (typeof window === 'undefined') return;
@@ -750,7 +809,18 @@ export async function downloadMasterExcelRegister(): Promise<void> {
     } catch (_) {}
   }
   const wb = generateMasterExcelWorkbook(books);
-  XLSX.writeFile(wb, MASTER_EXCEL_FILENAME);
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${getSanitizedShortCode()}_Master_Books_Register.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const SETUP_COMPLETED_KEY = 'ulm_workstation_setup_completed_v1';
@@ -788,7 +858,7 @@ export function markWorkstationSetupCompleted(mode = 'configured'): void {
     localStorage.setItem(SETUP_COMPLETED_KEY, 'true');
     localStorage.setItem('ulm_library_initialized', 'true');
     localStorage.setItem('ulm_storage_location_configured_v1', 'true');
-    const currentRepoPath = localStorage.getItem('ulm_library_repo_path_v1') || 'Documents\\ULM Library Data';
+    const currentRepoPath = localStorage.getItem('ulm_library_repo_path_v1') || 'Documents\\Digital Library Data';
     localStorage.setItem('ulm_library_repo_path_v1', currentRepoPath);
     if (!localStorage.getItem('ulm_data_folder_config_v1')) {
       localStorage.setItem('ulm_data_folder_config_v1', JSON.stringify({
@@ -995,10 +1065,25 @@ export async function getTrueDatabaseBookCount(): Promise<number> {
         return 0;
       }
     } catch {}
+
+    let unlimitedCount = 0;
+    try {
+      const stats = await UnlimitedStorageDriver.getStats();
+      if (typeof stats?.totalBooks === 'number' && stats.totalBooks > 0) {
+        unlimitedCount = stats.totalBooks;
+      }
+    } catch (_) {}
+
+    // Above 10k records, UnlimitedStorageDriver is authoritative — avoid deserializing legacy KV catalog
+    if (unlimitedCount > MAX_IN_MEMORY_RECORDS_THRESHOLD) {
+      return unlimitedCount;
+    }
+
+    let legacyCount = 0;
     try {
       const primaryCatalog = await idbGet<unknown[]>('books_catalog');
       if (Array.isArray(primaryCatalog) && primaryCatalog.length > 0) {
-        return primaryCatalog.length;
+        legacyCount = Math.max(legacyCount, primaryCatalog.length);
       }
     } catch (_) {}
 
@@ -1006,9 +1091,13 @@ export async function getTrueDatabaseBookCount(): Promise<number> {
       try {
         const stats = await window.ulmLibraryApi.getDashboardStats();
         if (typeof stats?.totalBooks === 'number' && stats.totalBooks > 0) {
-          return stats.totalBooks;
+          legacyCount = Math.max(legacyCount, stats.totalBooks);
         }
       } catch (_) {}
+    }
+
+    if (unlimitedCount > 0 || legacyCount > 0) {
+      return Math.max(unlimitedCount, legacyCount);
     }
 
     try {
@@ -1910,15 +1999,91 @@ export async function importExcelOrCsvToSqlite(
   );
 
   try {
-    const workbook = XLSX.read(fileBuffer, {
-      type: 'array',
-      cellText: true,
-      cellDates: true,
-      raw: false,
-    });
+    const extractCellVal = (val: unknown): string => {
+      if (val === null || val === undefined) return '';
+      if (typeof val === 'string') return val;
+      if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+      if (val instanceof Date) {
+        if (Number.isNaN(val.getTime())) return '';
+        const y = val.getFullYear();
+        const m = String(val.getMonth() + 1).padStart(2, '0');
+        const d = String(val.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      }
+      if (typeof val === 'object') {
+        const obj = val as Record<string, unknown>;
+        if (Array.isArray(obj.richText)) {
+          return (obj.richText as Array<{ text?: string }>).map(p => p.text || '').join('');
+        }
+        if (obj.result !== undefined && obj.result !== null) return extractCellVal(obj.result);
+        if (typeof obj.text === 'string') return obj.text;
+      }
+      return String(val);
+    };
 
-    const sheetNames = workbook.SheetNames || [];
-    if (sheetNames.length === 0) {
+    const parseCsvMatrix = (text: string): string[][] => {
+      const rows: string[][] = [];
+      let row: string[] = [];
+      let cell = '';
+      let inQuotes = false;
+      const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+      for (let i = 0; i < clean.length; i++) {
+        const ch = clean[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (clean[i + 1] === '"') { cell += '"'; i++; }
+            else inQuotes = false;
+          } else cell += ch;
+        } else if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ',') {
+          row.push(cell); cell = '';
+        } else if (ch === '\r') {
+          if (clean[i + 1] === '\n') i++;
+          row.push(cell); rows.push(row); row = []; cell = '';
+        } else if (ch === '\n') {
+          row.push(cell); rows.push(row); row = []; cell = '';
+        } else {
+          cell += ch;
+        }
+      }
+      if (cell.length > 0 || row.length > 0) {
+        row.push(cell);
+        rows.push(row);
+      }
+      return rows;
+    };
+
+    const bytes = new Uint8Array(fileBuffer);
+    const isZipXlsx = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+    const lowerName = (options.fileName || '').toLowerCase();
+    const sheetMatrices: Array<{ name: string; aoa: string[][] }> = [];
+
+    if (!isZipXlsx && lowerName.endsWith('.xls')) {
+      throw new Error('Legacy binary .xls format is not supported. Please save as .xlsx or .csv.');
+    }
+
+    if (!isZipXlsx) {
+      const text = new TextDecoder('utf-8').decode(bytes);
+      sheetMatrices.push({ name: 'CSV_Import', aoa: parseCsvMatrix(text) });
+    } else {
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(fileBuffer);
+      workbook.worksheets.forEach((ws) => {
+        const aoa: string[][] = [];
+        ws.eachRow({ includeEmpty: false }, (row) => {
+          const arr: string[] = [];
+          const colCount = row.cellCount || (Array.isArray(row.values) ? row.values.length - 1 : 0);
+          for (let c = 1; c <= colCount; c++) {
+            arr.push(extractCellVal(row.getCell(c).value));
+          }
+          aoa.push(arr);
+        });
+        sheetMatrices.push({ name: ws.name, aoa });
+      });
+    }
+
+    if (sheetMatrices.length === 0) {
       throw new Error('The uploaded Excel/CSV file contains no worksheets.');
     }
 
@@ -1930,14 +2095,11 @@ export async function importExcelOrCsvToSqlite(
       'category', 'subject', 'department', 'call', 'dewey', 'shelf', 'language', 'remarks'
     ];
 
-    for (const sName of sheetNames) {
-      if (sheetNames.length > 1 && /^(instructions|guide|readme|help)$/i.test(sName.trim())) {
+    for (const sheet of sheetMatrices) {
+      if (sheetMatrices.length > 1 && /^(instructions|guide|readme|help)$/i.test(sheet.name.trim())) {
         continue;
       }
-      const ws = workbook.Sheets[sName];
-      if (!ws) continue;
-
-      const aoa = XLSX.utils.sheet_to_json< unknown[] >(ws, { header: 1, raw: false, defval: '' });
+      const aoa = sheet.aoa;
       if (aoa.length === 0) continue;
 
       let bestHeaderRow = 0;
@@ -1959,11 +2121,18 @@ export async function importExcelOrCsvToSqlite(
         }
       }
 
-      const parsedSheetRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
-        range: bestScore >= 2 ? bestHeaderRow : 0,
-        raw: false,
-        defval: '',
-      });
+      const headerIdx = bestScore >= 2 ? bestHeaderRow : 0;
+      const headerCols = (aoa[headerIdx] || []).map((h, i) => String(h || '').trim() || `Column_${i + 1}`);
+      const parsedSheetRows: Array<Record<string, unknown>> = [];
+      for (let r = headerIdx + 1; r < aoa.length; r++) {
+        const rowArr = aoa[r] || [];
+        if (!rowArr.some(c => String(c || '').trim() !== '')) continue;
+        const obj: Record<string, unknown> = {};
+        for (let c = 0; c < headerCols.length; c++) {
+          obj[headerCols[c]] = rowArr[c] ?? '';
+        }
+        parsedSheetRows.push(obj);
+      }
 
       if (parsedSheetRows.length > rawRows.length) {
         rawRows = parsedSheetRows;

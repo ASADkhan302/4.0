@@ -1,6 +1,7 @@
 import { jsPDF } from 'jspdf';
-import { Book, Borrower } from '../types/library';
+import { Almari, Book, Borrower } from '../types/library';
 import { encodeCode128B, evaluateScanSafety } from '../utils/code128';
+import { getAllKnownAlmaris, resolveBookLabelMetadata } from '../utils/labelMetadata';
 import { ULM_CREST_SRC, ULM_CREST_WATERMARK_SRC } from '../assets/ulmCrest';
 import { saveBinaryExport } from './desktopBridge';
 import {
@@ -14,8 +15,17 @@ import {
   resolveCardRoleBadge,
   type CardMemberData,
 } from '../components/library/UlmSmartIdCard';
-import type { InstitutionalIdentity } from '../utils/themeTransition';
+import {
+  ensureRasterPngLogoDataUri,
+  getActiveUniversityLogo,
+  getInstitutionalIdentity,
+  getSanitizedShortCode,
+  type InstitutionalIdentity,
+} from '../utils/themeTransition';
 import { resolveMemberCardStanding } from '../utils/memberStanding';
+import { LibraryStorage } from './storage';
+import { DEFAULT_UNIVERSAL_CONFIG } from './initialData';
+import { formatIdCardTerm, getRolePolicy } from '../utils/circulationRules';
 
 function hexToRgbTuple(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
@@ -160,6 +170,7 @@ export interface LabelJobOptions {
   autoThinSpineThreshold?: number; // Auto switch to thin spine if pages < threshold (e.g. 80)
   universityName?: string;
   libraryName?: string;
+  almaris?: Almari[];
   onProgress?: (current: number, total: number, page: number) => void;
   shouldCancel?: () => boolean;
 }
@@ -300,6 +311,7 @@ export class PdfGeneratorService {
     let currentSheetSlot = startPos;
     let pageCount = 1;
     let labelIndex = 0;
+    const resolvedAlmaris = getAllKnownAlmaris(options.almaris);
 
     const totalLabels = books.length;
     const chunkSize = 25; // Process in chunks to prevent UI freezes
@@ -359,7 +371,8 @@ export class PdfGeneratorService {
         template.labelHeightMm,
         isThin,
         options.universityName,
-        options.libraryName
+        options.libraryName,
+        resolvedAlmaris
       );
 
       currentSheetSlot++;
@@ -379,7 +392,9 @@ export class PdfGeneratorService {
     }
 
     const dateStr = new Date().toISOString().slice(0, 10);
-    const filename = `ULM_Barcode_Labels_${options.sizePreset}_${options.sheetLayout}_${dateStr}.pdf`;
+    const uniqueSuffix = Date.now().toString().slice(-4);
+    const shortCode = getSanitizedShortCode();
+    const filename = `${shortCode}_Barcode_Labels_${options.sizePreset}_${options.sheetLayout}_${dateStr}_${uniqueSuffix}.pdf`;
 
     return {
       doc,
@@ -401,7 +416,8 @@ export class PdfGeneratorService {
     h: number,
     isThin: boolean,
     universityName?: string,
-    libraryName?: string
+    libraryName?: string,
+    almaris?: Almari[]
   ) {
     const pad = 1.8;
     const innerX = x + pad;
@@ -409,11 +425,17 @@ export class PdfGeneratorService {
     const innerW = w - (pad * 2);
     const innerH = h - (pad * 2);
 
-    const barcode = book.barcode || 'ULM-00001';
-    const accNo = book.accession_no || barcode.replace(/^[A-Z]+-/, '');
-    const callNo = book.dewey_call_number || '000 ULM';
-    const univLabel = (universityName || 'UNIVERSITY OF LAKKI MARWAT').toUpperCase();
-    const libLabel = (libraryName || 'CENTRAL CAMPUS LIBRARY').toUpperCase();
+    const identity = getInstitutionalIdentity();
+    const shortCode = getSanitizedShortCode(identity) || 'LIB';
+    const meta = resolveBookLabelMetadata(book, almaris, shortCode);
+    const barcode = meta.barcode;
+    const accNo = meta.accessionNo;
+    const almariDisplayName = meta.almariDisplayName;
+    const almariDisplayLine = meta.almariDisplayLine;
+    const shelfDisplayFooter = meta.shelfDisplayFooter;
+    const shelfDisplayFooterCompact = meta.shelfDisplayFooterCompact;
+    const univLabel = (universityName || identity.universityName || 'University Library Management System').toUpperCase();
+    const libLabel = (libraryName || identity.libraryDepartmentName || 'Central Campus Library').toUpperCase();
 
     if (isThin) {
       // ================= THIN SPINE (15 × 38 mm rotated) =================
@@ -422,8 +444,8 @@ export class PdfGeneratorService {
       doc.setLineWidth(0.2);
       doc.rect(innerX, innerY, innerW, innerH, 'S');
 
-      // Top: ULM Call Number
-      drawSmartPdfText(doc, callNo.slice(0, 14), innerX + (innerW / 2), innerY + 3.2, innerW - 1, {
+      // Top: Almari Name
+      drawSmartPdfText(doc, almariDisplayName.slice(0, 14), innerX + (innerW / 2), innerY + 3.0, innerW - 1, {
         fontSizePt: 5.5,
         bold: true,
         color: '#141414',
@@ -432,20 +454,38 @@ export class PdfGeneratorService {
 
       // Middle: Rotated Barcode along the spine (vertical) — crisp vector rectangles
       const barcodeH = 7.5;
-      const barcodeW = innerH - 12; // length along spine
+      const barcodeW = meta.isAssigned ? Math.max(16, innerH - 14.5) : Math.max(18, innerH - 12);
       const bcX = innerX + 3.2;
-      const bcY = innerY + 5.5;
+      const bcY = innerY + 5.0;
 
       this.drawVectorCode128(doc, barcode, bcX, bcY, barcodeW, barcodeH, {
         showText: false,
         rotate90: true,
       });
 
+      // Clean Shelf footer above barcode digits (when assigned)
+      if (meta.isAssigned) {
+        drawSmartPdfText(
+          doc,
+          (shelfDisplayFooter.length <= 10 ? shelfDisplayFooter : shelfDisplayFooterCompact).slice(0, 14),
+          innerX + (innerW / 2),
+          innerY + innerH - 3.6,
+          innerW - 1,
+          {
+            fontSizePt: 4.6,
+            bold: true,
+            color: '#312e81',
+            align: 'center',
+            font: 'courier',
+          }
+        );
+      }
+
       // Bottom: Barcode digits
       doc.setFont('courier', 'bold');
-      doc.setFontSize(5);
+      doc.setFontSize(4.8);
       doc.setTextColor(20, 20, 20);
-      doc.text(barcode, innerX + (innerW / 2), innerY + innerH - 1.2, { align: 'center' });
+      doc.text(barcode, innerX + (innerW / 2), innerY + innerH - 1.1, { align: 'center' });
       return;
     }
 
@@ -456,41 +496,50 @@ export class PdfGeneratorService {
 
     if (h < 26) {
       // ================= SMALL / MEDIUM COMPACT (e.g. Avery L7651: 38.1 × 21.2) =================
-      drawSmartPdfText(doc, callNo, innerX + 1, innerY + 2.5, (innerW - 2) * 0.56, {
-        fontSizePt: 6,
+      drawSmartPdfText(doc, almariDisplayLine, innerX + 1, innerY + 2.5, (innerW - 2) * 0.58, {
+        fontSizePt: 5.8,
         bold: true,
-        color: '#282828',
+        color: '#1e3a8a',
         align: 'left',
+        font: 'courier',
       });
 
-      drawSmartPdfText(doc, `ACC: ${accNo}`, innerX + innerW - 1, innerY + 2.5, (innerW - 2) * 0.44, {
-        fontSizePt: 5.5,
-        bold: true,
-        color: '#505050',
-        align: 'right',
-      });
+      drawSmartPdfText(
+        doc,
+        meta.shelfNo ? shelfDisplayFooter : `ACC: ${accNo}`,
+        innerX + innerW - 1,
+        innerY + 2.5,
+        (innerW - 2) * 0.4,
+        {
+          fontSizePt: 5.2,
+          bold: true,
+          color: meta.shelfNo ? '#312e81' : '#64748b',
+          align: 'right',
+          font: 'courier',
+        }
+      );
 
       // Barcode — crisp vector rectangles
-      const bcH = Math.max(6, innerH - 8);
+      const bcH = Math.max(5.8, innerH - 8.2);
       const bcW = innerW - 2;
-      this.drawVectorCode128(doc, barcode, innerX + 1, innerY + 4, bcW, bcH, {
+      this.drawVectorCode128(doc, barcode, innerX + 1, innerY + 4.0, bcW, bcH, {
         showText: true,
-        fontSizePt: 5.5,
+        fontSizePt: 5.3,
       });
       return;
     }
 
     // ================= STANDARD FULL (e.g. Avery L7160: 63.5 × 38.1 mm) =================
     // Header Row: Institutional Branding
-    drawSmartPdfText(doc, univLabel, innerX + (innerW / 2), innerY + 3.0, innerW - 2, {
-      fontSizePt: 6.5,
+    drawSmartPdfText(doc, univLabel, innerX + (innerW / 2), innerY + 2.8, innerW - 2, {
+      fontSizePt: 6.4,
       bold: true,
       color: '#28143c',
       align: 'center',
     });
 
-    drawSmartPdfText(doc, libLabel, innerX + (innerW / 2), innerY + 5.5, innerW - 2, {
-      fontSizePt: 5.2,
+    drawSmartPdfText(doc, libLabel, innerX + (innerW / 2), innerY + 5.2, innerW - 2, {
+      fontSizePt: 5.1,
       bold: true,
       color: '#646464',
       align: 'center',
@@ -498,11 +547,11 @@ export class PdfGeneratorService {
 
     // Hairline divider
     doc.setDrawColor(200, 200, 205);
-    doc.line(innerX + 1, innerY + 6.8, innerX + innerW - 1, innerY + 6.8);
+    doc.line(innerX + 1, innerY + 6.4, innerX + innerW - 1, innerY + 6.4);
 
     // Book Title (max 2 lines; 300-DPI RTL canvas for Urdu/Arabic/Pashto, crisp vector for Latin)
-    drawSmartPdfText(doc, book.book_name || 'Untitled Book', innerX + 1, innerY + 9.5, innerW - 2, {
-      fontSizePt: 7,
+    drawSmartPdfText(doc, book.book_name || 'Untitled Book', innerX + 1, innerY + 9.0, innerW - 2, {
+      fontSizePt: 6.8,
       bold: true,
       color: '#0f0f0f',
       align: 'left',
@@ -510,35 +559,51 @@ export class PdfGeneratorService {
     });
 
     // Author
-    drawSmartPdfText(doc, book.author || 'Author Unknown', innerX + 1, innerY + 16.5, innerW - 2, {
-      fontSizePt: 6,
+    drawSmartPdfText(doc, book.author || 'Author Unknown', innerX + 1, innerY + 15.2, innerW - 2, {
+      fontSizePt: 5.8,
       italic: true,
       color: '#464646',
       align: 'left',
     });
 
-    // Call number
-    drawSmartPdfText(doc, `Call: ${callNo}`, innerX + 1, innerY + 20.2, innerW - 2, {
-      fontSizePt: 6.5,
+    // Almari name
+    drawSmartPdfText(doc, almariDisplayLine, innerX + 1, innerY + 18.4, innerW - 2, {
+      fontSizePt: 6.3,
       bold: true,
-      color: '#1e4678',
+      color: '#1e3a8a',
       align: 'left',
       font: 'courier',
     });
 
-    // Barcode Vector (exact module widths)
-    const bcHeight = 8.5;
+    // Barcode Vector + Barcode Number underneath
+    const bcHeight = 7.4;
     const bcWidth = innerW - 2;
-    this.drawVectorCode128(doc, barcode, innerX + 1, innerY + 21.8, bcWidth, bcHeight, {
-      showText: false,
+    this.drawVectorCode128(doc, barcode, innerX + 1, innerY + 19.8, bcWidth, bcHeight, {
+      showText: true,
+      fontSizePt: 5.6,
     });
 
-    // Footer: ACC and Barcode
-    doc.setFont('courier', 'bold');
-    doc.setFontSize(6);
-    doc.setTextColor(30, 30, 30);
-    doc.text(`ACC: ${accNo}`, innerX + 1, innerY + innerH - 0.8);
-    doc.text(barcode, innerX + innerW - 1, innerY + innerH - 0.8, { align: 'right' });
+    // Hairline footer divider
+    doc.setDrawColor(226, 232, 240);
+    doc.setLineWidth(0.15);
+    doc.line(innerX + 1, innerY + innerH - 3.3, innerX + innerW - 1, innerY + innerH - 3.3);
+
+    // Footer: ACC (left) | Clean Shelf (right)
+    const footerY = innerY + innerH - 0.9;
+    drawSmartPdfText(doc, `ACC: ${accNo}`, innerX + 1, footerY, (innerW - 2) * 0.5, {
+      fontSizePt: 5.8,
+      bold: true,
+      color: '#1e293b',
+      align: 'left',
+      font: 'courier',
+    });
+    drawSmartPdfText(doc, shelfDisplayFooter, innerX + innerW - 1, footerY, (innerW - 2) * 0.48, {
+      fontSizePt: 5.8,
+      bold: meta.isAssigned,
+      color: meta.isAssigned ? '#312e81' : '#94a3b8',
+      align: 'right',
+      font: 'courier',
+    });
   }
 
   /**
@@ -559,10 +624,15 @@ export class PdfGeneratorService {
         : members.map((m) => borrowerToCardMemberData(m));
 
     const totalCards = cards.length;
+    const activeIdentity: InstitutionalIdentity = {
+      ...getInstitutionalIdentity(),
+      ...(options.identity || {}),
+    };
     const renderOpts = {
       watermarkAlpha: options.watermarkAlpha ?? 6.5,
-      identity: options.identity,
+      identity: activeIdentity,
     };
+    let rasterFallbackLogo: string | undefined;
 
     const drawCardSide = async (
       doc: jsPDF,
@@ -580,7 +650,20 @@ export class PdfGeneratorService {
         }
       }
       if (fallbackMember) {
-        this.renderSingleCardPdf(doc, fallbackMember, x, y, cardW, cardH, side);
+        if (rasterFallbackLogo === undefined) {
+          rasterFallbackLogo = await ensureRasterPngLogoDataUri(getActiveUniversityLogo(activeIdentity));
+        }
+        this.renderSingleCardPdf(
+          doc,
+          fallbackMember,
+          x,
+          y,
+          cardW,
+          cardH,
+          side,
+          activeIdentity,
+          rasterFallbackLogo
+        );
       }
     };
 
@@ -603,18 +686,33 @@ export class PdfGeneratorService {
         const card = cards[i];
         const fallbackMember = members[i];
 
-        for (const side of sidesToDraw) {
+        const renderedSides =
+          typeof document !== 'undefined'
+            ? await Promise.all(
+                sidesToDraw.map((side) => renderCr80SideToDataUrl(card, side, renderOpts))
+              )
+            : sidesToDraw.map(() => '');
+
+        for (let sIdx = 0; sIdx < sidesToDraw.length; sIdx++) {
+          const side = sidesToDraw[sIdx];
+          const pngUrl = renderedSides[sIdx];
           if (pageCount > 0) {
             doc.addPage([cardW, cardH], 'landscape');
           }
           pageCount++;
-          await drawCardSide(doc, card, fallbackMember, 0, 0, side);
+          if (pngUrl) {
+            doc.addImage(pngUrl, 'PNG', 0, 0, cardW, cardH, undefined, 'FAST');
+          } else {
+            await drawCardSide(doc, card, fallbackMember, 0, 0, side);
+          }
         }
 
         if (options.onProgress) {
           options.onProgress(i + 1, totalCards);
         }
-        await new Promise((r) => setTimeout(r, 0));
+        if (totalCards > 3 && i % 4 === 3) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
       if (pageCount === 0) pageCount = 1;
     } else if (options.layout === 'a4_duplex') {
@@ -672,7 +770,9 @@ export class PdfGeneratorService {
         if (options.onProgress) {
           options.onProgress(Math.min((p + 1) * cardsPerPage, totalCards), totalCards);
         }
-        await new Promise((r) => setTimeout(r, 0));
+        if (totalSheets > 1) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
       if (pageCount === 0) pageCount = 1;
     } else {
@@ -729,13 +829,23 @@ export class PdfGeneratorService {
         if (options.onProgress) {
           options.onProgress(Math.min((p + 1) * slotsPerPage, slotQueue.length), slotQueue.length);
         }
-        await new Promise((r) => setTimeout(r, 0));
+        if (totalPages > 1) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
       if (pageCount === 0) pageCount = 1;
     }
 
-    const dateStr = new Date().toISOString().slice(0, 10);
-    const filename = `ULM_Member_Cards_${options.layout}_${dateStr}.pdf`;
+    const shortCode = getSanitizedShortCode(activeIdentity);
+    const rawTargetId =
+      totalCards === 1
+        ? cards[0]?.memberId || members[0]?.university_id || members[0]?.student_id || 'Member'
+        : `Batch_${totalCards}`;
+    const safeMemberId =
+      String(rawTargetId)
+        .replace(/[^A-Za-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'Member';
+    const filename = `${shortCode}_ID_Card_${safeMemberId}_${Date.now().toString().slice(-4)}.pdf`;
 
     return {
       doc,
@@ -783,29 +893,45 @@ export class PdfGeneratorService {
     y: number,
     w: number,
     h: number,
-    side: 'front' | 'back'
+    side: 'front' | 'back',
+    identityOverride?: Partial<InstitutionalIdentity>,
+    rasterLogoPng?: string
   ) {
+    const identity: InstitutionalIdentity = {
+      ...getInstitutionalIdentity(),
+      ...(identityOverride || {}),
+    };
+    const settings = LibraryStorage.getSettings();
+    const shortCode = getSanitizedShortCode(identity);
+    const univName = (identity.universityName || 'University Library Management System').toUpperCase();
+    const libName = (identity.libraryDepartmentName || 'Central Campus Library').toUpperCase();
+    const campusAddress = identity.campusAddress || 'Main Campus';
+    const signatoryTitle = settings.signatory_title || identity.signatoryTitle || 'Chief Librarian';
+    const cardContactRight = identity.email || identity.phone || '';
+    const logoForPdf = rasterLogoPng && rasterLogoPng.startsWith('data:image/png') ? rasterLogoPng : ULM_CREST_SRC;
+
     const rawRole = (m.role || 'Student').toLowerCase();
     const roleBadge = resolveCardRoleBadge(m);
+    const rolePolicy = getRolePolicy(m.role, settings);
 
-    const memberId = (m.barcode || m.university_id || m.student_id || 'ULM0329984').toUpperCase();
-    const rollNo = m.roll_number || m.employee_no || m.university_id || m.student_id || 'BSCS-23-42';
-    const name = m.name || 'Asad Zeb';
-    const session = m.session || (rawRole === 'faculty' ? 'Permanent Faculty' : 'FA23 (2023-2027)');
+    const memberId = (m.barcode || m.university_id || m.student_id || `${shortCode}-0001`).toUpperCase();
+    const rollNo = m.roll_number || m.employee_no || m.university_id || m.student_id || 'N/A';
+    const name = m.name || 'Library Member';
+    const session = m.session || (rawRole === 'faculty' ? 'Permanent Faculty' : 'Current Session');
     const program =
       rawRole === 'faculty' || rawRole === 'staff'
-        ? m.designation || 'Assistant Professor'
+        ? m.designation || 'Faculty / Staff'
         : m.program
         ? m.program.includes('(')
           ? m.program
           : `${m.degree_level ? m.degree_level + ' ' : ''}${m.program} (Regular)`
-        : 'BS Computer Science (Regular)';
-    const rawDept = m.department || 'Computer Science';
+        : 'Undergraduate Program';
+    const rawDept = m.department || 'General Studies';
     const department = rawDept.toLowerCase().startsWith('department') ? rawDept : `Department of ${rawDept}`;
-    const bloodGroup = m.blood_group || 'B-';
-    const limitNum = m.borrow_limit || (rawRole === 'faculty' ? 10 : rawRole === 'staff' ? 5 : 3);
-    const borrowingLimit = `${String(limitNum).padStart(2, '0')} Books (${rawRole === 'faculty' ? 30 : 14} Days)`;
-    const phone = m.phone || '0342-5252555';
+    const bloodGroup = m.blood_group || '—';
+    const limitNum = m.borrow_limit || rolePolicy.max_books;
+    const borrowingLimit = `${String(limitNum).padStart(2, '0')} Books (${rolePolicy.loan_days} Days)`;
+    const phone = m.phone || '—';
     const validTill = (m.valid_until || '30 JUN 2027').toUpperCase();
     const standing = resolveMemberCardStanding(m, validTill);
     const isInvalidStanding = standing.state === 'EXPIRED' || standing.state === 'SUSPENDED';
@@ -824,7 +950,7 @@ export class PdfGeneratorService {
       if (typeof (doc as any).saveGraphicsState === 'function' && typeof (doc as any).GState === 'function') {
         (doc as any).saveGraphicsState();
         (doc as any).setGState(new (doc as any).GState({ opacity: 0.065 }));
-        doc.addImage(ULM_CREST_SRC, 'PNG', wmX, wmY, wmSize, wmSize);
+        doc.addImage(logoForPdf, 'PNG', wmX, wmY, wmSize, wmSize);
         (doc as any).restoreGraphicsState();
       } else {
         doc.addImage(ULM_CREST_WATERMARK_SRC, 'PNG', wmX, wmY, wmSize, wmSize);
@@ -854,24 +980,25 @@ export class PdfGeneratorService {
       doc.setLineWidth(0.4);
       doc.circle(crestCx, crestCy, 4.2, 'FD');
       try {
-        doc.addImage(ULM_CREST_SRC, 'PNG', crestCx - 3.6, crestCy - 3.6, 7.2, 7.2);
+        doc.addImage(logoForPdf, 'PNG', crestCx - 3.6, crestCy - 3.6, 7.2, 7.2);
       } catch {}
 
-      // Header Text Stack
+      // Header Text Stack (auto-fit long university names)
+      const headerTitlePt = univName.length > 36 ? 5.6 : univName.length > 26 ? 6.4 : 7.2;
       doc.setFont('times', 'bold');
-      doc.setFontSize(7.2);
+      doc.setFontSize(headerTitlePt);
       doc.setTextColor(255, 255, 255);
-      doc.text('UNIVERSITY OF LAKKI MARWAT', x + 12.5, y + 4.4);
+      doc.text(univName.slice(0, 48), x + 12.5, y + 4.4);
 
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(5.4);
       doc.setTextColor(255, 209, 71);
-      doc.text('CENTRAL DIGITAL LIBRARY', x + 12.5, y + 7.1);
+      doc.text(libName.slice(0, 42), x + 12.5, y + 7.1);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(4.6);
       doc.setTextColor(230, 230, 240);
-      doc.text('Khyber Pakhtunkhwa, Pakistan • Est. 2017', x + 12.5, y + 9.6);
+      doc.text(campusAddress.slice(0, 48), x + 12.5, y + 9.6);
 
       // Right Role Pill (#FFD147 -> #C8963E)
       doc.setFillColor(235, 185, 65);
@@ -922,7 +1049,7 @@ export class PdfGeneratorService {
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(4.5);
         doc.setTextColor(71, 85, 105);
-        doc.text('ULM MEMBER', photoX + photoW / 2, photoY + 15.5, { align: 'center' });
+        doc.text(`${shortCode} MEMBER`, photoX + photoW / 2, photoY + 15.5, { align: 'center' });
       }
 
       // Crimson Blood Group Badge (#DC2626)
@@ -1055,18 +1182,30 @@ export class PdfGeneratorService {
       doc.setTextColor(71, 85, 105);
       doc.text(`*${memberId}*`, x + 3.2, footerY + 6.6);
 
-      // Chief Librarian Authority
-      doc.setFont('times', 'bolditalic');
-      doc.setFontSize(5.6);
-      doc.setTextColor(59, 16, 84);
-      doc.text('Chief Librarian', x + w - 3.2, footerY + 3.6, { align: 'right' });
+      // Issuing Authority Signatory (centered over line with 3.5mm safe right margin)
+      const sigRightX = x + w - 3.5;
+      const sigLineW = 21.5;
+      const sigCenterX = sigRightX - sigLineW / 2;
+      const sigUri =
+        settings.signatory_signature_data_uri || identity.signatory_signature_data_uri;
+      if (sigUri) {
+        try {
+          doc.addImage(sigUri, 'PNG', sigCenterX - 10.5, footerY - 1.4, 21, 5.4, undefined, 'FAST');
+        } catch {
+          // ignore malformed signature image
+        }
+      }
       doc.setDrawColor(148, 163, 184);
       doc.setLineWidth(0.2);
-      doc.line(x + w - 22, footerY + 4.3, x + w - 3.2, footerY + 4.3);
+      doc.line(sigRightX - sigLineW, footerY + 3.7, sigRightX, footerY + 3.7);
+      doc.setFont('times', 'bolditalic');
+      doc.setFontSize(5.4);
+      doc.setTextColor(59, 16, 84);
+      doc.text(signatoryTitle, sigCenterX, footerY + 5.2, { align: 'center' });
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(4.2);
+      doc.setFontSize(4.0);
       doc.setTextColor(100, 116, 139);
-      doc.text('ISSUING AUTHORITY • ULM', x + w - 3.2, footerY + 6.5, { align: 'right' });
+      doc.text(`ISSUING AUTHORITY · ${shortCode}`, sigCenterX, footerY + 6.8, { align: 'center' });
     } else {
       // ================= CARD BACK =================
       const topStripH = 5.6;
@@ -1092,12 +1231,14 @@ export class PdfGeneratorService {
       doc.setLineWidth(0.2);
       doc.line(x + 3.2, y + 11.2, x + w - 25, y + 11.2);
 
-      const rules = [
-        '• This Smart ID Card is strictly non-transferable and must be presented for all loans.',
-        '• Overdue fine is Rs. 10/- per day per volume after the 14-day loan window.',
-        '• Report loss or damage of card or borrowed material immediately to the Chief Librarian.',
-        '• Degree completion clearance requires return of all library assets and settling dues.',
-      ];
+      const rawRules =
+        Array.isArray(settings.id_card_terms) && settings.id_card_terms.length > 0
+          ? settings.id_card_terms
+          : DEFAULT_UNIVERSAL_CONFIG.id_card_terms;
+      const rules = rawRules
+        .filter((line) => Boolean(line && line.trim()))
+        .slice(0, 4)
+        .map((line) => `• ${formatIdCardTerm(line, settings)}`);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(4.7);
@@ -1134,7 +1275,7 @@ export class PdfGeneratorService {
       const qrStartX = qrBoxX + (qrBoxW - qrSizeMm) / 2;
       const qrStartY = qrBoxY + 3.0;
       const cellMm = qrSizeMm / matrixSize;
-      const payload = `ULM|${memberId}|${name}|${rollNo}|${validTill}`;
+      const payload = `${shortCode}|${memberId}|${name}|${rollNo}|${validTill}`;
 
       const grid: number[][] = Array.from({ length: matrixSize }, () => Array(matrixSize).fill(0));
       const drawFinder = (r0: number, c0: number) => {
@@ -1197,13 +1338,12 @@ export class PdfGeneratorService {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(4.5);
       doc.setTextColor(255, 209, 71);
-      doc.text(
-        'If found, return to: Central Library, University of Lakki Marwat (KP)',
-        x + 3.2,
-        backFooterY + 3.8
-      );
-      doc.setTextColor(241, 245, 249);
-      doc.text('www.ulm.edu.pk', x + w - 3.2, backFooterY + 3.8, { align: 'right' });
+      const returnLine = `If found, return to: ${identity.libraryDepartmentName || 'Central Campus Library'}, ${identity.universityName || 'University Library'}`;
+      doc.text(returnLine.slice(0, 68), x + 3.2, backFooterY + 3.8);
+      if (cardContactRight) {
+        doc.setTextColor(241, 245, 249);
+        doc.text(cardContactRight.slice(0, 28), x + w - 3.2, backFooterY + 3.8, { align: 'right' });
+      }
     }
   }
 

@@ -104,10 +104,10 @@ const LiquidGlassToastCard: React.FC<ToastCardProps> = ({ toast, onDismiss }) =>
       onMouseEnter={() => setIsPaused(true)}
       onMouseLeave={() => setIsPaused(false)}
       role={toast.type === 'danger' || toast.type === 'warning' ? 'alert' : 'status'}
-      className="pointer-events-auto relative overflow-hidden rounded-[20px] px-4 py-3.5 bg-gradient-to-br from-white/92 via-white/84 to-white/75 dark:from-[#1E1338]/90 dark:via-[#150D2A]/88 dark:to-[#0E081D]/90 backdrop-blur-2xl backdrop-saturate-[195%] border border-white/85 dark:border-white/[0.16] shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.85),0_18px_48px_rgba(15,23,42,0.16)] dark:shadow-[inset_1px_1px_1.5px_rgba(255,255,255,0.22),0_20px_55px_rgba(0,0,0,0.72)]"
+      className="ulm-glass-modal-65 pointer-events-auto relative overflow-hidden rounded-2xl px-4 py-3.5"
     >
       <div className="flex items-start gap-3">
-        <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 border mt-0.5 ${badgeClass}`}>
+        <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border mt-0.5 ${badgeClass}`}>
           <Icon className="w-4 h-4" />
         </div>
 
@@ -116,12 +116,12 @@ const LiquidGlassToastCard: React.FC<ToastCardProps> = ({ toast, onDismiss }) =>
             {toast.title}
           </div>
           {toast.message && (
-            <div className="font-['Plus_Jakarta_Sans'] text-[11.5px] text-slate-600 dark:text-slate-300/85 mt-0.5 leading-snug break-words">
+            <div className="font-['Plus_Jakarta_Sans'] text-[11.5px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug break-words">
               {toast.message}
             </div>
           )}
           {toast.meta && (
-            <div className="inline-flex items-center max-w-full truncate mt-1.5 px-2 py-0.5 rounded-md bg-slate-900/[0.05] dark:bg-white/[0.06] border border-slate-200/80 dark:border-white/[0.10] font-['JetBrains_Mono'] text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+            <div className="inline-flex items-center max-w-full truncate mt-1.5 px-2 py-0.5 rounded-md bg-slate-900/[0.06] dark:bg-white/[0.08] border border-slate-300/70 dark:border-white/[0.12] font-['JetBrains_Mono'] text-[10px] font-semibold text-amber-800 dark:text-amber-300">
               {toast.meta}
             </div>
           )}
@@ -131,14 +131,14 @@ const LiquidGlassToastCard: React.FC<ToastCardProps> = ({ toast, onDismiss }) =>
           type="button"
           onClick={() => onDismiss(toast.id)}
           aria-label="Dismiss notification"
-          className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 transition-colors hover:bg-slate-900/10 dark:hover:bg-white/10 text-slate-400 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+          className="w-7 h-7 min-h-0! rounded-lg flex items-center justify-center shrink-0 transition-colors hover:bg-slate-900/8 dark:hover:bg-white/10 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
         >
-          <X className="w-3.5 h-3.5" />
+          <X className="w-3.5 h-3.5" strokeWidth={2.2} />
         </button>
       </div>
 
       {/* Synchronized 2px animated bottom countdown bar */}
-      <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-slate-900/[0.05] dark:bg-white/[0.06]">
+      <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-slate-900/[0.06] dark:bg-white/[0.08]">
         <div
           ref={progressRef}
           style={{ transform: 'scaleX(1)' }}

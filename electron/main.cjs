@@ -69,7 +69,7 @@ function createMainWindow() {
     minWidth: 960,
     minHeight: 640,
     backgroundColor: '#0B1220',
-    title: 'ULM Central Campus Library Management System',
+    title: 'Digital Library System',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -109,7 +109,7 @@ function registerSqliteIpcHandlers() {
       throw new Error('Cannot change database folder while a book import is in progress.');
     }
     const result = await dialog.showOpenDialog(mainWindow, {
-      title: 'Select Local Folder for ULM Library SQLite Database (ulm-library.sqlite)',
+      title: 'Select Local Folder for Library SQLite Database',
       defaultPath: sqliteEngine.activeDataDir,
       properties: ['openDirectory', 'createDirectory'],
     });
@@ -152,7 +152,7 @@ function registerSqliteIpcHandlers() {
       return { canceled: true, activeDataDir: sqliteEngine.activeDataDir };
     }
     const result = await dialog.showOpenDialog(mainWindow, {
-      title: 'Select Local Folder for ULM Library SQLite Database (ulm-library.sqlite)',
+      title: 'Select Local Folder for Library SQLite Database',
       defaultPath: sqliteEngine.activeDataDir,
       properties: ['openDirectory', 'createDirectory'],
     });
@@ -273,17 +273,42 @@ function registerSqliteIpcHandlers() {
   );
 
   ipcMain.handle('ulm-db:create-backup', async (_event, customOutputPath) => {
-    return sqliteEngine.createBackupSnapshot(customOutputPath || null);
+    let safeOutputPath = null;
+    if (typeof customOutputPath === 'string' && customOutputPath.trim()) {
+      const backupsRoot = path.resolve(sqliteEngine.backupsDir);
+      const baseName = path.basename(customOutputPath.trim());
+      if (!/\.(sqlite|sqlite3|db)$/i.test(baseName)) {
+        throw new Error('Backup filename must end with .sqlite, .sqlite3, or .db.');
+      }
+      const candidate = path.resolve(backupsRoot, baseName);
+      if (!candidate.startsWith(backupsRoot + path.sep) && candidate !== backupsRoot) {
+        throw new Error('Backup output path must remain inside the library backups folder.');
+      }
+      safeOutputPath = candidate;
+    }
+    return sqliteEngine.createBackupSnapshot(safeOutputPath);
   });
 
   ipcMain.handle('ulm-db:restore-backup', async (_event, backupFilePath) => {
     if (isImportRunning) {
       throw new Error('Cannot restore backup while a book import is running.');
     }
-    let targetPath = backupFilePath;
+    let targetPath = null;
+    if (typeof backupFilePath === 'string' && backupFilePath.trim()) {
+      const backupsRoot = path.resolve(sqliteEngine.backupsDir);
+      const candidate = path.resolve(backupFilePath.trim());
+      if (
+        (candidate.startsWith(backupsRoot + path.sep) || candidate === backupsRoot) &&
+        /\.(sqlite|sqlite3|db)$/i.test(candidate)
+      ) {
+        targetPath = candidate;
+      } else {
+        throw new Error('Restore path outside library backups folder requires selecting via system file dialog.');
+      }
+    }
     if (!targetPath) {
       const picked = await dialog.showOpenDialog(mainWindow, {
-        title: 'Select ULM Library SQLite Backup File to Restore',
+        title: 'Select Library SQLite Backup File to Restore',
         defaultPath: sqliteEngine.backupsDir,
         filters: [{ name: 'SQLite Database', extensions: ['sqlite', 'db', 'sqlite3'] }],
         properties: ['openFile'],

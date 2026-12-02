@@ -25,18 +25,38 @@ import {
   X,
   ChevronRight,
   Plus,
+  ArrowLeft,
 } from 'lucide-react';
+import { Button } from './ui/cnippet-button';
 import { Book, Transaction, Borrower, Almari } from '../types/library';
 import { playSuccessBarcodeBeep, playErrorBeep } from '../services/audio';
 import { LibraryStorage } from '../services/storage';
 import { AlmariService } from '../services/almariService';
 import { StorageEngine } from '../services/storageEngine';
 import { persistManualBookShelfAssignments } from '../services/libraryStorageAndMigration';
-import { ULM_CREST_LOGO } from '../constants/branding';
+import { UnlimitedStorageDriver } from '../services/unlimitedStorageDriver';
 import { MemberCard } from './cards/MemberCard';
 import { notifyGlassToast } from './ui/LiquidGlassToast';
 import { ScannerLaserLine } from './ui/MotionPrimitives';
 import { resolveMemberCardStanding } from '../utils/memberStanding';
+import {
+  addDaysToLocalIso,
+  evaluateBorrowerEligibility,
+  formatLibraryCurrency,
+  formatLocalTime12h,
+  getEffectiveFinePerDay,
+  getLocalDateTimeIso,
+  getLocalTodayIso,
+  getRolePolicy,
+  isCopyLoanable,
+} from '../utils/circulationRules';
+import { DeskFlipClock } from './ui/flip-clock';
+import {
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  useInstitutionalIdentity,
+  useSystemSettings,
+} from '../utils/themeTransition';
 
 interface BarcodeScannerViewProps {
   books: Book[];
@@ -52,8 +72,8 @@ interface BarcodeScannerViewProps {
     bookId: string,
     borrowerId: string,
     daysOrDueDate?: number | string,
-    options?: { overrideQuota?: boolean; overrideReason?: string }
-  ) => { success?: boolean; message?: string } | void;
+    options?: { overrideQuota?: boolean; overrideReason?: string; bookOverride?: Book }
+  ) => { success?: boolean; message?: string; updatedBook?: Book } | void;
   onUpdateBooks?: (updatedBooks: Book[]) => void;
   onCatalogBooksUpdated?: (updatedBooks: Book[], message: string) => void;
 }
@@ -89,17 +109,21 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   const [foundBorrower, setFoundBorrower] = useState<Borrower | null>(null);
   const [scanState, setScanState] = useState<'IDLE' | 'BOOK_FOUND' | 'BORROWER_FOUND' | 'NOT_FOUND'>('IDLE');
   const [isScanSuccessFlash, setIsScanSuccessFlash] = useState(false);
+  const [isScannerInputFocused, setIsScannerInputFocused] = useState(false);
+  const [isScanBurstActive, setIsScanBurstActive] = useState(false);
   const [quotaOverrideChecked, setQuotaOverrideChecked] = useState(false);
   const [quotaOverrideReason, setQuotaOverrideReason] = useState('');
 
-  const liveFineRate = useMemo(() => {
-    const r = Number(LibraryStorage.getSettings().fine_per_day_pkr);
-    return Number.isFinite(r) ? Math.max(0, r) : 50;
-  }, [transactions]);
+  const liveSettings = useSystemSettings();
+  const identity = useInstitutionalIdentity();
+  const activeLogoSrc = getActiveUniversityLogo(identity);
+  const shortCode = getSanitizedShortCode(identity);
+  const liveFineRate = useMemo(() => getEffectiveFinePerDay(liveSettings), [liveSettings]);
 
   // Quick Issue input state for active borrower
   const [issueBookInput, setIssueBookInput] = useState('');
   const [issueMessage, setIssueMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [diskAvailableBooks, setDiskAvailableBooks] = useState<Book[]>([]);
 
   // ---------------- STATE 1: LIVE CUPBOARDS REGISTRY & AUTHORITATIVE PLACEMENTS ----------------
   const [almaris, setAlmaris] = useState<Almari[]>(() => {
@@ -180,6 +204,44 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const issueInputRef = useRef<HTMLInputElement>(null);
   const chainedStudentInputRef = useRef<HTMLInputElement>(null);
+  const blurTimeoutRef = useRef<number | null>(null);
+  const burstTimeoutRef = useRef<number | null>(null);
+
+  const handleScannerInputFocus = useCallback(() => {
+    if (blurTimeoutRef.current !== null) {
+      window.clearTimeout(blurTimeoutRef.current);
+      blurTimeoutRef.current = null;
+    }
+    setIsScannerInputFocused(true);
+  }, []);
+
+  const handleScannerInputBlur = useCallback(() => {
+    if (blurTimeoutRef.current !== null) {
+      window.clearTimeout(blurTimeoutRef.current);
+    }
+    blurTimeoutRef.current = window.setTimeout(() => {
+      setIsScannerInputFocused(false);
+      blurTimeoutRef.current = null;
+    }, 150);
+  }, []);
+
+  const triggerScanBurst = useCallback(() => {
+    if (burstTimeoutRef.current !== null) {
+      window.clearTimeout(burstTimeoutRef.current);
+    }
+    setIsScanBurstActive(true);
+    burstTimeoutRef.current = window.setTimeout(() => {
+      setIsScanBurstActive(false);
+      burstTimeoutRef.current = null;
+    }, 1200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimeoutRef.current !== null) window.clearTimeout(blurTimeoutRef.current);
+      if (burstTimeoutRef.current !== null) window.clearTimeout(burstTimeoutRef.current);
+    };
+  }, []);
 
   // Sync local optimistic map whenever props change
   useEffect(() => {
@@ -278,35 +340,50 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     [almaris, masterPlacements]
   );
 
-  // ---------------- STATE 2: DYNAMIC SHELF CAPACITY & LIVE OCCUPANCY ----------------
+  // ---------------- STATE 2: DYNAMIC SHELF CAPACITY & LIVE O(1) OCCUPANCY ----------------
   const getShelfCapacity = useCallback(
     (almari: Almari | null | undefined, shelfNo: number): number => {
       if (!almari) return 25;
-      const key = `${almari.id}::${shelfNo}`;
-      if (shelfCapacities[key] !== undefined) return shelfCapacities[key];
-      if (almari.books_per_shelf && almari.books_per_shelf > 0) return almari.books_per_shelf;
-      return Math.max(
-        1,
-        Math.min(50, Math.round((almari.approx_capacity || 125) / Math.max(1, almari.shelf_count || 5)))
-      );
+      return AlmariService.getShelfCapacity(almari, shelfNo, shelfCapacities);
     },
     [shelfCapacities]
   );
 
+  const shelfOccupancyMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const b of books) {
+      if (!b.is_active) continue;
+      const resolved = resolveBookPlacement(b);
+      if (resolved.almari?.id && resolved.shelfNo >= 1) {
+        const k = `${resolved.almari.id}::${resolved.shelfNo}`;
+        map.set(k, (map.get(k) || 0) + 1);
+      }
+    }
+    return map;
+  }, [books, resolveBookPlacement]);
+
+  const booksByScanCode = useMemo(() => {
+    const byBarcode = new Map<string, Book>();
+    const byAccession = new Map<string, Book>();
+    const byIsbn = new Map<string, Book>();
+    for (const b of books) {
+      if (!b.is_active) continue;
+      const bc = (b.barcode || '').trim().toUpperCase();
+      if (bc && !byBarcode.has(bc)) byBarcode.set(bc, b);
+      const acc = (b.accession_no || '').trim().toUpperCase();
+      if (acc && !byAccession.has(acc)) byAccession.set(acc, b);
+      const isbn = (b.isbn || '').replace(/[-\s]/g, '').toUpperCase();
+      if (isbn && !byIsbn.has(isbn)) byIsbn.set(isbn, b);
+    }
+    return { byBarcode, byAccession, byIsbn };
+  }, [books]);
+
   const getShelfOccupancyCount = useCallback(
     (almariId: string, shelfNo: number): number => {
       if (!almariId || shelfNo < 1) return 0;
-      let count = 0;
-      for (const b of books) {
-        if (!b.is_active) continue;
-        const resolved = resolveBookPlacement(b);
-        if (resolved.almari?.id === almariId && resolved.shelfNo === shelfNo) {
-          count++;
-        }
-      }
-      return count;
+      return shelfOccupancyMap.get(`${almariId}::${shelfNo}`) || 0;
     },
-    [books, resolveBookPlacement]
+    [shelfOccupancyMap]
   );
 
   const activePlacementAlmari = useMemo(() => {
@@ -388,43 +465,26 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     [transactions, locallyIssuedBookIds]
   );
 
-  // Helper: Check borrower eligibility
+  // Helper: Check borrower eligibility via unified circulation policy
   const checkBorrowerEligibility = useCallback(
     (borrower: Borrower) => {
+      const settings = LibraryStorage.getSettings();
+      const evalRes = evaluateBorrowerEligibility(borrower, transactions, {
+        ...settings,
+        fine_per_day_pkr: liveFineRate,
+      });
       const activeLoans = transactions.filter(
         t => t.borrower_id === borrower.id && String(t.status || '').toUpperCase() !== 'RETURNED' && !t.return_date
       );
-      const todayIsoStr = new Date().toISOString().split('T')[0];
-      const todayMs = new Date(todayIsoStr).getTime();
-      let overdueCount = 0;
-      let totalFine = 0;
-      activeLoans.forEach(loan => {
-        if (loan.due_date && loan.due_date < todayIsoStr) {
-          overdueCount++;
-          const dueMs = new Date(loan.due_date).getTime();
-          const msDiff = todayMs - dueMs;
-          if (Number.isFinite(msDiff) && msDiff > 0) {
-            const daysOverdue = Math.max(0, Math.floor(msDiff / (1000 * 60 * 60 * 24)));
-            totalFine += daysOverdue * liveFineRate;
-          }
-        }
-      });
-      const quotaLimit = Math.max(
-        1,
-        Number(borrower.borrow_limit) ||
-          (borrower.role === 'Faculty' ? 10 : borrower.role === 'Staff' ? 5 : 3)
-      );
-      const isSuspended = borrower.status !== 'active';
-      const isExpired = Boolean(borrower.valid_until && borrower.valid_until < todayIsoStr);
       return {
         activeLoans,
-        overdueCount,
-        totalFine: Math.max(0, totalFine),
-        quotaLimit,
-        isSuspended,
-        isExpired,
-        isQuotaReached: activeLoans.length >= quotaLimit,
-        isBlockedOverdue: overdueCount > 0 || totalFine > 0,
+        overdueCount: evalRes.overdueCount,
+        totalFine: evalRes.unpaidFinePkr,
+        quotaLimit: evalRes.borrowLimit,
+        isSuspended: borrower.status !== 'active',
+        isExpired: evalRes.cardStanding.state === 'EXPIRED',
+        isQuotaReached: evalRes.activeLoanCount >= evalRes.borrowLimit,
+        isBlockedOverdue: evalRes.maxUnpaidFinePkr >= 0 && evalRes.unpaidFinePkr > evalRes.maxUnpaidFinePkr,
       };
     },
     [transactions, liveFineRate]
@@ -433,8 +493,11 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   // Helper: Open Loan Duration Selector Modal for a (book, borrower) pair
   const openDurationSelectorModal = useCallback(
     (targetBook: Book, targetBorrower: Borrower) => {
-      if (isCopyCheckedOut(targetBook)) {
-        const msg = `Copy "${targetBook.book_name}" (Acc #${targetBook.accession_no || targetBook.barcode}) is already checked out.`;
+      const loanable = isCopyLoanable(targetBook);
+      if (!loanable.ok || isCopyCheckedOut(targetBook)) {
+        const msg =
+          loanable.reason ||
+          `Copy "${targetBook.book_name}" (Acc #${targetBook.accession_no || targetBook.barcode}) is already checked out.`;
         setIssueMessage({ type: 'error', text: msg });
         notifyGlassToast({
           type: 'warning',
@@ -472,32 +535,41 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         return;
       }
       if (elig.isBlockedOverdue) {
-        const msg = `Cannot issue book: ${targetBorrower.name} has ${elig.overdueCount} overdue book(s) and unpaid fine of Rs. ${elig.totalFine}.`;
+        const formattedFine = formatLibraryCurrency(elig.totalFine, liveSettings);
+        const msg = `Cannot issue book: ${targetBorrower.name} has ${elig.overdueCount} overdue book(s) and unpaid fine of ${formattedFine}.`;
         setIssueMessage({ type: 'error', text: msg });
         notifyGlassToast({
           type: 'warning',
           title: 'Borrowing Policy Warning',
           message: msg,
-          meta: `Fine: Rs. ${elig.totalFine}`,
+          meta: `Fine: ${formattedFine}`,
         });
         if (soundEnabled) playErrorBeep();
         return;
       }
 
+      const defaultRoleDays = getRolePolicy(targetBorrower.role, liveSettings).loan_days;
       setQuotaOverrideChecked(false);
       setQuotaOverrideReason('');
       setPendingDurationTarget({ book: targetBook, borrower: targetBorrower });
-      setSelectedDurationDays(targetBorrower.role === 'Faculty' ? 30 : 14);
-      setCustomDaysInput(String(targetBorrower.role === 'Faculty' ? 30 : 14));
+      setSelectedDurationDays(defaultRoleDays);
+      setCustomDaysInput(String(defaultRoleDays));
       setIsDurationSelectorOpen(true);
     },
-    [isCopyCheckedOut, checkBorrowerEligibility, soundEnabled]
+    [isCopyCheckedOut, checkBorrowerEligibility, soundEnabled, liveSettings]
   );
 
-  const handleSearch = (codeToSearch: string) => {
-    const cleanCode = codeToSearch.trim();
+  const cleanScannerToken = (raw: string): string =>
+    String(raw || '')
+      .trim()
+      .replace(/^[*#\s]+|[*#\s]+$/g, '')
+      .trim();
+
+  const handleSearch = async (codeToSearch: string) => {
+    const cleanCode = cleanScannerToken(codeToSearch);
     if (!cleanCode) return;
 
+    triggerScanBurst();
     const freshAlmaris = refreshAlmarisAndPlacements();
     setSearchedBarcode(cleanCode);
     const cleanLower = cleanCode.toLowerCase();
@@ -540,14 +612,26 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       return;
     }
 
-    // 2. Check if the scanned barcode matches a Cataloged Book
-    const book = books.find(
-      b =>
-        b.is_active &&
-        (b.barcode.trim().toUpperCase() === cleanCode.toUpperCase() ||
-          (b.accession_no && b.accession_no.trim().toUpperCase() === cleanCode.toUpperCase()) ||
-          (b.isbn && b.isbn.replace(/[-\s]/g, '') === cleanCode.replace(/[-\s]/g, '')))
-    );
+    // 2. O(1) indexed lookup for Cataloged Book by barcode, accession_no, or ISBN
+    const upperCode = cleanCode.toUpperCase();
+    const normIsbn = upperCode.replace(/[-\s]/g, '');
+    let book: Book | undefined =
+      booksByScanCode.byBarcode.get(upperCode) ||
+      booksByScanCode.byAccession.get(upperCode) ||
+      booksByScanCode.byIsbn.get(normIsbn);
+
+    // Direct O(1) disk index lookup (< 5ms) via UnlimitedStorageDriver / Desktop SQLite when catalog > 10,000 rows
+    if (!book) {
+      const diskBook = await UnlimitedStorageDriver.findBookByCodeOrId<Book>(cleanCode).catch(() => null);
+      if (diskBook) {
+        book = diskBook;
+      } else if (typeof window !== 'undefined' && window.ulmLibraryApi?.lookupByScanCode) {
+        const legacyBook = await window.ulmLibraryApi.lookupByScanCode(cleanCode).catch(() => null);
+        if (legacyBook) {
+          book = legacyBook as unknown as Book;
+        }
+      }
+    }
 
     if (book) {
       // IMPLICIT PAIRING: If a borrower is ALREADY active and scans a book in the top scanner, pair them immediately!
@@ -621,8 +705,8 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     }, 50);
   };
 
-  // ---------------- STATE 3: ATOMIC 4-LAYER SAVE (100% SYNCED WITH 3D MANUAL ALMARI VIEW) ----------------
-  const executePlacementSave = (overrideShelfNo?: number) => {
+  // ---------------- STATE 3: ATOMIC 4-LAYER SAVE (100% SYNCED WITH 3D MANUAL ALMARI VIEW & UNLIMITED STORAGE) ----------------
+  const executePlacementSave = async (overrideShelfNo?: number) => {
     if (!foundBook) return;
 
     const targetShelfNo = overrideShelfNo ?? selectedPlacementShelfNo;
@@ -638,6 +722,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     }
 
     const updatedBooksToPersist: Book[] = [];
+    const nowTimeStr = getLocalDateTimeIso();
 
     if (selectedPlacementAlmariId === '__UNASSIGN__') {
       // Unassign via centralized AlmariService.unassignBookPlacement
@@ -649,10 +734,35 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           workingBooks = res.updatedBooks;
           latestPlacements = res.masterPlacements;
           updatedBooksToPersist.push(res.updatedBook);
+        } else {
+          // Unlimited Paged Mode fallback when scanned book is outside the active 36-book RAM window
+          const unassignedBook: Book = {
+            ...b,
+            almari_id: '',
+            almari_code: '',
+            almari_name: '',
+            cupboard: '',
+            shelf_no: 0,
+            row: '',
+            shelf: 'Unassigned (No Almari)',
+            updated_at: nowTimeStr,
+          };
+          updatedBooksToPersist.push(unassignedBook);
         }
       }
 
       if (updatedBooksToPersist.length === 0) return;
+
+      // Authoritative persistence to UnlimitedStorageDriver (IndexedDB / Desktop SQLite)
+      await UnlimitedStorageDriver.upsertBatch(
+        'books',
+        updatedBooksToPersist as unknown as Record<string, unknown>[]
+      ).catch(() => {});
+      await UnlimitedStorageDriver.deleteByIds(
+        'placements',
+        updatedBooksToPersist.map((b) => b.id).filter(Boolean)
+      ).catch(() => {});
+
       setMasterPlacements(latestPlacements);
 
       const primaryUpdated = updatedBooksToPersist[0];
@@ -665,9 +775,16 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           `Removed "${primaryUpdated.book_name}" from Almari (moved to Unassigned Queue).`
         );
       }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('ulm-library-sync', {
+            detail: { updatedBooks: updatedBooksToPersist, reason: 'quick_placement' },
+          })
+        );
+      }
 
       setPlacementSuccessMsg(
-        `✓ Removed "${primaryUpdated.book_name}" (Acc #${primaryUpdated.accession_no || primaryUpdated.barcode}) from Almari — now in Unassigned Queue.`
+        `Removed "${primaryUpdated.book_name}" (Acc #${primaryUpdated.accession_no || primaryUpdated.barcode}) from Almari — now in Unassigned Queue.`
       );
       notifyGlassToast({
         type: 'info',
@@ -686,26 +803,94 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       almaris.find(a => a.id === selectedPlacementAlmariId) || activePlacementAlmari;
     if (!targetAlmari) return;
 
+    const targetAlmariAny = targetAlmari as Almari & { name?: string };
+    const preferredAlmariName = (
+      targetAlmariAny.name ||
+      targetAlmari.name_en ||
+      targetAlmari.code ||
+      ''
+    ).trim();
+
     const clampedShelfNo = Math.max(
       1,
       Math.min(Math.max(1, targetAlmari.shelf_count || 5), Number(targetShelfNo) || 1)
     );
     setSelectedPlacementShelfNo(clampedShelfNo);
 
-    // Route every copy placement through centralized AlmariService.assignBookPlacement
-    // (updates ulm_almari_placements_master_v3, master books via async IndexedDB, and dispatches 'ulm-library-sync')
-    let workingBooks = books;
-    let latestPlacements = AlmariService.getMasterPlacements();
-    for (const b of booksToMove) {
-      const res = AlmariService.assignBookPlacement(b, targetAlmari.id, clampedShelfNo, workingBooks);
-      if (res.success && res.updatedBook) {
-        workingBooks = res.updatedBooks;
-        latestPlacements = res.masterPlacements;
-        updatedBooksToPersist.push(res.updatedBook);
+    // Check if the primary scanned book is being moved from another cupboard/shelf
+    const prevPlacement = AlmariService.resolveExistingBookPlacement(foundBook, almaris);
+    const isMovingFromOther = Boolean(
+      prevPlacement &&
+        (prevPlacement.almari.id !== targetAlmari.id || prevPlacement.shelfNo !== clampedShelfNo)
+    );
+
+    // Ensure scanned disk-paged books are present in the input slice passed to AlmariService
+    const booksIdsInRam = new Set(books.map((b) => b.id));
+    const missingFromRam = booksToMove.filter((b) => !booksIdsInRam.has(b.id));
+    const booksWithTargets = missingFromRam.length > 0 ? [...books, ...missingFromRam] : books;
+
+    // Single-pass batch placement with explicit move flag
+    const batchRes = AlmariService.assignBooksPlacementBatch(
+      booksToMove,
+      targetAlmari.id,
+      clampedShelfNo,
+      booksWithTargets,
+      { allowMove: true }
+    );
+
+    const movedIds = new Set(booksToMove.map((b) => b.id));
+    if (batchRes.success && batchRes.placedCount > 0) {
+      for (const wb of batchRes.updatedBooks) {
+        if (movedIds.has(wb.id)) {
+          updatedBooksToPersist.push({
+            ...wb,
+            almari_id: targetAlmari.id,
+            almari_code: targetAlmari.code,
+            almari_name: preferredAlmariName,
+            cupboard: targetAlmari.code,
+            shelf_no: clampedShelfNo,
+            row: String(clampedShelfNo),
+            shelf: `${preferredAlmariName} · Shelf ${clampedShelfNo}`,
+            updated_at: nowTimeStr,
+          });
+        }
+      }
+    } else {
+      for (const b of booksToMove) {
+        updatedBooksToPersist.push({
+          ...b,
+          almari_id: targetAlmari.id,
+          almari_code: targetAlmari.code,
+          almari_name: preferredAlmariName,
+          cupboard: targetAlmari.code,
+          shelf_no: clampedShelfNo,
+          row: String(clampedShelfNo),
+          shelf: `${preferredAlmariName} · Shelf ${clampedShelfNo}`,
+          updated_at: nowTimeStr,
+        });
       }
     }
 
     if (updatedBooksToPersist.length === 0) return;
+
+    // Authoritative persistence to UnlimitedStorageDriver (IndexedDB / Desktop SQLite)
+    await UnlimitedStorageDriver.upsertBatch(
+      'books',
+      updatedBooksToPersist as unknown as Record<string, unknown>[]
+    ).catch(() => {});
+    await UnlimitedStorageDriver.upsertBatch(
+      'placements',
+      updatedBooksToPersist.map((b) => ({
+        book_id: b.id,
+        almari_id: targetAlmari.id,
+        almari_code: targetAlmari.code,
+        shelf_no: clampedShelfNo,
+      }))
+    ).catch(() => {});
+
+    const updatedMap = new Map(updatedBooksToPersist.map((b) => [b.id, b]));
+    const workingBooks = books.map((b) => updatedMap.get(b.id) || b);
+    const latestPlacements = batchRes.masterPlacements || AlmariService.getMasterPlacements();
 
     try {
       localStorage.setItem(ACTIVE_ALMARI_KEY, targetAlmari.id);
@@ -718,21 +903,32 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
 
     const confirmationText =
       updatedBooksToPersist.length > 1
-        ? `✓ Stored ${updatedBooksToPersist.length} copies of "${primaryUpdated.book_name}" in ${targetAlmari.code} (${targetAlmari.name_en}) • Shelf ${clampedShelfNo}`
-        : `✓ Stored "${primaryUpdated.book_name}" (Acc #${primaryUpdated.accession_no || primaryUpdated.barcode}) in ${targetAlmari.code} (${targetAlmari.name_en}) • Shelf ${clampedShelfNo}`;
+        ? `Stored ${updatedBooksToPersist.length} copies of "${primaryUpdated.book_name}" in ${preferredAlmariName} • Shelf ${clampedShelfNo}`
+        : isMovingFromOther && prevPlacement
+          ? `Moved "${primaryUpdated.book_name}" from ${prevPlacement.almari.name_en || prevPlacement.almari.code} · Shelf ${prevPlacement.shelfNo} to ${preferredAlmariName} · Shelf ${clampedShelfNo}`
+          : `Stored "${primaryUpdated.book_name}" (Acc #${primaryUpdated.accession_no || primaryUpdated.barcode}) in ${preferredAlmariName} • Shelf ${clampedShelfNo}`;
 
     if (onUpdateBooks) onUpdateBooks(workingBooks);
     if (onCatalogBooksUpdated) onCatalogBooksUpdated(workingBooks, confirmationText);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('ulm-library-sync', {
+          detail: { updatedBooks: updatedBooksToPersist, reason: 'quick_placement' },
+        })
+      );
+    }
 
     setPlacementSuccessMsg(confirmationText);
     notifyGlassToast({
       type: 'info',
-      title: 'Shelf Location Updated',
+      title: isMovingFromOther ? 'Volume Relocated' : 'Shelf Location Updated',
       message:
         updatedBooksToPersist.length > 1
           ? `Stored ${updatedBooksToPersist.length} copies of "${primaryUpdated.book_name}".`
-          : `Stored "${primaryUpdated.book_name}" in ${targetAlmari.code} · Shelf ${clampedShelfNo}.`,
-      meta: `${targetAlmari.code} · Shelf ${clampedShelfNo}`,
+          : isMovingFromOther && prevPlacement
+            ? `Moved "${primaryUpdated.book_name}" from ${prevPlacement.almari.name_en || prevPlacement.almari.code} · Shelf ${prevPlacement.shelfNo} to ${preferredAlmariName} · Shelf ${clampedShelfNo}.`
+            : `Stored "${primaryUpdated.book_name}" in ${preferredAlmariName} · Shelf ${clampedShelfNo}.`,
+      meta: `${preferredAlmariName} · Shelf ${clampedShelfNo}`,
     });
     setPostReturnReshelveBanner(null);
     setApplyToSiblingCopies(false);
@@ -768,7 +964,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     setQuickAlmariCode('');
     setQuickAlmariName('');
     setPlacementSuccessMsg(
-      `✓ Created Cupboard ${created.code} (${created.name_en}) with ${shelfCount} shelves (${refreshed.length} total cupboards).`
+      `Created Cupboard ${created.code} (${created.name_en}) with ${shelfCount} shelves (${refreshed.length} total cupboards).`
     );
     notifyGlassToast({
       type: 'success',
@@ -815,7 +1011,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   };
 
   // Confirm issue loan after selecting loan duration
-  const handleConfirmIssueLoan = () => {
+  const handleConfirmIssueLoan = async () => {
     if (!pendingDurationTarget) return;
     const { book: targetBook, borrower: targetBorrower } = pendingDurationTarget;
     const elig = checkBorrowerEligibility(targetBorrower);
@@ -848,25 +1044,32 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
 
     setIsSubmittingLoan(true);
     const duration = selectedDurationDays;
-    const issueOpts = elig.isQuotaReached && quotaOverrideChecked
-      ? { overrideQuota: true, overrideReason: quotaOverrideReason.trim() || 'Confirmed at Barcode Station' }
-      : undefined;
+    const issueOpts = {
+      ...(elig.isQuotaReached && quotaOverrideChecked
+        ? { overrideQuota: true, overrideReason: quotaOverrideReason.trim() || 'Confirmed at Barcode Station' }
+        : {}),
+      bookOverride: targetBook,
+    };
 
     let issueSuccess = true;
     let issueMsg = elig.isQuotaReached && quotaOverrideChecked
       ? `Issued "${targetBook.book_name}" (Acc #${targetBook.accession_no || targetBook.barcode}) to ${targetBorrower.name} for ${duration} days (Librarian Quota Override logged).`
       : `Successfully issued "${targetBook.book_name}" (Acc #${targetBook.accession_no || targetBook.barcode}) to ${targetBorrower.name} for ${duration} days!`;
+    let updatedBookFromIssue: Book | undefined;
 
     if (onIssueBookToBorrower) {
       const res = onIssueBookToBorrower(targetBook.id, targetBorrower.id, duration, issueOpts);
       if (res && typeof res === 'object' && res.success === false) {
         issueSuccess = false;
         issueMsg = res.message || 'Could not issue book.';
+      } else if (res && typeof res === 'object' && res.updatedBook) {
+        updatedBookFromIssue = res.updatedBook;
       }
     } else {
-      const res = LibraryStorage.issueBook(targetBook.id, targetBorrower.id, duration, issueOpts);
+      const res = await LibraryStorage.issueBookUnlimited(targetBook.id, targetBorrower.id, duration, issueOpts);
       issueSuccess = res.success;
       if (!res.success) issueMsg = res.message;
+      updatedBookFromIssue = res.updatedBook;
       notifyGlassToast({
         type: res.success ? 'success' : 'warning',
         title: res.success ? 'Book Issued to Member' : 'Borrowing Policy Warning',
@@ -884,13 +1087,16 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       });
 
       if (foundBook && foundBook.id === targetBook.id) {
-        const nextAvail = Math.max(0, (foundBook.available_quantity ?? 1) - 1);
-        setFoundBook({
-          ...foundBook,
-          available_quantity: nextAvail,
-          available_copies: nextAvail,
-          status: nextAvail <= 0 ? 'ISSUED' : 'AVAILABLE',
-        });
+        const nextAvail = 0;
+        setFoundBook(
+          updatedBookFromIssue || {
+            ...foundBook,
+            available_quantity: nextAvail,
+            available_copies: nextAvail,
+            status: 'Issued',
+            is_checked_out: true,
+          }
+        );
       }
     } else {
       if (soundEnabled) playErrorBeep();
@@ -917,17 +1123,23 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     const freshAlmaris = refreshAlmarisAndPlacements();
 
     if (foundBook && (foundBook.id === loan.book_id || foundBook.barcode === loan.barcode)) {
-      const nextAvail = Math.min(
-        Math.max(1, foundBook.total_quantity || 1),
-        (foundBook.available_quantity || 0) + 1
-      );
+      const nextAvail = Math.max(1, foundBook.total_quantity || foundBook.total_copies || 1);
+      const nowTimeStr = getLocalDateTimeIso();
       const updatedReturnedBook: Book = {
         ...foundBook,
         available_quantity: nextAvail,
         available_copies: nextAvail,
-        status: 'AVAILABLE',
+        status: 'Available',
+        is_checked_out: false,
+        active_loan_id: undefined,
+        borrower_name: undefined,
+        due_date: undefined,
+        updated_at: nowTimeStr,
       };
       setFoundBook(updatedReturnedBook);
+      void UnlimitedStorageDriver.upsertBatch('books', [
+        updatedReturnedBook as unknown as Record<string, unknown>,
+      ]).catch(() => {});
 
       // Automatically open Place in Almari & Shelf Location panel with Post-Return Reshelving Prompt
       const currentPlacement = resolveBookPlacement(updatedReturnedBook, freshAlmaris);
@@ -937,12 +1149,12 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       if (currentPlacement.almari && currentPlacement.shelfNo >= 1) {
         setPostReturnReshelveBanner({
           type: 'assigned',
-          text: `✓ Book Returned to Stack! Reshelve in ${currentPlacement.almari.code} (${currentPlacement.almari.name_en}) • Shelf ${currentPlacement.shelfNo} — or select a different shelf below to relocate it.`,
+          text: `Book Returned to Stack! Reshelve in ${currentPlacement.almari.name_en || currentPlacement.almari.code} • Shelf ${currentPlacement.shelfNo} — or select a different shelf below to relocate it.`,
         });
       } else {
         setPostReturnReshelveBanner({
           type: 'unassigned',
-          text: `✓ Book Returned! This volume has no Almari assigned yet — select an Almari Cupboard and Shelf below and click Save Location.`,
+          text: `Book Returned! This volume has no Almari assigned yet — select an Almari Cupboard and Shelf below and click Save Location.`,
         });
       }
     }
@@ -984,15 +1196,63 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   const maxAllowedQuota = borrowerEligibility.quotaLimit;
   const isQuotaReached = borrowerEligibility.isQuotaReached;
   const isBlockedOverdue = borrowerEligibility.isBlockedOverdue;
-  const todayIso = new Date().toISOString().split('T')[0];
+  const [todayIso, setTodayIso] = useState<string>(() => getLocalTodayIso());
 
-  // Available catalog volumes filtered strictly by !isCopyCheckedOut(b)
+  // Live UnlimitedStorageDriver search when Mode B borrower searches across 105k–1M+ books
+  useEffect(() => {
+    if (scanState !== 'BORROWER_FOUND') {
+      setDiskAvailableBooks([]);
+      return;
+    }
+    const q = cleanScannerToken(bookSearchForStudent);
+    if (!q) {
+      setDiskAvailableBooks([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const [exactHit, pageRes] = await Promise.all([
+          UnlimitedStorageDriver.findBookByCodeOrId<Book>(q).catch(() => null),
+          UnlimitedStorageDriver.queryPage<Book>(
+            'books',
+            { search: q, status: 'AVAILABLE' },
+            { page: 1, offset: 0, limit: 15 }
+          ).catch(() => ({ rows: [] as Book[] })),
+        ]);
+        if (cancelled) return;
+        const merged: Book[] = [];
+        const seen = new Set<string>();
+        if (exactHit && exactHit.is_active !== false && !seen.has(exactHit.id)) {
+          seen.add(exactHit.id);
+          merged.push(exactHit);
+        }
+        for (const r of pageRes.rows || []) {
+          if (r && r.is_active !== false && !seen.has(r.id)) {
+            seen.add(r.id);
+            merged.push(r);
+          }
+        }
+        setDiskAvailableBooks(merged);
+      } catch {
+        if (!cancelled) setDiskAvailableBooks([]);
+      }
+    }, 150);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [scanState, bookSearchForStudent]);
+
+  // Available catalog volumes filtered strictly by !isCopyCheckedOut(b) (RAM + UnlimitedStorageDriver hits)
   const availableCatalogVolumes = useMemo(() => {
-    return books
-      .filter(b => b.is_active && !isCopyCheckedOut(b))
+    const qRaw = cleanScannerToken(bookSearchForStudent);
+    const q = qRaw.toLowerCase();
+    const localMatches = books
+      .filter(b => b.is_active !== false && !isCopyCheckedOut(b))
       .filter(b => {
-        if (!bookSearchForStudent.trim()) return true;
-        const q = bookSearchForStudent.toLowerCase();
+        if (!q) return true;
         return (
           b.book_name.toLowerCase().includes(q) ||
           b.author.toLowerCase().includes(q) ||
@@ -1001,7 +1261,25 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           (b.category && b.category.toLowerCase().includes(q))
         );
       });
-  }, [books, isCopyCheckedOut, bookSearchForStudent]);
+
+    if (diskAvailableBooks.length === 0) return localMatches;
+
+    const merged: Book[] = [];
+    const seen = new Set<string>();
+    for (const b of diskAvailableBooks) {
+      if (b && b.is_active !== false && !isCopyCheckedOut(b) && !seen.has(b.id)) {
+        seen.add(b.id);
+        merged.push(b);
+      }
+    }
+    for (const b of localMatches) {
+      if (!seen.has(b.id)) {
+        seen.add(b.id);
+        merged.push(b);
+      }
+    }
+    return merged;
+  }, [books, diskAvailableBooks, isCopyCheckedOut, bookSearchForStudent]);
 
   // Eligible members filtered for Book-First quick selection
   const matchingBorrowersForBook = useMemo(() => {
@@ -1022,21 +1300,34 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       .slice(0, 6);
   }, [activeBorrowersList, chainedStudentInput]);
 
-  // Handle Quick Issue Book directly inside Borrower Card
-  const handleIssueBookToActiveBorrower = (e: React.FormEvent) => {
+  // Handle Quick Issue Book directly inside Borrower Card (supports 105k–1M+ disk-paged books)
+  const handleIssueBookToActiveBorrower = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!foundBorrower) return;
 
-    const cleanBookCode = issueBookInput.trim();
+    const cleanBookCode = cleanScannerToken(issueBookInput);
     if (!cleanBookCode) return;
 
-    const targetBook = books.find(
-      b =>
-        b.is_active &&
-        (b.barcode.trim().toUpperCase() === cleanBookCode.toUpperCase() ||
-          (b.accession_no && b.accession_no.trim().toUpperCase() === cleanBookCode.toUpperCase()) ||
-          b.book_name.toLowerCase() === cleanBookCode.toLowerCase())
-    );
+    const upperCode = cleanBookCode.toUpperCase();
+    let targetBook: Book | undefined =
+      booksByScanCode.byBarcode.get(upperCode) ||
+      booksByScanCode.byAccession.get(upperCode) ||
+      books.find(
+        b =>
+          b.is_active !== false &&
+          (b.barcode.trim().toUpperCase() === upperCode ||
+            (b.accession_no && b.accession_no.trim().toUpperCase() === upperCode) ||
+            b.book_name.toLowerCase() === cleanBookCode.toLowerCase())
+      );
+
+    if (!targetBook) {
+      const diskHit = await UnlimitedStorageDriver.findBookByCodeOrId<Book>(cleanBookCode).catch(
+        () => null
+      );
+      if (diskHit) {
+        targetBook = diskHit;
+      }
+    }
 
     if (!targetBook) {
       const msg = `Book with barcode/accession "${cleanBookCode}" not found in catalog.`;
@@ -1078,12 +1369,30 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     [foundBook, resolveBookPlacement]
   );
 
+  const isLaserSessionActive =
+    !isDurationSelectorOpen &&
+    !isQuickCreatingAlmari &&
+    (isScannerInputFocused || isScanBurstActive || barcodeInput.trim().length > 0);
+
   return (
-    <div className="w-full h-auto min-h-0 flex flex-col gap-5 px-4 sm:px-6 lg:px-8 pt-5 pb-12 overflow-visible">
-      <div className="max-w-[1280px] w-full mx-auto space-y-6">
+    <div className="relative w-full h-auto min-h-0 flex flex-col gap-5 px-4 sm:px-6 lg:px-8 pt-5 pb-12 overflow-x-hidden">
+      {/* Subtle optical laser scanner sweep across the Barcode Scanner View during active scanning sessions */}
+      <div
+        aria-hidden="true"
+        data-scanning={isLaserSessionActive ? 'true' : 'false'}
+        data-burst={isScanSuccessFlash ? 'true' : 'false'}
+        className={`ulm-laser-stage ${isLaserSessionActive ? 'opacity-100' : 'opacity-0'}`}
+      >
+        <div className="ulm-laser-carrier">
+          <div className="ulm-laser-halo" />
+          <div className="ulm-laser-core" />
+        </div>
+      </div>
+
+      <div className="relative z-10 max-w-[1280px] w-full mx-auto space-y-6">
         {/* Top Header Card */}
-        <div className={`flex flex-wrap items-center justify-between gap-4 ${GLASS_PANEL_CLASS}`}>
-          <div>
+        <div className={`flex flex-wrap lg:flex-nowrap items-center justify-between gap-4 ${GLASS_PANEL_CLASS}`}>
+          <div className="min-w-0 flex-1">
             <h2
               className="text-base sm:text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2.5 tracking-tight"
               style={{ fontFamily: "'Space Grotesk', sans-serif" }}
@@ -1091,14 +1400,16 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
               <div className="w-9 h-9 rounded-xl bg-[#C8963E]/15 border border-[#C8963E]/40 flex items-center justify-center text-[#C8963E] shrink-0">
                 <QrCode className="w-5 h-5" />
               </div>
-              <span>Barcode Scanner &amp; Hardware Station</span>
+              <span className="truncate">Barcode Scanner &amp; Hardware Station</span>
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
               Unified laser lookup: Scan either a <strong>Student/Faculty Card</strong> or a <strong>Book Barcode</strong> in any order to issue, return, or locate volumes.
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <DeskFlipClock onDateChange={setTodayIso} />
+
             <button
               type="button"
               onClick={() => setSoundEnabled(!soundEnabled)}
@@ -1148,23 +1459,27 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                 ref={inputRef}
                 type="text"
                 value={barcodeInput}
+                onFocus={handleScannerInputFocus}
+                onBlur={handleScannerInputBlur}
                 onChange={e => {
                   setBarcodeInput(e.target.value);
                   if (autoSubmit && e.target.value.length >= 13) {
                     handleSearch(e.target.value);
                   }
                 }}
-                placeholder="Scan book barcode (0092...) or borrower card ID (ULM...)..."
+                placeholder={`Scan book barcode (0092...) or borrower card ID (${shortCode}...)...`}
                 className="ulm-scanner-bare-input flex-1 min-w-0 h-11 px-2 bg-transparent border-0 text-left sm:text-center text-base sm:text-lg font-mono font-bold text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 tracking-wider focus:outline-none focus:ring-0"
               />
-              <button
+              <Button
                 type="submit"
-                className="ulm-btn-tactile h-10 px-5 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] active:bg-[#A87B16] !text-[#0B1220] font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shadow-sm tracking-wide transition-all cursor-pointer shrink-0 whitespace-nowrap"
+                variant="default"
+                size="default"
+                className="shrink-0 whitespace-nowrap"
               >
-                <Search className="w-4 h-4 !text-[#0B1220] stroke-[2.5] shrink-0" />
-                <span className="font-bold !text-[#0B1220] leading-none tracking-wide">Lookup</span>
-              </button>
-              <ScannerLaserLine active={true} />
+                <Search className="w-4 h-4 shrink-0" strokeWidth={2} />
+                <span>Lookup</span>
+              </Button>
+              <ScannerLaserLine active={isLaserSessionActive} />
             </div>
           </form>
 
@@ -1239,8 +1554,10 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
               </div>
 
               {activeBorrowersList.length > 0 && (
-                <button
+                <Button
                   type="button"
+                  variant="secondary"
+                  size="default"
                   onClick={() =>
                     handleTestScan(
                       activeBorrowersList[0].barcode ||
@@ -1248,11 +1565,11 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         activeBorrowersList[0].student_id
                     )
                   }
-                  className="ulm-btn-tactile w-full h-10 rounded-xl bg-[#C8963E]/15 hover:bg-[#C8963E]/25 text-[#9A6B1A] dark:text-[#FFD147] border border-[#C8963E]/40 font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                  className="w-full"
                 >
-                  <CreditCard className="w-4 h-4" />
+                  <CreditCard className="w-4 h-4" strokeWidth={2} />
                   <span>Simulate Scanner Reading Member Card</span>
-                </button>
+                </Button>
               )}
             </div>
 
@@ -1338,7 +1655,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                           Dewey Call No
                         </span>
                         <span className="font-mono font-bold text-slate-900 dark:text-white block mt-0.5 truncate">
-                          {previewDeskBook.dewey_call_number || '000 ULM'}
+                          {previewDeskBook.dewey_call_number || `000 ${shortCode}`}
                         </span>
                       </div>
                       <div>
@@ -1372,16 +1689,18 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
               </div>
 
               {previewDeskBook && (
-                <button
+                <Button
                   type="button"
+                  variant="default"
+                  size="default"
                   onClick={() => handleTestScan(previewDeskBook.barcode)}
-                  className="w-full h-10 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] !text-slate-950 font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+                  className="w-full"
                 >
-                  <BarcodeIcon className="w-4 h-4 !text-slate-950" />
-                  <span className="!text-slate-950">
+                  <BarcodeIcon className="w-4 h-4" strokeWidth={2} />
+                  <span className="truncate">
                     Inspect / Issue Book Barcode (#{previewDeskBook.accession_no || previewDeskBook.barcode})
                   </span>
-                </button>
+                </Button>
               )}
             </div>
           </div>
@@ -1400,7 +1719,11 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-300/60 dark:border-white/10 pb-3">
                   <div className="flex items-center gap-3">
                     <div className="w-10 h-10 rounded-xl bg-white dark:bg-[#1B1030] border border-[#C8963E]/50 p-1 flex items-center justify-center shrink-0">
-                      <img src={ULM_CREST_LOGO} alt="ULM Crest" className="w-8 h-8 object-contain" />
+                      <img
+                        src={activeLogoSrc}
+                        alt={identity.universityName || 'University Logo'}
+                        className="w-8 h-8 object-contain"
+                      />
                     </div>
                     <div>
                       <h3 className="text-base font-bold text-slate-900 dark:text-white font-serif">
@@ -1435,7 +1758,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         return (
                           <span className="px-3 py-1 rounded-lg text-[11px] font-bold uppercase bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40 flex items-center gap-1.5 shadow-2xs">
                             <ShieldAlert className="w-3.5 h-3.5" />
-                            <span>BLOCKED (Rs. {borrowerTotalFine})</span>
+                            <span>BLOCKED ({formatLibraryCurrency(borrowerTotalFine, liveSettings)})</span>
                           </span>
                         );
                       }
@@ -1508,7 +1831,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       className="text-sm font-bold font-mono text-[#B88228] dark:text-[#FFD147]"
                       style={{ fontFamily: "'Space Grotesk', monospace" }}
                     >
-                      Rs. {borrowerTotalFine}
+                      {formatLibraryCurrency(borrowerTotalFine, liveSettings)}
                     </p>
                   </div>
                 </div>
@@ -1520,7 +1843,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       Currently Issued Books ({borrowerActiveLoans.length})
                     </h4>
                     <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                      Policy: Rs. 10/day
+                      Policy: {formatLibraryCurrency(liveFineRate, liveSettings)}/day
                     </span>
                   </div>
 
@@ -1532,6 +1855,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                     <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
                       {borrowerActiveLoans.map(loan => {
                         const isOverdue = loan.due_date && loan.due_date < todayIso;
+                        const issueTime12h = formatLocalTime12h(loan.issue_time);
                         return (
                           <div
                             key={loan.id}
@@ -1545,18 +1869,22 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                               <p className="font-bold text-slate-900 dark:text-white truncate text-xs">
                                 {loan.book_name}
                               </p>
-                              <span className="text-[10px] text-slate-600 dark:text-slate-400 font-mono">
-                                Barcode: {loan.barcode} · Due: {loan.due_date} {isOverdue && '(OVERDUE)'}
+                              <span className="text-[10px] text-slate-600 dark:text-slate-400 font-mono tabular-nums">
+                                Barcode: {loan.barcode}
+                                {loan.issue_date ? ` · Issued: ${loan.issue_date}${issueTime12h ? ` (${issueTime12h})` : ''}` : ''}
+                                {` · Due: ${loan.due_date}`} {isOverdue && '(OVERDUE)'}
                               </span>
                             </div>
-                            <button
+                            <Button
                               type="button"
+                              variant="secondary"
+                              size="xs"
                               onClick={() => handleInstantReturn(loan)}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 !text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer transition-colors shrink-0 shadow-xs"
+                              className="shrink-0"
                             >
-                              <RotateCcw className="w-3 h-3 !text-white" />
-                              <span className="!text-white">Return</span>
-                            </button>
+                              <RotateCcw className="w-3 h-3" strokeWidth={2} />
+                              <span>Return</span>
+                            </Button>
                           </div>
                         );
                       })}
@@ -1566,13 +1894,15 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
               </div>
 
               <div className="pt-3 border-t border-slate-300/60 dark:border-white/10 flex items-center justify-between">
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  size="sm"
                   onClick={resetScanner}
-                  className="px-3.5 py-1.5 rounded-xl bg-white/60 hover:bg-white/85 dark:bg-white/10 dark:hover:bg-white/15 border border-slate-300/70 dark:border-white/15 text-slate-800 dark:text-slate-200 text-xs font-semibold cursor-pointer transition-colors"
                 >
-                  ← Scan Another Student or Book
-                </button>
+                  <ArrowLeft className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>Scan Another Student or Book</span>
+                </Button>
               </div>
             </div>
 
@@ -1604,12 +1934,14 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
 
                 {/* Fast Scan Barcode / Search Input */}
                 <form onSubmit={handleIssueBookToActiveBorrower} className="space-y-2">
-                  <div className="relative flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-white/80 dark:bg-[#0D0718]/80 backdrop-blur-xl border border-slate-300 dark:border-white/15 focus-within:border-[#C8963E] focus-within:ring-2 focus-within:ring-[#C8963E]/25 transition-all">
+                  <div className="relative overflow-hidden flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-white/80 dark:bg-[#0D0718]/80 backdrop-blur-xl border border-slate-300 dark:border-white/15 focus-within:border-[#C8963E] focus-within:ring-2 focus-within:ring-[#C8963E]/25 transition-all">
                     <BarcodeIcon className="w-4 h-4 text-[#C8963E] shrink-0 pointer-events-none" />
                     <input
                       ref={issueInputRef}
                       type="text"
                       value={issueBookInput}
+                      onFocus={handleScannerInputFocus}
+                      onBlur={handleScannerInputBlur}
                       onChange={e => {
                         setIssueBookInput(e.target.value);
                         setBookSearchForStudent(e.target.value);
@@ -1617,17 +1949,17 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       placeholder="Scan or enter book barcode (0092... / Acc # / Title)..."
                       className="ulm-scanner-bare-input flex-1 min-w-0 h-9 px-1 bg-transparent border-0 text-xs text-slate-900 dark:text-white font-mono placeholder:text-slate-400 focus:outline-none focus:ring-0"
                     />
-                    <button
+                    <Button
                       type="submit"
+                      variant="default"
+                      size="xs"
                       disabled={isBlockedOverdue || isQuotaReached}
-                      className={`h-8 px-3.5 rounded-lg text-xs font-bold inline-flex items-center justify-center shrink-0 whitespace-nowrap transition-all ${
-                        isBlockedOverdue || isQuotaReached
-                          ? 'bg-slate-200 dark:bg-white/10 text-slate-400 cursor-not-allowed'
-                          : 'bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] !text-slate-950 cursor-pointer shadow-xs'
-                      }`}
+                      className="shrink-0 whitespace-nowrap"
                     >
-                      <span className="!text-slate-950">Prompt ↵</span>
-                    </button>
+                      <span>Prompt</span>
+                      <ChevronRight className="w-3.5 h-3.5" strokeWidth={2} />
+                    </Button>
+                    <ScannerLaserLine active={isLaserSessionActive && scanState === 'BORROWER_FOUND'} />
                   </div>
                 </form>
 
@@ -1699,13 +2031,16 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                               </span>
                             </div>
                           </div>
-                          <button
+                          <Button
                             type="button"
+                            variant="default"
+                            size="xs"
                             disabled={isBlockedOverdue || isQuotaReached}
-                            className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] !text-slate-950 font-bold text-[11px] shrink-0 shadow-2xs"
+                            className="shrink-0"
                           >
-                            <span className="!text-slate-950">Select ↵</span>
-                          </button>
+                            <span>Select</span>
+                            <ChevronRight className="w-3 h-3" strokeWidth={2} />
+                          </Button>
                         </div>
                       ))}
                     </div>
@@ -1783,7 +2118,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                 ) : null}
                 <div className="absolute left-0 top-0 bottom-0 w-1.5 bg-[#C8963E] z-10" />
                 <div className="relative z-0 text-[10px] space-y-1">
-                  <span className="text-[8px] font-mono text-[#FFD147] font-bold">ULM LIBRARY</span>
+                  <span className="text-[8px] font-mono text-[#FFD147] font-bold">{shortCode} LIBRARY</span>
                   <p className="font-serif font-bold !text-white line-clamp-3">{foundBook.book_name}</p>
                 </div>
                 <span className="relative z-0 text-[8.5px] font-mono !text-[#FFD147]">
@@ -1803,7 +2138,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         {foundBook.language || 'English'}
                       </span>
                       <span className="font-mono text-xs text-[#B88228] dark:text-[#FFD147] font-bold">
-                        Dewey {foundBook.dewey_call_number || '000 ULM'}
+                        Dewey {foundBook.dewey_call_number || `000 ${shortCode}`}
                       </span>
                     </div>
                     <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white mt-1.5 font-serif">
@@ -1811,7 +2146,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                     </h3>
                     <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                       by <span className="font-semibold text-slate-900 dark:text-white">{foundBook.author}</span> ·{' '}
-                      {foundBook.publisher || 'ULM Press'} · {foundBook.edition || '1st Edition'} (
+                      {foundBook.publisher || `${shortCode} Press`} · {foundBook.edition || '1st Edition'} (
                       {foundBook.publication_year || 2026})
                     </p>
                   </div>
@@ -1872,7 +2207,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       ISBN &amp; Price
                     </span>
                     <p className="text-xs font-semibold text-slate-900 dark:text-white mt-0.5 font-mono truncate">
-                      {foundBook.isbn || '—'} · Rs. {foundBook.price || 0}
+                      {foundBook.isbn || '—'} · {formatLibraryCurrency(foundBook.price || 0, liveSettings)}
                     </p>
                   </div>
                 </div>
@@ -1890,34 +2225,43 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       </span>
                     </div>
                     <div className="space-y-1.5">
-                      {activeBookLoans.map(loan => (
-                        <div
-                          key={loan.id}
-                          className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white/80 dark:bg-[#140B24]/85 px-3.5 py-2.5 rounded-xl border border-rose-300/60 dark:border-rose-500/30"
-                        >
-                          <div>
-                            <span className="font-bold text-slate-900 dark:text-white">
-                              {loan.borrower_name}
-                            </span>
-                            <span className="text-slate-500 dark:text-slate-400 ml-2 font-mono">
-                              ({loan.student_id})
-                            </span>
+                      {activeBookLoans.map(loan => {
+                        const issueTime12h = formatLocalTime12h(loan.issue_time);
+                        return (
+                          <div
+                            key={loan.id}
+                            className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white/80 dark:bg-[#140B24]/85 px-3.5 py-2.5 rounded-xl border border-rose-300/60 dark:border-rose-500/30"
+                          >
+                            <div>
+                              <span className="font-bold text-slate-900 dark:text-white">
+                                {loan.borrower_name}
+                              </span>
+                              <span className="text-slate-500 dark:text-slate-400 ml-2 font-mono">
+                                ({loan.student_id})
+                              </span>
+                              {loan.issue_date && (
+                                <span className="text-slate-500 dark:text-slate-400 ml-2 font-mono text-[11px] tabular-nums">
+                                  · Issued {loan.issue_date}{issueTime12h ? ` · ${issueTime12h}` : ''}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-3">
+                              <span className="text-slate-600 dark:text-slate-300 font-mono">
+                                Due: <strong>{loan.due_date}</strong>
+                              </span>
+                              <Button
+                                type="button"
+                                variant="default"
+                                size="xs"
+                                onClick={() => handleInstantReturn(loan)}
+                              >
+                                <RotateCcw className="w-3 h-3" strokeWidth={2} />
+                                <span>Return Book Now</span>
+                              </Button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-3">
-                            <span className="text-slate-600 dark:text-slate-300 font-mono">
-                              Due: <strong>{loan.due_date}</strong>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleInstantReturn(loan)}
-                              className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 !text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer shadow-xs transition-all"
-                            >
-                              <RotateCcw className="w-3 h-3 !text-white" />
-                              <span className="!text-white">Return Book Now</span>
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1935,24 +2279,27 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       </span>
 
                       <div className="flex items-center gap-2">
-                        <button
+                        <Button
                           type="button"
+                          variant="secondary"
+                          size="xs"
                           onClick={() => setIsQuickCreatingAlmari(!isQuickCreatingAlmari)}
-                          className="px-2.5 py-1 rounded-lg bg-[#C8963E]/15 hover:bg-[#C8963E]/25 border border-[#C8963E]/35 text-[10.5px] font-bold text-[#9A6B1A] dark:text-[#FFD147] flex items-center gap-1 cursor-pointer transition-colors"
                         >
-                          <Plus className="w-3 h-3" />
+                          <Plus className="w-3 h-3" strokeWidth={2} />
                           <span>New Cupboard</span>
-                        </button>
-                        <button
+                        </Button>
+                        <Button
                           type="button"
+                          variant="ghost"
+                          size="icon-xs"
                           onClick={() => {
                             setIsPlacingInAlmari(false);
                             setPostReturnReshelveBanner(null);
                           }}
-                          className="text-slate-400 hover:text-slate-600 dark:hover:text-white cursor-pointer"
+                          aria-label="Close placement panel"
                         >
-                          <X className="w-4 h-4" />
-                        </button>
+                          <X className="w-4 h-4" strokeWidth={2} />
+                        </Button>
                       </div>
                     </div>
 
@@ -2014,12 +2361,14 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                               className="w-16 h-9 px-2 rounded-lg bg-white dark:bg-[#0D0718] border border-slate-300 dark:border-white/15 text-xs font-mono font-bold text-center text-slate-900 dark:text-white outline-none"
                               title="Number of Shelves"
                             />
-                            <button
+                            <Button
                               type="submit"
-                              className="flex-1 h-9 px-3 rounded-lg bg-gradient-to-r from-[#BC881B] to-[#D4A02A] !text-slate-950 font-bold text-xs cursor-pointer"
+                              variant="default"
+                              size="sm"
+                              className="flex-1"
                             >
                               Create
-                            </button>
+                            </Button>
                           </div>
                         </div>
                       </form>
@@ -2098,16 +2447,45 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       </div>
 
                       <div>
-                        <button
+                        <Button
                           type="button"
+                          variant="default"
+                          size="default"
                           onClick={() => executePlacementSave()}
-                          className="w-full sm:w-auto h-10 px-4 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] !text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-all whitespace-nowrap"
+                          className="w-full sm:w-auto whitespace-nowrap"
                         >
-                          <Check className="w-3.5 h-3.5 !text-slate-950" />
-                          <span className="!text-slate-950">Save Location ↵</span>
-                        </button>
+                          <Check className="w-3.5 h-3.5" strokeWidth={2} />
+                          <span>
+                            {selectedPlacementAlmariId === '__UNASSIGN__'
+                              ? 'Unassign Book'
+                              : foundBookCurrentPlacement.almari &&
+                                  activePlacementAlmari &&
+                                  (foundBookCurrentPlacement.almari.id !== activePlacementAlmari.id ||
+                                    foundBookCurrentPlacement.shelfNo !== selectedPlacementShelfNo)
+                                ? `Move to ${activePlacementAlmari.code}`
+                                : 'Save Location'}
+                          </span>
+                        </Button>
                       </div>
                     </div>
+
+                    {/* Strict Single-Cupboard Warning Banner when relocating an already-placed book */}
+                    {foundBookCurrentPlacement.almari &&
+                      selectedPlacementAlmariId !== '__UNASSIGN__' &&
+                      activePlacementAlmari &&
+                      (foundBookCurrentPlacement.almari.id !== activePlacementAlmari.id ||
+                        foundBookCurrentPlacement.shelfNo !== selectedPlacementShelfNo) && (
+                        <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/45 text-amber-900 dark:text-amber-200 text-[11px] font-semibold flex items-center gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-[#FFD147] shrink-0" />
+                          <span>
+                            Currently in{' '}
+                            <strong className="font-mono">
+                              {foundBookCurrentPlacement.almari.code} · Shelf {foundBookCurrentPlacement.shelfNo}
+                            </strong>
+                            . Clicking <strong>Move to {activePlacementAlmari.code}</strong> will relocate it and automatically remove it from the previous cupboard.
+                          </span>
+                        </div>
+                      )}
 
                     {/* Visual 1-Click Shelf Pills with Live Occupancy */}
                     {activePlacementAlmari && selectedPlacementAlmariId !== '__UNASSIGN__' && (
@@ -2202,24 +2580,31 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                     </div>
 
                     <form onSubmit={handleChainedStudentSubmit} className="flex flex-wrap sm:flex-nowrap gap-2">
-                      <input
-                        ref={chainedStudentInputRef}
-                        type="text"
-                        value={chainedStudentInput}
-                        onChange={e => {
-                          setChainedStudentInput(e.target.value);
-                          setChainedStudentError(null);
-                        }}
-                        placeholder="Scan student ID barcode (ULM...) or type Roll # / Name..."
-                        className="flex-1 min-w-0 h-10 px-3.5 rounded-xl bg-white/85 dark:bg-[#0D0718]/85 border border-slate-300 dark:border-white/15 text-xs text-slate-900 dark:text-white font-mono placeholder:text-slate-400 focus:outline-none focus:border-[#C8963E]"
-                      />
-                      <button
+                      <div className="relative overflow-hidden flex-1 min-w-0 rounded-xl">
+                        <input
+                          ref={chainedStudentInputRef}
+                          type="text"
+                          value={chainedStudentInput}
+                          onFocus={handleScannerInputFocus}
+                          onBlur={handleScannerInputBlur}
+                          onChange={e => {
+                            setChainedStudentInput(e.target.value);
+                            setChainedStudentError(null);
+                          }}
+                          placeholder={`Scan student ID barcode (${shortCode}...) or type Roll # / Name...`}
+                          className="w-full h-10 px-3.5 rounded-xl bg-white/85 dark:bg-[#0D0718]/85 border border-slate-300 dark:border-white/15 text-xs text-slate-900 dark:text-white font-mono placeholder:text-slate-400 focus:outline-none focus:border-[#C8963E]"
+                        />
+                        <ScannerLaserLine active={isLaserSessionActive && scanState === 'BOOK_FOUND'} />
+                      </div>
+                      <Button
                         type="submit"
-                        className="h-10 px-4 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] !text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer shadow-xs shrink-0"
+                        variant="default"
+                        size="default"
+                        className="shrink-0"
                       >
-                        <span className="!text-slate-950">Prompt Loan Time ↵</span>
-                        <ChevronRight className="w-3.5 h-3.5 !text-slate-950" />
-                      </button>
+                        <span>Prompt Loan Time</span>
+                        <ChevronRight className="w-3.5 h-3.5" strokeWidth={2} />
+                      </Button>
                     </form>
 
                     {chainedStudentError && (
@@ -2258,7 +2643,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                                 </p>
                               </div>
                               <span className="px-2 py-1 rounded-lg bg-[#C8963E]/20 text-[#9A6B1A] dark:text-[#FFD147] font-bold text-[10.5px] shrink-0">
-                                {strictlyBlocked ? 'Blocked' : elig.isQuotaReached ? 'Override ↵' : 'Issue ↵'}
+                                {strictlyBlocked ? 'Blocked' : elig.isQuotaReached ? 'Override' : 'Issue'}
                               </span>
                             </div>
                           );
@@ -2270,8 +2655,10 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
 
                 {/* Mode A Primary Action Buttons */}
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                  <button
+                  <Button
                     type="button"
+                    variant="default"
+                    size="default"
                     onClick={() => {
                       if (isFoundBookCheckedOut && activeBookLoans.length > 0) {
                         handleInstantReturn(activeBookLoans[0]);
@@ -2280,20 +2667,21 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         setIsPlacingInAlmari(false);
                       }
                     }}
-                    className={`px-4 py-2.5 rounded-xl text-xs font-bold tracking-wide flex items-center gap-2 transition-all cursor-pointer shadow-xs ${
-                      !isFoundBookCheckedOut
-                        ? 'bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] !text-slate-950'
-                        : 'bg-emerald-600 hover:bg-emerald-700 !text-white'
-                    }`}
                   >
-                    <ArrowRightLeft className={`w-4 h-4 ${!isFoundBookCheckedOut ? '!text-slate-950' : '!text-white'}`} />
-                    <span className={!isFoundBookCheckedOut ? '!text-slate-950' : '!text-white'}>
-                      {!isFoundBookCheckedOut ? '📤 Issue This Book' : '📥 Return Book Now'}
+                    {!isFoundBookCheckedOut ? (
+                      <ArrowRightLeft className="w-4 h-4" strokeWidth={2} />
+                    ) : (
+                      <RotateCcw className="w-4 h-4" strokeWidth={2} />
+                    )}
+                    <span>
+                      {!isFoundBookCheckedOut ? 'Issue This Book' : 'Return Book Now'}
                     </span>
-                  </button>
+                  </Button>
 
-                  <button
+                  <Button
                     type="button"
+                    variant={isPlacingInAlmari ? 'secondary' : 'outline'}
+                    size="default"
                     onClick={() => {
                       const nextOpen = !isPlacingInAlmari;
                       if (nextOpen) {
@@ -2302,41 +2690,41 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                       }
                       setIsPlacingInAlmari(nextOpen);
                     }}
-                    className={`px-4 py-2.5 rounded-xl border text-xs font-semibold tracking-wide flex items-center gap-2 transition-colors cursor-pointer ${
-                      isPlacingInAlmari
-                        ? 'bg-[#C8963E]/20 border-[#C8963E] text-slate-900 dark:text-[#FFD147]'
-                        : 'bg-white/65 hover:bg-white/90 dark:bg-white/10 dark:hover:bg-white/15 text-slate-800 dark:text-slate-200 border-slate-300/80 dark:border-white/15'
-                    }`}
                   >
-                    <Layers className="w-4 h-4 text-[#C8963E]" />
-                    <span>🗄️ Place in Almari &amp; Shelf</span>
-                  </button>
+                    <Layers className="w-4 h-4" strokeWidth={2} />
+                    <span>Place in Almari &amp; Shelf</span>
+                  </Button>
 
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="default"
                     onClick={() => onOpenBookDetails(foundBook.id)}
-                    className="px-3.5 py-2.5 rounded-xl bg-white/65 hover:bg-white/90 dark:bg-white/10 dark:hover:bg-white/15 text-slate-800 dark:text-slate-200 border border-slate-300/80 dark:border-white/15 text-xs font-semibold tracking-wide flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
-                    <Eye className="w-3.5 h-3.5" />
+                    <Eye className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>View Record</span>
-                  </button>
+                  </Button>
 
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="default"
                     onClick={() => onPrintBarcode(foundBook)}
-                    className="px-3.5 py-2.5 rounded-xl bg-white/65 hover:bg-white/90 dark:bg-white/10 dark:hover:bg-white/15 text-slate-800 dark:text-slate-200 border border-slate-300/80 dark:border-white/15 text-xs font-semibold tracking-wide flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
-                    <Printer className="w-3.5 h-3.5 text-[#C8963E]" />
+                    <Printer className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>Print Label</span>
-                  </button>
+                  </Button>
 
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="default"
                     onClick={resetScanner}
-                    className="px-3.5 py-2.5 rounded-xl hover:bg-white/60 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300 text-xs font-semibold ml-auto transition-colors cursor-pointer"
+                    className="ml-auto"
                   >
-                    ← Scan Another
-                  </button>
+                    <ArrowLeft className="w-3.5 h-3.5" strokeWidth={2} />
+                    <span>Scan Another</span>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -2362,33 +2750,36 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
-              <button
+              <Button
                 type="button"
+                variant="default"
+                size="sm"
                 onClick={() => onOpenAddBookWithBarcode(searchedBarcode || '')}
-                className="ulm-btn-tactile px-4 py-2 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] !text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
               >
-                <PlusCircle className="w-3.5 h-3.5 !text-slate-950" />
-                <span className="!text-slate-950">+ Register New Book</span>
-              </button>
+                <PlusCircle className="w-3.5 h-3.5" strokeWidth={2} />
+                <span>Register New Book</span>
+              </Button>
 
               {onOpenAddBorrower && (
-                <button
+                <Button
                   type="button"
+                  variant="secondary"
+                  size="sm"
                   onClick={() => onOpenAddBorrower()}
-                  className="ulm-btn-tactile px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 !text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
                 >
-                  <UserCheck className="w-3.5 h-3.5 !text-white" />
-                  <span className="!text-white">+ Register Member</span>
-                </button>
+                  <UserCheck className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>Register Member</span>
+                </Button>
               )}
 
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={resetScanner}
-                className="ulm-btn-tactile px-3.5 py-2 rounded-xl bg-white/65 hover:bg-white/90 dark:bg-white/10 dark:hover:bg-white/15 border border-slate-300/70 dark:border-white/15 text-slate-700 dark:text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
               >
                 Scan Again
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -2400,18 +2791,18 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         typeof document !== 'undefined' &&
         createPortal(
           <div
-            className="ulm-modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-900/20 dark:bg-slate-950/70 backdrop-blur-[10px] backdrop-saturate-150 overflow-y-auto"
+            className="ulm-modal-backdrop ulm-glass-backdrop fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md overflow-y-auto"
             onClick={() => setIsDurationSelectorOpen(false)}
           >
             <div
-              className="ulm-modal-dialog ulm-preserve-glass relative w-full max-w-md rounded-[26px] bg-gradient-to-br from-white/85 via-white/70 to-white/55 dark:from-[#1B1030]/92 dark:via-[#140B24]/88 dark:to-[#0E071B]/85 backdrop-blur-2xl backdrop-saturate-[180%] border border-white/85 dark:border-[#C8963E]/40 p-5 sm:p-6 shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.9),0_24px_60px_rgba(15,23,42,0.25)] dark:shadow-[inset_1.5px_1.5px_2px_rgba(255,255,255,0.22),0_24px_60px_rgba(0,0,0,0.65)] text-slate-900 dark:text-white space-y-5"
+              className="ulm-modal-dialog ulm-glass-modal-65 relative w-full max-w-md rounded-[26px] p-5 sm:p-6 text-slate-900 dark:text-white space-y-5"
               onClick={e => e.stopPropagation()}
             >
               {/* Header */}
-              <div className="flex items-start justify-between gap-3 border-b border-slate-300/60 dark:border-white/10 pb-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-xl bg-[#C8963E]/15 border border-[#C8963E]/40 flex items-center justify-center text-[#C8963E] shrink-0">
-                    <Clock className="w-5 h-5" />
+              <div className="flex items-start justify-between gap-3 border-b border-slate-300/70 dark:border-white/12 pb-3.5">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                    <Clock className="w-4 h-4" strokeWidth={2} />
                   </div>
                   <div>
                     <h3
@@ -2425,13 +2816,15 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                     </p>
                   </div>
                 </div>
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-sm"
                   onClick={() => setIsDurationSelectorOpen(false)}
-                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                  aria-label="Close"
                 >
-                  <X className="w-5 h-5" />
-                </button>
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
 
               {/* Book & Borrower Summary */}
@@ -2528,14 +2921,16 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                     className="font-mono font-bold text-slate-900 dark:text-white text-sm"
                     style={{ fontFamily: "'Space Grotesk', monospace" }}
                   >
-                    {new Date(Date.now() + Math.max(1, selectedDurationDays) * 86400000).toISOString().split('T')[0]}
+                    {addDaysToLocalIso(getLocalTodayIso(), Math.max(1, selectedDurationDays))}
                   </span>
                 </div>
                 <div className="text-right">
                   <span className="text-[10px] font-mono text-slate-600 dark:text-slate-400 block">
                     Overdue Fine
                   </span>
-                  <span className="font-bold text-rose-600 dark:text-rose-400">Rs. {liveFineRate} / day</span>
+                  <span className="font-bold text-rose-600 dark:text-rose-400">
+                    {formatLibraryCurrency(liveFineRate, liveSettings)} / day
+                  </span>
                 </div>
               </div>
 
@@ -2581,28 +2976,30 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
               })()}
 
               {/* Modal Footer Actions */}
-              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-300/60 dark:border-white/10">
-                <button
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-300/70 dark:border-white/12">
+                <Button
                   type="button"
+                  variant="outline"
+                  size="default"
                   onClick={() => setIsDurationSelectorOpen(false)}
-                  className="px-4 h-10 rounded-xl bg-white/65 hover:bg-white/90 dark:bg-white/10 dark:hover:bg-white/15 border border-slate-300/70 dark:border-white/15 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
                 >
                   Cancel
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
+                  variant="default"
+                  size="default"
                   disabled={
                     isSubmittingLoan ||
                     (checkBorrowerEligibility(pendingDurationTarget.borrower).isQuotaReached && !quotaOverrideChecked)
                   }
                   onClick={handleConfirmIssueLoan}
-                  className="px-5 h-10 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] disabled:opacity-45 disabled:cursor-not-allowed !text-slate-950 font-bold text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shadow-md transition-all"
                 >
-                  <Check className="w-4 h-4 !text-slate-950" />
-                  <span className="!text-slate-950">
-                    {checkBorrowerEligibility(pendingDurationTarget.borrower).isQuotaReached ? 'Confirm Override Issue ↵' : 'Confirm Issue ↵'}
+                  <Check className="w-4 h-4" strokeWidth={2} />
+                  <span>
+                    {checkBorrowerEligibility(pendingDurationTarget.borrower).isQuotaReached ? 'Confirm Override Issue' : 'Confirm Issue'}
                   </span>
-                </button>
+                </Button>
               </div>
             </div>
           </div>,

@@ -62,6 +62,17 @@ export async function idbGet<T>(key: string): Promise<T | null> {
   });
 }
 
+export async function idbDelete(key: string): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  const db = await openLibraryDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 export async function idbClearAll(): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   const db = await openLibraryDB();

@@ -5,6 +5,8 @@ import { LibraryStorage, reconcileBooksWithLoans } from './storage';
 import { computeSortKey, computeSearchText } from '../utils/urduUtils';
 import { updateHeavyTaskProgress } from '../utils/heavyTaskRunner';
 import { computeBookSearchKey } from './indexedDbStorage';
+import { getLocalTodayIso } from '../utils/circulationRules';
+import { getSanitizedShortCode } from '../utils/themeTransition';
 
 const MASTER_PLACEMENTS_KEY = 'ulm_almari_placements_master_v3';
 
@@ -169,7 +171,10 @@ export class AccessionSeriesEngine {
 
     const newCopies: Book[] = [];
     const nowIso = new Date().toISOString().replace('T', ' ').substring(0, 19);
-    const todayDate = new Date().toISOString().split('T')[0];
+    const todayDate = getLocalTodayIso();
+    const sysSettings = LibraryStorage.getSettings();
+    const shortCode = getSanitizedShortCode() || 'LIB';
+    const defaultPlace = (sysSettings.campus_address || '').trim();
 
     // Check if user explicitly typed a custom non-0092 barcode
     const rawCustomBc = (params.preferredStartBarcode || '').trim();
@@ -202,12 +207,12 @@ export class AccessionSeriesEngine {
       const cleanAuthor = (
         params.baseBook.author ||
         template.author ||
-        'ULM Library Collection'
+        'General Collection'
       ).trim();
       const cleanPublisher = (
         params.baseBook.publisher ||
         template.publisher ||
-        'ULM Press'
+        'Academic Press'
       ).trim();
       const cleanCategory = (
         params.baseBook.category ||
@@ -221,7 +226,7 @@ export class AccessionSeriesEngine {
         params.baseBook.dewey_call_number ||
         params.baseBook.dewey_call_no ||
         template.dewey_call_number ||
-        '005.133 ULM'
+        `005.133 ${shortCode}`
       ).trim();
 
       const newCopy: Book = {
@@ -242,8 +247,8 @@ export class AccessionSeriesEngine {
           Number(params.baseBook.publication_year || template.publication_year) ||
           new Date().getFullYear(),
         publisher: cleanPublisher,
-        place: (params.baseBook.place || params.baseBook.place_of_pub || template.place || 'Lakki Marwat').trim(),
-        place_of_pub: (params.baseBook.place_of_pub || params.baseBook.place || template.place_of_pub || 'Lakki Marwat').trim(),
+        place: (params.baseBook.place || params.baseBook.place_of_pub || template.place || defaultPlace).trim(),
+        place_of_pub: (params.baseBook.place_of_pub || params.baseBook.place || template.place_of_pub || defaultPlace).trim(),
         pages: Number(params.baseBook.pages ?? template.pages ?? 320),
         total_pages: Number(params.baseBook.total_pages ?? params.baseBook.pages ?? template.pages ?? 320),
         binding: params.baseBook.binding || template.binding || 'HB',
@@ -419,7 +424,7 @@ export class AccessionSeriesEngine {
               title: copy.book_name,
               author: copy.author,
               publisher: copy.publisher,
-              place: copy.place || 'Lakki Marwat',
+              place: copy.place || '',
               publication_year: String(copy.publication_year || ''),
               publicationYear: String(copy.publication_year || ''),
               edition: copy.edition,
@@ -463,7 +468,7 @@ export class AccessionSeriesEngine {
         title: copy.book_name,
         author: copy.author,
         publisher: copy.publisher,
-        place: copy.place || 'Lakki Marwat',
+        place: copy.place || '',
         publication_year: String(copy.publication_year || ''),
         edition: copy.edition,
         pages: String(copy.pages || '320'),
@@ -540,7 +545,10 @@ export async function importBooksInChunks(
 
   const newlyCreatedCopies: Book[] = [];
   const nowIso = new Date().toISOString().replace('T', ' ').substring(0, 19);
-  const todayDate = new Date().toISOString().split('T')[0];
+  const todayDate = getLocalTodayIso();
+  const sysSettings = LibraryStorage.getSettings();
+  const shortCode = getSanitizedShortCode() || 'LIB';
+  const defaultPlace = (sysSettings.campus_address || '').trim();
 
   for (let start = 0; start < total; start += CHUNK_SIZE) {
     const end = Math.min(start + CHUNK_SIZE, total);
@@ -552,7 +560,7 @@ export async function importBooksInChunks(
       ).trim();
       if (!title) continue;
 
-      const author = String(row.author || row['Author'] || 'ULM Library Collection').trim();
+      const author = String(row.author || row['Author'] || 'General Collection').trim();
       const isbn = String(row.isbn || row['ISBN'] || '').trim();
       const category = String(
         row.category || row.discipline || row['Discipline'] || row['Category'] || 'General'
@@ -561,7 +569,7 @@ export async function importBooksInChunks(
       const edition = String(row.edition || row['Edition'] || '1st Edition').trim();
       const pubYear =
         Number(row.year || row.publication_year || row['Year']) || new Date().getFullYear();
-      const publisher = String(row.publisher || row['Publisher'] || 'ULM Press').trim();
+      const publisher = String(row.publisher || row['Publisher'] || 'Academic Press').trim();
 
       const copiesCount = Math.max(
         1,
@@ -632,7 +640,7 @@ export async function importBooksInChunks(
         sibEntry.count += 1;
         const copyNo = sibEntry.count;
 
-        const deweyCall = String(row.dewey_call_number || row.call_number || '005.133 ULM');
+        const deweyCall = String(row.dewey_call_number || row.call_number || `005.133 ${shortCode}`);
         const almariCode = resolvedAlmari ? resolvedAlmari.code : '';
         const shelfLabel =
           resolvedAlmari && resolvedShelfNo > 0
@@ -654,8 +662,8 @@ export async function importBooksInChunks(
           edition,
           publication_year: pubYear,
           publisher,
-          place: 'Lakki Marwat',
-          place_of_pub: 'Lakki Marwat',
+          place: String(row.place || row.place_of_pub || defaultPlace).trim(),
+          place_of_pub: String(row.place_of_pub || row.place || defaultPlace).trim(),
           pages: Number(row.pages || 320) || 320,
           total_pages: Number(row.pages || 320) || 320,
           binding: String(row.binding || 'HB'),
@@ -753,7 +761,10 @@ export function importRowsWithSequentialBarcodes(
   let cursorAcc = nextAccession;
   const newlyCreatedCopies: Book[] = [];
   const nowIso = new Date().toISOString().replace('T', ' ').substring(0, 19);
-  const todayDate = new Date().toISOString().split('T')[0];
+  const todayDate = getLocalTodayIso();
+  const sysSettings = LibraryStorage.getSettings();
+  const shortCode = getSanitizedShortCode() || 'LIB';
+  const defaultPlace = (sysSettings.campus_address || '').trim();
 
   for (let idx = 0; idx < importedRows.length; idx++) {
     const row = importedRows[idx];
@@ -762,7 +773,7 @@ export function importRowsWithSequentialBarcodes(
     ).trim();
     if (!title) continue;
 
-    const author = String(row.author || row['Author'] || 'ULM Library Collection').trim();
+    const author = String(row.author || row['Author'] || 'General Collection').trim();
     const category = String(
       row.category || row.discipline || row['Discipline'] || row['Category'] || 'General'
     ).trim();
@@ -771,7 +782,7 @@ export function importRowsWithSequentialBarcodes(
     const edition = String(row.edition || row['Edition'] || '1st Edition').trim();
     const pubYear =
       Number(row.year || row.publication_year || row['Year']) || new Date().getFullYear();
-    const publisher = String(row.publisher || row['Publisher'] || 'ULM Press').trim();
+    const publisher = String(row.publisher || row['Publisher'] || 'Academic Press').trim();
 
     const copiesCount = Math.max(
       1,
@@ -819,15 +830,15 @@ export function importRowsWithSequentialBarcodes(
         edition,
         publication_year: pubYear,
         publisher,
-        place: 'Lakki Marwat',
-        place_of_pub: 'Lakki Marwat',
+        place: String(row.place || row.place_of_pub || defaultPlace).trim(),
+        place_of_pub: String(row.place_of_pub || row.place || defaultPlace).trim(),
         pages: 320,
         total_pages: 320,
         binding: 'HB',
         price: 850,
         price_pkr: 850,
-        dewey_call_number: '005.133 ULM',
-        dewey_call_no: '005.133 ULM',
+        dewey_call_number: `005.133 ${shortCode}`,
+        dewey_call_no: `005.133 ${shortCode}`,
         title_sort: computeSortKey(title),
         author_sort: computeSortKey(author),
         search_text: `${title} ${author} ${publisher} ${category} ${barcodeStr} ${isbn}`.toLowerCase(),

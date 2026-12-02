@@ -1,26 +1,22 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { 
-  Building2, 
-  Plus, 
-  Edit3, 
-  Trash2, 
-  Save, 
-  X, 
-  Check, 
-  AlertTriangle, 
-  CheckCircle2, 
-  Layers, 
-  Sparkles,
-  Info,
+import {
+  Building2,
+  Plus,
+  Pencil,
+  Trash2,
+  Save,
+  X,
+  Check,
+  AlertTriangle,
   Lock,
-  Unlock,
 } from 'lucide-react';
 import { Almari, BookGroup } from '../../types/library';
 import { AlmariService } from '../../services/almariService';
 import { LibraryStorage } from '../../services/storage';
 import { DeleteAlmariModal } from '../modals/DeleteAlmariModal';
 import { notifyGlassToast } from '../ui/LiquidGlassToast';
+import { Button } from '../ui/cnippet-button';
 
 interface AlmarisSettingsTabProps {
   onAlmarisChanged?: () => void;
@@ -192,20 +188,9 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
       {/* Sub-Section A: Sleek Collapsible Unassigned Book Groups Status Bar (hidden when 0 book groups) */}
       {groups.length > 0 && groupsWithNoAlmari.length > 0 && (
         <div className="rounded-2xl px-4 py-3 bg-amber-500/[0.07] border border-amber-400/30">
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => setShowUnassignedGroups(prev => !prev)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                setShowUnassignedGroups(prev => !prev);
-              }
-            }}
-            className="flex items-center justify-between gap-3 cursor-pointer select-none !min-h-0"
-          >
+          <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <span className="text-[12px] font-semibold text-amber-800 dark:text-amber-200 whitespace-nowrap">
                 {groupsWithNoAlmari.length} Unassigned Book {groupsWithNoAlmari.length === 1 ? 'Group' : 'Groups'}
               </span>
@@ -213,9 +198,15 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
                 · Auto-slotted by discipline until linked to an Almari
               </span>
             </div>
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/75 dark:bg-white/[0.06] border border-amber-400/35 ulm-kpi-label text-[11px] font-semibold text-amber-800 dark:text-amber-200 whitespace-nowrap shrink-0">
-              {showUnassignedGroups ? 'Hide ▴' : 'Show Groups ▾'}
-            </span>
+            <Button
+              type="button"
+              variant="light-white"
+              size="xs"
+              onClick={() => setShowUnassignedGroups(prev => !prev)}
+              className="shrink-0 whitespace-nowrap"
+            >
+              {showUnassignedGroups ? 'Hide' : 'Show'}
+            </Button>
           </div>
 
           {showUnassignedGroups && (
@@ -223,14 +214,14 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
               {groupsWithNoAlmari.map(g => (
                 <span
                   key={g.id}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/75 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/[0.12] ulm-kpi-label text-[11px] font-medium text-slate-800 dark:text-slate-200"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/85 dark:bg-white/[0.06] border border-slate-200/90 dark:border-white/12 ulm-kpi-label text-[11px] font-semibold text-slate-800 dark:text-slate-200"
                 >
                   <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    className="w-1.5 h-1.5 rounded-[2px] shrink-0"
                     style={{ backgroundColor: g.color }}
                   />
                   <span>{g.name_en}</span>
-                  <span className="text-slate-400 dark:text-slate-400 font-urdu text-[11px]" dir="auto">
+                  <span className="text-slate-500 dark:text-slate-400 font-urdu text-[11px] font-normal" dir="auto">
                     ({g.name_ur})
                   </span>
                 </span>
@@ -243,8 +234,8 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
       {/* Header & Add Button */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200/70 dark:border-white/[0.09]">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-amber-500/12 dark:bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0">
-            <Building2 className="w-4 h-4" />
+          <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300">
+            <Building2 className="w-[18px] h-[18px] stroke-[1.9]" />
           </div>
           <div>
             <h3 className="font-['Plus_Jakarta_Sans'] text-[15px] font-bold text-slate-900 dark:text-white leading-tight">
@@ -255,34 +246,36 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
             </p>
           </div>
         </div>
-        <button
+        <Button
           type="button"
+          variant="default"
+          size="sm"
           onClick={() => {
             const nextNum = almaris.length + 1;
             setNewCode(`A-${String(nextNum).padStart(2, '0')}`);
             setIsAdding(true);
           }}
-          className="h-9 px-4 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-[12px] rounded-xl transition-all inline-flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm whitespace-nowrap"
+          className="shrink-0 whitespace-nowrap"
         >
-          <Plus className="w-3.5 h-3.5" />
-          <span>+ Add New Almari</span>
-        </button>
+          <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+          <span>Add New Almari</span>
+        </Button>
       </div>
 
       {/* Add New Almari Full-Viewport Portal Modal */}
       {isAdding && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center p-4 sm:p-6 bg-slate-900/35 dark:bg-[#090514]/80 backdrop-blur-xl backdrop-saturate-[180%] animate-in fade-in duration-150"
+          className="ulm-modal-backdrop ulm-glass-backdrop fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md animate-in fade-in duration-150"
           onClick={() => setIsAdding(false)}
         >
           <div
-            className="ulm-preserve-glass relative w-full max-w-2xl rounded-[26px] p-6 bg-gradient-to-br from-white/95 via-white/90 to-white/85 dark:from-[#170F2A]/95 dark:via-[#120B22]/90 dark:to-[#0D0819]/90 backdrop-blur-2xl backdrop-saturate-[200%] border border-slate-200/90 dark:border-white/[0.16] shadow-[0_24px_64px_rgba(15,23,42,0.28)] dark:shadow-[0_24px_64px_rgba(0,0,0,0.65)] space-y-4 max-h-[90vh] overflow-y-auto"
+            className="ulm-modal-dialog ulm-glass-modal-65 relative w-full max-w-2xl rounded-[26px] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 border-b border-slate-200/80 dark:border-white/[0.10]">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400">
-                  <Plus className="w-4 h-4" />
+                <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                  <Plus className="w-4 h-4" strokeWidth={2} />
                 </div>
                 <div>
                   <h4 className="font-['Plus_Jakarta_Sans'] text-[15px] font-bold text-slate-900 dark:text-white">
@@ -293,13 +286,15 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
                   </p>
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon-sm"
                 onClick={() => setIsAdding(false)}
-                className="w-8 h-8 rounded-xl bg-slate-100/80 hover:bg-slate-200/80 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-200/80 dark:border-white/[0.10] flex items-center justify-center text-slate-500 dark:text-slate-300 cursor-pointer"
+                aria-label="Close modal"
               >
-                <X className="w-4 h-4" />
-              </button>
+                <X className="w-4 h-4" strokeWidth={2} />
+              </Button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
@@ -411,21 +406,24 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
             </div>
 
             <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-200/80 dark:border-white/[0.10]">
-              <button
+              <Button
                 type="button"
+                variant="light-white"
+                size="sm"
                 onClick={() => setIsAdding(false)}
-                className="h-9 px-4 bg-white/70 hover:bg-white dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-300/80 dark:border-white/[0.12] text-slate-700 dark:text-slate-200 text-[12px] font-bold rounded-xl cursor-pointer"
               >
                 Cancel
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
+                variant="default"
+                size="sm"
                 onClick={handleSaveAdd}
                 disabled={!newCode.trim() || !newNameEn.trim()}
-                className="h-9 px-4 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 text-[12px] font-bold rounded-xl disabled:opacity-50 cursor-pointer shadow-sm"
               >
-                Save Almari
-              </button>
+                <Save className="w-3.5 h-3.5" strokeWidth={2} />
+                <span>Save Almari</span>
+              </Button>
             </div>
           </div>
         </div>,
@@ -436,8 +434,8 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
       <div className="flex-1 rounded-2xl bg-white/65 dark:bg-white/[0.03] border border-slate-200/85 dark:border-white/[0.10] overflow-hidden flex flex-col">
         {almaris.length === 0 ? (
           <div className="flex-1 min-h-[220px] flex flex-col items-center justify-center p-8 text-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400">
-              <Building2 className="w-5 h-5" />
+            <div className="w-11 h-11 rounded-2xl bg-violet-600/10 border border-violet-600/20 text-violet-800 dark:bg-amber-400/12 dark:border-amber-400/25 dark:text-amber-300 flex items-center justify-center">
+              <Building2 className="w-5 h-5 stroke-[1.9]" />
             </div>
             <div className="space-y-1 max-w-xs">
               <p className="font-['Plus_Jakarta_Sans'] text-[13.5px] font-bold text-slate-900 dark:text-white">
@@ -447,24 +445,25 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
                 Add your library&apos;s physical cupboards and shelf capacities to organize book placements.
               </p>
             </div>
-            <button
+            <Button
               type="button"
+              variant="default"
+              size="sm"
               onClick={() => {
                 setNewCode('A-01');
                 setIsAdding(true);
               }}
-              className="h-9 px-3.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-[12px] rounded-xl transition-all inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>+ Add New Almari</span>
-            </button>
+              <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+              <span>Add New Almari</span>
+            </Button>
           </div>
         ) : (
         <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
           <table className="w-full text-left border-collapse">
             <thead className="sticky top-0 z-10 bg-slate-100/95 dark:bg-[#150E26]/95 backdrop-blur-md">
               <tr className="border-b border-slate-200/80 dark:border-white/[0.10] text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                <th className="py-3 px-4 w-20 text-center whitespace-nowrap">Code</th>
+                <th className="py-3 px-4 w-24 text-center whitespace-nowrap">Code</th>
                 <th className="py-3 px-4 whitespace-nowrap">Almari Name &amp; Location</th>
                 <th className="py-3 px-4 whitespace-nowrap">Shelves &amp; Capacity</th>
                 <th className="py-3 px-4 whitespace-nowrap">Assigned Book Groups</th>
@@ -481,18 +480,20 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
                 const pct = totalCap > 0 ? Math.round((currentBooksCount / totalCap) * 100) : 0;
 
                 return (
-                  <tr key={alm.id} className="hover:bg-white/70 dark:hover:bg-white/[0.04] transition-colors">
+                  <tr key={alm.id} className="hover:bg-slate-900/[0.03] dark:hover:bg-white/[0.035] transition-colors">
                     {/* Code */}
-                    <td className="py-2 px-3 text-center font-['JetBrains_Mono'] font-bold text-amber-700 dark:text-amber-300">
+                    <td className="py-2.5 px-3 text-center whitespace-nowrap">
                       {isEditing ? (
                         <input
                           type="text"
                           value={editCode}
                           onChange={e => setEditCode(e.target.value)}
-                          className="w-16 h-7 px-1 bg-white dark:bg-white/[0.06] border border-slate-300 dark:border-white/15 rounded-lg text-[11px] text-center font-['JetBrains_Mono'] text-slate-900 dark:text-white"
+                          className="ulm-compact-control w-16 h-7 px-1 bg-white dark:bg-white/[0.06] border border-slate-300 dark:border-white/15 rounded-lg text-[11px] text-center font-['JetBrains_Mono'] text-slate-900 dark:text-white"
                         />
                       ) : (
-                        alm.code
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-md font-['JetBrains_Mono'] text-xs font-bold whitespace-nowrap bg-violet-600/10 text-violet-800 border border-violet-600/20 dark:bg-amber-400/15 dark:text-amber-300 dark:border-amber-400/30">
+                          {alm.code}
+                        </span>
                       )}
                     </td>
 
@@ -661,44 +662,53 @@ export const AlmarisSettingsTab: React.FC<AlmarisSettingsTabProps> = ({ onAlmari
                     </td>
 
                     {/* Actions */}
-                    <td className="py-2 px-3 text-right">
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
                       {isEditing ? (
-                        <div className="flex items-center justify-end gap-1">
-                          <button
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <Button
                             type="button"
+                            variant="default"
+                            size="icon-sm"
                             onClick={handleSaveEdit}
-                            className="p-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] flex items-center cursor-pointer"
                             title="Save Almari changes"
+                            aria-label="Save Almari changes"
                           >
-                            <Check className="w-3.5 h-3.5" />
-                          </button>
-                          <button
+                            <Check className="w-4 h-4" />
+                          </Button>
+                          <Button
                             type="button"
+                            variant="light-white"
+                            size="icon-sm"
                             onClick={() => setEditingAlmariId(null)}
-                            className="p-1.5 bg-slate-200 hover:bg-slate-300 dark:bg-white/10 text-slate-700 dark:text-slate-300 rounded-lg text-[11px] cursor-pointer"
                             title="Cancel"
+                            aria-label="Cancel"
                           >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
+                            <X className="w-4 h-4" />
+                          </Button>
                         </div>
                       ) : (
-                        <div className="flex items-center justify-end gap-1">
-                          <button
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <Button
                             type="button"
+                            variant="ghost"
+                            size="icon-sm"
                             onClick={() => handleStartEdit(alm)}
-                            className="p-1.5 text-slate-500 hover:text-amber-600 dark:hover:text-amber-300 hover:bg-slate-100 dark:hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
                             title="Edit Almari"
+                            aria-label={`Edit ${alm.code}`}
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
+                            <Pencil className="w-4 h-4" />
+                          </Button>
+                          <Button
                             type="button"
+                            variant="ghost"
+                            size="icon-sm"
                             onClick={() => handleDelete(alm)}
-                            className="p-1.5 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors cursor-pointer"
+                            className="hover:bg-rose-500/15 hover:text-rose-500 dark:hover:text-rose-300"
                             title="Delete Almari"
+                            aria-label={`Delete ${alm.code}`}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                            <Trash2 className="w-4 h-4" />
+                          </Button>
                         </div>
                       )}
                     </td>

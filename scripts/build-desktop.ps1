@@ -1,5 +1,5 @@
 # =====================================================================
-#  UNIVERSITY OF LAKKI MARWAT — CENTRAL CAMPUS LIBRARY MANAGEMENT SYSTEM
+#  DIGITAL LIBRARY MANAGEMENT SYSTEM
 #  Standalone 100% Offline Windows Desktop Application Builder (.exe)
 #  C# .NET 8 WPF + WebView2 Host Mapped to https://app.local/
 # =====================================================================
@@ -7,7 +7,7 @@
 $ErrorActionPreference = "Stop"
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host " UNIVERSITY OF LAKKI MARWAT — CENTRAL CAMPUS LIBRARY (ULM-LMS)" -ForegroundColor Yellow
+Write-Host " DIGITAL LIBRARY MANAGEMENT SYSTEM — DESKTOP EDITION" -ForegroundColor Yellow
 Write-Host " 100% Offline Windows Desktop (.exe) Builder (C# .NET 8 + WebView2)" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host ""
@@ -40,12 +40,12 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# 3. Generate Multi-Resolution Windows Icon (app.ico: 16, 32, 48, 64, 128, 256) from public/image_0.png
+# 3. Generate Multi-Resolution Windows Icon (icon.ico: 16, 32, 48, 64, 128, 256) from public/image_0.png
 $CrestPngPath = if (Test-Path "public/image_0.png") { "public/image_0.png" } elseif (Test-Path "public/ulm-crest.png") { "public/ulm-crest.png" } else { $null }
-$IcoOutputPath = "windows-desktop/app.ico"
+$IcoOutputPath = "windows-desktop/icon.ico"
 
 if ($CrestPngPath) {
-    Write-Host "[STEP 3/4] Generating multi-size Windows icon (app.ico) from ULM 2017 Crest ($CrestPngPath)..." -ForegroundColor Green
+    Write-Host "[STEP 3/4] Generating multi-size Windows icon (icon.ico) from ($CrestPngPath)..." -ForegroundColor Green
     try {
         Add-Type -AssemblyName System.Drawing
         $srcBitmap = [System.Drawing.Bitmap]::new((Resolve-Path $CrestPngPath).Path)
@@ -98,7 +98,7 @@ if ($CrestPngPath) {
         $bw.Close()
         $fs.Close()
     } catch {
-        Write-Warning "Note: Could not regenerate app.ico via System.Drawing ($_). Continuing with existing icon configuration."
+        Write-Warning "Note: Could not regenerate icon.ico via System.Drawing ($_). Continuing with existing icon configuration."
     }
 }
 
@@ -119,7 +119,7 @@ if ($LASTEXITCODE -ne 0) {
 dotnet publish windows-desktop/UniversityOfLakkiMarwatLMS.Desktop.csproj `
     -c Release `
     -r win-x64 `
-    --self-contained false `
+    --self-contained true `
     /p:PublishSingleFile=true `
     -o dist-desktop
 
@@ -138,7 +138,7 @@ Copy-Item -Recurse -Force "dist" $PublishedWwwRoot
 Write-Host ""
 Write-Host "=====================================================================" -ForegroundColor Green
 Write-Host " [SUCCESS] Standalone Offline Windows Desktop (.exe) Built!" -ForegroundColor Yellow
-Write-Host " Executable : dist-desktop\UniversityOfLakkiMarwatLMS.exe" -ForegroundColor White
+Write-Host " Executable : dist-desktop\DigitalLibrarySystem.exe" -ForegroundColor White
 Write-Host " Offline Web: dist-desktop\wwwroot (Mapped to https://app.local/)" -ForegroundColor White
 Write-Host "=====================================================================" -ForegroundColor Green
 Write-Host ""

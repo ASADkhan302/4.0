@@ -1,6 +1,6 @@
 import React from 'react';
 import { Borrower } from '../../types/library';
-import { ULM_OFFICIAL_CREST_SRC } from '../../constants/ulmOfficialAssets';
+import { getActiveUniversityLogo, useInstitutionalIdentity } from '../../utils/themeTransition';
 import {
   UlmSmartIdCard,
   CardMemberData,
@@ -25,6 +25,8 @@ export const MemberCard: React.FC<MemberCardProps> = ({
   watermarkAlpha = 6.5,
   className = '',
 }) => {
+  const identity = useInstitutionalIdentity();
+  const activeLogoSrc = getActiveUniversityLogo(identity);
   const resolvedData = cardData || borrowerToCardMemberData(member);
 
   const cardWidth = side === 'both' ? 428 * 2 + 32 : 428;
@@ -56,7 +58,7 @@ export const MemberCard: React.FC<MemberCardProps> = ({
       <div style={innerScaleStyle}>
         <UlmSmartIdCard
           data={resolvedData}
-          crestUrl={ULM_OFFICIAL_CREST_SRC}
+          crestUrl={activeLogoSrc}
           watermarkAlpha={watermarkAlpha}
           side={side}
         />

@@ -23,22 +23,45 @@ import {
   Minimize2,
   Calendar,
   Check,
+  X,
+  ArrowRight,
 } from 'lucide-react';
+import { Button } from './ui/cnippet-button';
+import { TwinOrbit } from './ui/twin-orbit';
 import jsPDF from 'jspdf';
 import html2canvas from 'html2canvas';
 import { Book, Borrower, Transaction, NavigationTab } from '../types/library';
 import { LibraryStorage } from '../services/storage';
 import { SharedCountService, LibraryCounts } from '../services/sharedCountService';
+import {
+  UnlimitedStorageDriver,
+  type LibraryStatsCounters,
+} from '../services/unlimitedStorageDriver';
 import { SharedCsvWriter } from '../utils/csvWriter';
 import { StatusPill } from './shared/StatusPill';
-import { ULM_OFFICIAL_CREST_DATA_URI } from '../constants/ulmOfficialCrest';
-import { useInstitutionalIdentity } from '../utils/themeTransition';
+import {
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  useInstitutionalIdentity,
+  useSystemSettings,
+} from '../utils/themeTransition';
 import {
   drawSmartPdfText,
+  escapeHtml,
   openPrintablePdfDocument,
   printIsolatedHtml,
   saveJsPdfDocument,
 } from '../services/printAndPdfEngine';
+import {
+  computeLoanFine,
+  computeOverdueDays,
+  formatLibraryCurrency,
+  formatLocalTime12h,
+  getEffectiveFinePerDay,
+  getLocalDateOffsetIso,
+  getLocalTodayIso,
+} from '../utils/circulationRules';
+import { useLocalTodayIso } from '../hooks/useLiveLocalClock';
 import { LiquidPillOverlay } from './ui/liquid-pill-physics';
 import { notifyGlassToast } from './ui/LiquidGlassToast';
 import {
@@ -105,7 +128,19 @@ function MiniShareBar({ ratio }: { ratio: number }) {
   );
 }
 
-const DONUT_COLORS = ['#541A72', '#C8963E', '#10B981', '#3B82F6', '#F59E0B', '#EC4899', '#8B5CF6', '#14B8A6'];
+const DONUT_COLORS = [
+  '#7E22CE', '#F59E0B', '#10B981', '#3B82F6',
+  '#EC4899', '#14B8A6', '#8B5CF6', '#F97316',
+  '#06B6D4', '#84CC16', '#E11D48', '#6366F1',
+  '#D97706', '#059669', '#A855F7', '#0EA5E9',
+];
+
+function formatSharePct(count: number, denominator: number): number {
+  if (denominator <= 0 || count <= 0) return 0;
+  const rawPct = (count / denominator) * 100;
+  if (rawPct >= 1) return Math.round(rawPct);
+  return Math.max(0.1, Number(rawPct.toFixed(1)));
+}
 
 const PERIOD_OPTIONS: { value: TimePeriod; label: string }[] = [
   { value: 'all', label: 'All Records' },
@@ -125,6 +160,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   onOpenBorrowerDetails,
 }) => {
   const identity = useInstitutionalIdentity();
+  const liveSettings = useSystemSettings();
+  const activeLogoSrc = getActiveUniversityLogo(identity);
+  const shortCode = getSanitizedShortCode(identity);
+  const liveFineRate = getEffectiveFinePerDay(liveSettings);
   const [selectedPeriod, setSelectedPeriod] = useState<TimePeriod>('all');
   const [isPeriodMenuOpen, setIsPeriodMenuOpen] = useState(false);
   const [chartRange, setChartRange] = useState<'7d' | '30d' | 'all'>('30d');
@@ -141,6 +180,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const consoleTabSwitcherRef = useRef<HTMLDivElement | null>(null);
   const consoleTabItemRefs = useRef<Record<string, HTMLElement | null>>({});
   const [isFullLedgerExpanded, setIsFullLedgerExpanded] = useState(false);
+  const [isHoldingsExpanded, setIsHoldingsExpanded] = useState(false);
+  const [unlimitedStats, setUnlimitedStats] = useState<LibraryStatsCounters | null>(null);
+  const [auditRefreshTick, setAuditRefreshTick] = useState(0);
 
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
@@ -220,21 +262,58 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     };
   }, [isPeriodMenuOpen, isExportMenuOpen]);
 
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const todayStr = useLocalTodayIso();
+
+  // Fetch full-catalog pre-aggregated counters from UnlimitedStorageDriver (< 2ms read)
+  const fetchFullCatalogStats = useCallback(async (): Promise<LibraryStatsCounters | null> => {
+    try {
+      let stats = await UnlimitedStorageDriver.getStats();
+      const hasPopulatedMaps =
+        Object.keys(stats.byDiscipline || {}).length > 0 ||
+        Object.keys(stats.byGroup || {}).length > 0 ||
+        Object.keys(stats.byLanguage || {}).length > 0;
+      const needsRebuild =
+        ((Boolean(totalDbBooksCount) && (totalDbBooksCount || 0) > books.length) ||
+          stats.totalBooks > books.length) &&
+        !hasPopulatedMaps;
+
+      if (needsRebuild) {
+        stats = await UnlimitedStorageDriver.rebuildStatsCounters();
+      }
+      return stats;
+    } catch {
+      return null;
+    }
+  }, [totalDbBooksCount, books.length]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchFullCatalogStats().then((stats) => {
+      if (!cancelled && stats) {
+        setUnlimitedStats(stats);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchFullCatalogStats, auditRefreshTick]);
 
   // 1. Shared count aggregates (honors full database scale)
   const counts: LibraryCounts = useMemo(() => {
     const raw = SharedCountService.computeCounts(books, borrowers, transactions, todayStr);
-    if (totalDbBooksCount && totalDbBooksCount > raw.totalTitles) {
+    const effectiveDbBooks = Math.max(totalDbBooksCount || 0, unlimitedStats?.totalBooks || 0);
+    const effectiveDbVolumes = Math.max(effectiveDbBooks, unlimitedStats?.totalVolumes || 0);
+    if (effectiveDbBooks > raw.totalTitles) {
+      const mergedCopies = Math.max(raw.totalCopies, effectiveDbVolumes);
       return {
         ...raw,
-        totalTitles: totalDbBooksCount,
-        totalCopies: Math.max(raw.totalCopies, totalDbBooksCount),
-        copiesOnShelf: Math.max(0, totalDbBooksCount - raw.activeLoans),
+        totalTitles: effectiveDbBooks,
+        totalCopies: mergedCopies,
+        copiesOnShelf: Math.max(0, mergedCopies - raw.activeLoans),
       };
     }
     return raw;
-  }, [books, borrowers, transactions, todayStr, totalDbBooksCount]);
+  }, [books, borrowers, transactions, todayStr, totalDbBooksCount, unlimitedStats]);
 
   const activeBooks = useMemo(
     () =>
@@ -282,27 +361,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     return Math.max(0, 100 - availPct);
   }, [totalCopies, availPct]);
 
-  // 2. Period Filter Boundary Calculations
+  // 2. Period Filter Boundary Calculations (local calendar dates)
   const periodDateLimit = useMemo(() => {
     if (selectedPeriod === 'all') return '1970-01-01';
-    const now = new Date();
     if (selectedPeriod === 'today') return todayStr;
-    if (selectedPeriod === 'week') {
-      const d = new Date(now.getTime() - 7 * 24 * 3600 * 1000);
-      return d.toISOString().split('T')[0];
-    }
-    if (selectedPeriod === 'month') {
-      const d = new Date(now.getTime() - 30 * 24 * 3600 * 1000);
-      return d.toISOString().split('T')[0];
-    }
-    if (selectedPeriod === 'quarter') {
-      const d = new Date(now.getTime() - 90 * 24 * 3600 * 1000);
-      return d.toISOString().split('T')[0];
-    }
-    if (selectedPeriod === 'year') {
-      const d = new Date(now.getTime() - 365 * 24 * 3600 * 1000);
-      return d.toISOString().split('T')[0];
-    }
+    if (selectedPeriod === 'week') return getLocalDateOffsetIso(7);
+    if (selectedPeriod === 'month') return getLocalDateOffsetIso(30);
+    if (selectedPeriod === 'quarter') return getLocalDateOffsetIso(90);
+    if (selectedPeriod === 'year') return getLocalDateOffsetIso(365);
     return '1970-01-01';
   }, [selectedPeriod, todayStr]);
 
@@ -314,11 +380,56 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     });
   }, [transactions, periodDateLimit]);
 
-  // 3. Collection Breakdown by Discipline
+  const useUnlimitedAggregates = Boolean(
+    unlimitedStats &&
+      unlimitedStats.totalBooks > activeBooks.length &&
+      (Object.keys(unlimitedStats.byDiscipline || {}).length > 0 ||
+        Object.keys(unlimitedStats.byGroup || {}).length > 0 ||
+        Object.keys(unlimitedStats.byLanguage || {}).length > 0)
+  );
+
+  // 3. Collection Breakdown by Discipline (full-catalog counters in Unlimited Paged Mode)
   const disciplineStats = useMemo(() => {
+    if (useUnlimitedAggregates && unlimitedStats) {
+      const sourceMap =
+        Object.keys(unlimitedStats.byDiscipline || {}).length > 0
+          ? unlimitedStats.byDiscipline
+          : unlimitedStats.byGroup || {};
+
+      const merged = new Map<string, number>();
+      Object.entries(sourceMap).forEach(([rawKey, rawCount]) => {
+        const count = Math.max(0, Math.round(Number(rawCount) || 0));
+        if (count <= 0) return;
+        const cleanCat = String(rawKey || '').trim() || 'General';
+        merged.set(cleanCat, (merged.get(cleanCat) || 0) + count);
+      });
+
+      const sumMap = Array.from(merged.values()).reduce((a, b) => a + b, 0);
+      const denominator = Math.max(1, totalCopies, sumMap);
+      const activeLoansTotal = Math.max(0, counts.copiesOnLoan);
+
+      return Array.from(merged.entries())
+        .map(([category, count]) => {
+          const itemOnLoan =
+            activeLoansTotal > 0
+              ? Math.min(count, Math.round((count / denominator) * activeLoansTotal))
+              : 0;
+          const available = Math.max(0, count - itemOnLoan);
+          return {
+            category,
+            titles: count,
+            totalCopies: count,
+            available,
+            onLoan: itemOnLoan,
+            percentOfTotal: formatSharePct(count, denominator),
+          };
+        })
+        .sort((a, b) => b.totalCopies - a.totalCopies);
+    }
+
     const map = new Map<string, { titles: number; totalCopies: number; availableCopies: number }>();
     activeBooks.forEach((b) => {
-      const cat = (b.discipline || b.category || 'General').trim();
+      const cat = (b.discipline || b.category || 'General').trim() || 'General';
       const cur = map.get(cat) || { titles: 0, totalCopies: 0, availableCopies: 0 };
       const qty = Number(b.total_quantity ?? b.copies) || 1;
       const avail = Number(b.available_quantity ?? b.available_copies ?? qty);
@@ -328,25 +439,26 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       map.set(cat, cur);
     });
 
+    const sumCopies = Array.from(map.values()).reduce((acc, s) => acc + s.totalCopies, 0);
+    const denominator = Math.max(1, counts.totalCopies, sumCopies);
+
     return Array.from(map.entries())
       .map(([category, stats]) => {
         const itemOnLoan = Math.max(0, stats.totalCopies - stats.availableCopies);
-        const percentOfTotal =
-          counts.totalCopies > 0 ? Math.round((stats.totalCopies / counts.totalCopies) * 100) : 0;
         return {
           category,
           titles: stats.titles,
           totalCopies: stats.totalCopies,
           available: stats.availableCopies,
           onLoan: itemOnLoan,
-          percentOfTotal,
+          percentOfTotal: formatSharePct(stats.totalCopies, denominator),
         };
       })
       .sort((a, b) => b.totalCopies - a.totalCopies);
-  }, [activeBooks, counts.totalCopies]);
+  }, [useUnlimitedAggregates, unlimitedStats, activeBooks, counts.totalCopies, counts.copiesOnLoan, totalCopies]);
 
   const disciplineHoldings = disciplineStats;
-  const disciplineCount = Math.max(1, disciplineStats.length);
+  const disciplineCount = disciplineStats.length;
 
   // 4. Overdue Action List & Total Fines
   const overdueActionList = useMemo(() => {
@@ -364,18 +476,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       fineDue: number;
     }[] = [];
 
-    const rawFineRate = Number(LibraryStorage.getSettings().fine_per_day_pkr);
-    const fineRatePerDay = Number.isFinite(rawFineRate) ? Math.max(0, rawFineRate) : 50;
-    const nowTime = new Date(todayStr).getTime();
+    const fineRatePerDay = liveFineRate;
 
     transactions.forEach((t) => {
       const isReturned = t.status === 'RETURNED' || Boolean(t.return_date);
-      if (!isReturned && (t.status === 'OVERDUE' || (t.due_date && t.due_date < todayStr))) {
-        const dueTime = new Date(t.due_date).getTime();
-        const diffMs = nowTime - dueTime;
-        const days = Number.isFinite(diffMs) && diffMs > 0
-          ? Math.max(1, Math.floor(diffMs / (1000 * 3600 * 24)))
-          : 0;
+      const days = !isReturned ? computeOverdueDays(t.due_date, todayStr) : 0;
+      if (!isReturned && (t.status === 'OVERDUE' || days > 0)) {
+        const fineInfo = computeLoanFine(t, fineRatePerDay, todayStr);
         list.push({
           id: t.id,
           transactionId: t.id,
@@ -386,14 +493,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           bookName: t.book_name || 'Untitled Book',
           barcode: t.barcode || '—',
           dueDate: t.due_date,
-          daysOverdue: days,
-          fineDue: Math.max(0, days * fineRatePerDay),
+          daysOverdue: Math.max(days, fineInfo.overdueDays),
+          fineDue: fineInfo.outstandingPkr,
         });
       }
     });
 
     return list.sort((a, b) => b.daysOverdue - a.daysOverdue);
-  }, [transactions, todayStr]);
+  }, [transactions, todayStr, books, liveFineRate]);
+
+  const [overduePage, setOverduePage] = useState(1);
+  const OVERDUE_PAGE_SIZE = 30;
+  const overdueTotalPages = Math.max(1, Math.ceil(overdueActionList.length / OVERDUE_PAGE_SIZE));
+  const safeOverduePage = Math.min(overduePage, overdueTotalPages);
+  const paginatedOverdueList = useMemo(() => {
+    const start = (safeOverduePage - 1) * OVERDUE_PAGE_SIZE;
+    return overdueActionList.slice(start, start + OVERDUE_PAGE_SIZE);
+  }, [overdueActionList, safeOverduePage]);
 
   const totalFines = useMemo(
     () => overdueActionList.reduce((acc, item) => acc + item.fineDue, 0),
@@ -402,12 +518,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   // 5. Circulation Over Time (Smooth AreaChart series supporting 7d | 30d | All)
   const circulationOverTime = useMemo(() => {
-    const now = new Date();
     const rangeLimit =
       chartRange === '7d'
-        ? new Date(now.getTime() - 7 * 86400000).toISOString().split('T')[0]
+        ? getLocalDateOffsetIso(7)
         : chartRange === '30d'
-          ? new Date(now.getTime() - 30 * 86400000).toISOString().split('T')[0]
+          ? getLocalDateOffsetIso(30)
           : periodDateLimit;
 
     const effectiveLimit = rangeLimit > periodDateLimit ? rangeLimit : periodDateLimit;
@@ -443,7 +558,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     const stepDays = chartRange === '7d' ? 1 : 4;
     const fallbackPoints: { date: string; issued: number; returned: number }[] = [];
     for (let i = pointsCount - 1; i >= 0; i--) {
-      const d = new Date(now.getTime() - i * stepDays * 86400000).toISOString().split('T')[0];
+      const d = getLocalDateOffsetIso(i * stepDays);
       const existing = map.get(d);
       fallbackPoints.push({
         date: d.slice(5), // MM-DD
@@ -530,48 +645,70 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     });
   }, [periodTxs, activeBooks]);
 
-  // 8. Language Distribution (Ensures English, Urdu, Pashto, Arabic are always shown)
+  // 8. Language Distribution (Full-catalog counters in Unlimited Paged Mode; preserves all DB languages)
   const languageDistribution = useMemo(() => {
-    const map = new Map<string, number>([
-      ['English', 0],
-      ['Urdu', 0],
-      ['Pashto', 0],
-      ['Arabic', 0],
-    ]);
-    activeBooks.forEach((b) => {
-      const lang = (b.language || 'English').trim();
-      const qty = Number(b.total_quantity ?? b.copies) || 1;
-      map.set(lang, (map.get(lang) || 0) + qty);
-    });
+    const coreLanguages = ['English', 'Urdu', 'Arabic', 'Pashto'];
+    const map = new Map<string, number>();
+
+    if (useUnlimitedAggregates && unlimitedStats && Object.keys(unlimitedStats.byLanguage || {}).length > 0) {
+      Object.entries(unlimitedStats.byLanguage).forEach(([rawKey, rawCount]) => {
+        const count = Math.max(0, Math.round(Number(rawCount) || 0));
+        if (count <= 0) return;
+        const cleanLang = String(rawKey || '').trim() || 'English';
+        map.set(cleanLang, (map.get(cleanLang) || 0) + count);
+      });
+      if (map.size === 0) {
+        coreLanguages.forEach((lang) => map.set(lang, 0));
+      }
+    } else {
+      coreLanguages.forEach((lang) => map.set(lang, 0));
+      activeBooks.forEach((b) => {
+        const lang = (b.language || 'English').trim() || 'English';
+        const qty = Number(b.total_quantity ?? b.copies) || 1;
+        map.set(lang, (map.get(lang) || 0) + qty);
+      });
+    }
+
+    const sumLangCopies = Array.from(map.values()).reduce((a, b) => a + b, 0);
+    const effectiveLangTotal = Math.max(1, totalCopies, sumLangCopies);
 
     return Array.from(map.entries())
       .map(([language, copies]) => ({
         language,
         copies,
-        pct: totalCopies > 0 ? Math.round((copies / totalCopies) * 100) : 0,
+        pct: formatSharePct(copies, effectiveLangTotal),
       }))
       .sort((a, b) => b.copies - a.copies);
-  }, [activeBooks, totalCopies]);
+  }, [useUnlimitedAggregates, unlimitedStats, activeBooks, totalCopies]);
+
+  const visibleLanguages = useMemo(() => {
+    const nonZero = languageDistribution.filter((l) => l.copies > 0);
+    return nonZero.length > 0 ? nonZero : languageDistribution.slice(0, 4);
+  }, [languageDistribution]);
 
   // 9. Donut + Share Table Items (Toggles between By Discipline and By Language)
   const distributionItems = useMemo(() => {
     if (distributionMode === 'language') {
-      return languageDistribution.map((item, idx) => ({
+      const langSum = visibleLanguages.reduce((a, b) => a + b.copies, 0);
+      const denom = Math.max(1, totalCopies, langSum);
+      return visibleLanguages.map((item, idx) => ({
         label: item.language,
         copies: item.copies,
-        ratio: totalCopies > 0 ? item.copies / totalCopies : 0,
+        ratio: denom > 0 ? item.copies / denom : 0,
         pct: item.pct,
         color: DONUT_COLORS[idx % DONUT_COLORS.length],
       }));
     }
+    const discSum = disciplineHoldings.reduce((a, b) => a + b.totalCopies, 0);
+    const denom = Math.max(1, totalCopies, discSum);
     return disciplineHoldings.map((item, idx) => ({
       label: item.category,
       copies: item.totalCopies,
-      ratio: totalCopies > 0 ? item.totalCopies / totalCopies : 0,
+      ratio: denom > 0 ? item.totalCopies / denom : 0,
       pct: item.percentOfTotal,
       color: DONUT_COLORS[idx % DONUT_COLORS.length],
     }));
-  }, [distributionMode, languageDistribution, disciplineHoldings, totalCopies]);
+  }, [distributionMode, visibleLanguages, disciplineHoldings, totalCopies]);
 
   const donutChartData = useMemo(() => {
     const nonZero = distributionItems.filter((d) => d.copies > 0);
@@ -686,26 +823,33 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     );
   }, [computeAuditSnapshot]);
 
-  const runRealAudit = () => {
+  const runRealAudit = async () => {
     setIsCheckingHealth(true);
-    setTimeout(() => {
+    try {
+      const freshStats = await fetchFullCatalogStats();
+      if (freshStats) {
+        setUnlimitedStats(freshStats);
+      }
+      setAuditRefreshTick((t) => t + 1);
+      await new Promise((resolve) => setTimeout(resolve, 260));
       const results = computeAuditSnapshot();
       setHealthResults(results);
       setLastCheckTimestamp(
         new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
       );
-      setIsCheckingHealth(false);
       notifyGlassToast({
         type: 'info',
         title: 'Database Audit Complete',
-        message: 'Verified foreign keys, copy counts, and overdue circulation ledgers.',
+        message: 'Verified full-catalog stats, foreign keys, copy counts, and overdue circulation ledgers.',
       });
-    }, 320);
+    } finally {
+      setIsCheckingHealth(false);
+    }
   };
 
   // Build Official A4 Audit Report PDF (shared by Save as PDF & Sandboxed Print Fallback)
   const buildOfficialReportPdfDocument = async (): Promise<{ doc: jsPDF; filename: string }> => {
-    const filename = `ULM_Official_Library_Report_${selectedPeriod}_${todayStr}.pdf`;
+    const filename = `${shortCode}_Official_Library_Report_${selectedPeriod}_${todayStr}.pdf`;
     try {
       const elem = reportPrintRef.current;
       if (!elem) throw new Error('Report element missing');
@@ -791,17 +935,82 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         64
       );
 
-      if (overdueActionList.length > 0) {
-        pdf.line(15, 72, 195, 72);
+      let y = 74;
+      if (disciplineStats.length > 0) {
+        pdf.line(15, 70, 195, 70);
         pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(10);
-        pdf.text(`Overdue Action List (${overdueActionList.length} Volumes)`, 16, 80);
-        let y = 87;
-        overdueActionList.slice(0, 28).forEach((item, idx) => {
-          if (y > 280) return;
+        pdf.text(`Academic Discipline Holdings (${disciplineStats.length} Groups)`, 16, y);
+        y += 6;
+        disciplineStats.forEach((d, idx) => {
+          if (y > 278) {
+            pdf.addPage();
+            y = 20;
+          }
           drawSmartPdfText(
             pdf,
-            `${idx + 1}. ${item.borrowerName} (${item.universityId}) — ${item.bookName.slice(0, 42)} | Due: ${item.dueDate} | ${item.daysOverdue}d | Rs. ${item.fineDue}`,
+            `${idx + 1}. ${d.category} — ${d.totalCopies.toLocaleString()} copies (${d.percentOfTotal}%) | On Shelf: ${d.available.toLocaleString()} | On Loan: ${d.onLoan.toLocaleString()}`,
+            16,
+            y,
+            178,
+            { fontSizePt: 8, color: '#111827', align: 'left' }
+          );
+          y += 5.5;
+        });
+        y += 3;
+      }
+
+      if (visibleLanguages.length > 0) {
+        if (y > 260) {
+          pdf.addPage();
+          y = 20;
+        }
+        pdf.line(15, y - 2, 195, y - 2);
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(10);
+        pdf.text(`Collection Language Distribution (${visibleLanguages.length} Languages)`, 16, y + 4);
+        y += 10;
+        visibleLanguages.forEach((l, idx) => {
+          if (y > 278) {
+            pdf.addPage();
+            y = 20;
+          }
+          drawSmartPdfText(
+            pdf,
+            `${idx + 1}. ${l.language} — ${l.copies.toLocaleString()} volumes (${l.pct}%)`,
+            16,
+            y,
+            178,
+            { fontSizePt: 8, color: '#111827', align: 'left' }
+          );
+          y += 5.5;
+        });
+        y += 3;
+      }
+
+      if (overdueActionList.length > 0) {
+        if (y > 255) {
+          pdf.addPage();
+          y = 20;
+        }
+        pdf.line(15, y - 2, 195, y - 2);
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(10);
+        pdf.text(`Overdue Action List (${overdueActionList.length} Volumes)`, 16, y + 4);
+        y += 11;
+        overdueActionList.forEach((item, idx) => {
+          if (y > 278) {
+            pdf.addPage();
+            pdf.setFont('helvetica', 'bold');
+            pdf.setFontSize(9.5);
+            pdf.setTextColor('#334155');
+            pdf.text(`Overdue Action List (Continued) — ${identity.libraryDepartmentName}`, 16, 18);
+            pdf.line(15, 21, 195, 21);
+            y = 28;
+          }
+          drawSmartPdfText(
+            pdf,
+            `${idx + 1}. ${item.borrowerName} (${item.universityId}) — ${item.bookName.slice(0, 42)} | Due: ${item.dueDate} | ${item.daysOverdue}d | ${formatLibraryCurrency(item.fineDue, liveSettings)}`,
             16,
             y,
             178,
@@ -841,11 +1050,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   // Build isolated white A4 Overdue & Audit Action List HTML for direct printing
   const handlePrintOverdueActionList = () => {
-    const esc = (v: string | number | null | undefined) =>
-      String(v ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+    const esc = escapeHtml;
 
     const rowsHtml =
       overdueActionList.length > 0
@@ -858,7 +1063,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 <td>${esc(item.bookName)}</td>
                 <td class="mono c">${esc(item.dueDate)}</td>
                 <td class="c">${item.daysOverdue}d</td>
-                <td class="r mono"><strong>Rs. ${item.fineDue.toLocaleString()}</strong></td>
+                <td class="r mono"><strong>${esc(formatLibraryCurrency(item.fineDue, liveSettings))}</strong></td>
               </tr>`
             )
             .join('')
@@ -979,11 +1184,39 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   // CSV Export Handler using SharedCsvWriter
   const handleExportDataset = (
-    type: 'catalog' | 'circulation' | 'overdue' | 'members' | 'fines'
+    type: 'holdings' | 'catalog' | 'circulation' | 'overdue' | 'members' | 'fines'
   ) => {
     setIsExportMenuOpen(false);
 
-    if (type === 'catalog') {
+    if (type === 'holdings') {
+      const disciplineRows = disciplineStats.map((d) => ({
+        Section: 'Academic Discipline',
+        GroupName: d.category,
+        Titles: d.titles,
+        TotalCopies: d.totalCopies,
+        OnShelfAvailable: d.available,
+        OnLoan: d.onLoan,
+        SharePercent: `${d.percentOfTotal}%`,
+      }));
+      const languageRows = visibleLanguages.map((l) => ({
+        Section: 'Language',
+        GroupName: l.language,
+        Titles: l.copies,
+        TotalCopies: l.copies,
+        OnShelfAvailable: '',
+        OnLoan: '',
+        SharePercent: `${l.pct}%`,
+      }));
+      const data = [...disciplineRows, ...languageRows];
+      const filename = `${shortCode}_Holdings_Summary_${todayStr}.csv`;
+      SharedCsvWriter.downloadCsv(data, filename);
+      notifyGlassToast({
+        type: 'success',
+        title: 'Holdings CSV Saved',
+        message: `Exported ${disciplineRows.length} discipline group(s) & ${languageRows.length} language group(s) across ${totalCopies.toLocaleString()} volumes.`,
+        meta: filename,
+      });
+    } else if (type === 'catalog') {
       const data = activeBooks.map((b) => ({
         Barcode: b.barcode,
         AccessionNo: b.accession_no || '',
@@ -999,7 +1232,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         CallNumber: b.dewey_call_number,
         DateAdded: b.date_added || (b.created_at ? b.created_at.split(' ')[0] : todayStr),
       }));
-      const filename = `ULM_Catalog_Inventory_${todayStr}.csv`;
+      const filename = `${shortCode}_Catalog_Inventory_${todayStr}.csv`;
       SharedCsvWriter.downloadCsv(data, filename);
       notifyGlassToast({ type: 'success', title: 'Export Saved', message: `Exported ${data.length.toLocaleString()} catalog record(s).`, meta: filename });
     } else if (type === 'circulation') {
@@ -1010,11 +1243,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         BorrowerName: t.borrower_name,
         UniversityID: t.student_id,
         IssueDate: t.issue_date,
+        IssueTime: formatLocalTime12h(t.issue_time) || 'N/A',
         DueDate: t.due_date,
         ReturnDate: t.return_date || 'N/A',
+        ReturnTime: formatLocalTime12h(t.return_time || t.returned_at) || 'N/A',
         Status: t.status,
       }));
-      const filename = `ULM_Circulation_${selectedPeriod}_${todayStr}.csv`;
+      const filename = `${shortCode}_Circulation_${selectedPeriod}_${todayStr}.csv`;
       SharedCsvWriter.downloadCsv(data, filename);
       notifyGlassToast({ type: 'success', title: 'Export Saved', message: `Exported ${data.length.toLocaleString()} circulation record(s).`, meta: filename });
     } else if (type === 'overdue') {
@@ -1025,9 +1260,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         Barcode: o.barcode,
         DueDate: o.dueDate,
         DaysOverdue: o.daysOverdue,
-        EstimatedFineRs: o.fineDue,
+        EstimatedFine: formatLibraryCurrency(o.fineDue, liveSettings),
       }));
-      const filename = `ULM_Overdue_Loans_Action_List_${todayStr}.csv`;
+      const filename = `${shortCode}_Overdue_Loans_Action_List_${todayStr}.csv`;
       SharedCsvWriter.downloadCsv(data, filename);
       notifyGlassToast({ type: 'success', title: 'Export Saved', message: `Exported ${data.length.toLocaleString()} overdue loan(s).`, meta: filename });
     } else if (type === 'members') {
@@ -1041,7 +1276,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         Email: b.email,
         Status: b.status,
       }));
-      const filename = `ULM_Active_Borrowers_${todayStr}.csv`;
+      const filename = `${shortCode}_Active_Borrowers_${todayStr}.csv`;
       SharedCsvWriter.downloadCsv(data, filename);
       notifyGlassToast({ type: 'success', title: 'Export Saved', message: `Exported ${data.length.toLocaleString()} active member(s).`, meta: filename });
     } else if (type === 'fines') {
@@ -1051,10 +1286,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         BookTitle: o.bookName,
         DueDate: o.dueDate,
         DaysOverdue: o.daysOverdue,
-        FineRatePerDay: 'Rs 10',
-        TotalFineDue: `Rs ${o.fineDue}`,
+        FineRatePerDay: formatLibraryCurrency(liveFineRate, liveSettings),
+        TotalFineDue: formatLibraryCurrency(o.fineDue, liveSettings),
       }));
-      const filename = `ULM_Fines_Ledger_${todayStr}.csv`;
+      const filename = `${shortCode}_Fines_Ledger_${todayStr}.csv`;
       SharedCsvWriter.downloadCsv(data, filename);
       notifyGlassToast({ type: 'success', title: 'Export Saved', message: `Exported ${data.length.toLocaleString()} fine ledger record(s).`, meta: filename });
     }
@@ -1135,24 +1370,27 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {/* Custom Frosted Crystal Liquid-Glass Date-Range Dropdown */}
             <div className="relative" ref={periodDropdownRef}>
-              <button
+              <Button
                 ref={periodBtnRef}
                 type="button"
+                variant="outline"
+                size="sm"
                 onClick={togglePeriodMenu}
                 aria-label="Filter report timeframe"
                 aria-expanded={isPeriodMenuOpen}
-                className="h-9 min-w-[148px] px-3.5 rounded-xl inline-flex items-center justify-between gap-2.5 text-[12px] font-semibold bg-white/80 dark:bg-white/[0.06] hover:bg-white dark:hover:bg-white/[0.10] border border-slate-200/90 dark:border-white/[0.15] text-slate-800 dark:text-slate-100 shadow-sm transition-all cursor-pointer"
+                className="min-w-[148px] justify-between"
               >
                 <span className="inline-flex items-center gap-2">
-                  <Calendar className="w-3.5 h-3.5 text-purple-600 dark:text-amber-400 shrink-0" />
+                  <Calendar className="w-3.5 h-3.5 text-violet-600 dark:text-amber-400 shrink-0" strokeWidth={2} />
                   <span>{activePeriodLabel}</span>
                 </span>
                 <ChevronDown
                   className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-200 ${
                     isPeriodMenuOpen ? 'rotate-180' : ''
                   }`}
+                  strokeWidth={2}
                 />
-              </button>
+              </Button>
 
               {isPeriodMenuOpen &&
                 typeof document !== 'undefined' &&
@@ -1199,34 +1437,43 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 )}
             </div>
 
-            {/* Run Real Audit Button (Emerald Pill) */}
-            <button
+            {/* Run Real Audit Button */}
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
               onClick={runRealAudit}
               disabled={isCheckingHealth}
-              className="h-9 px-3.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-800 dark:text-emerald-300 font-bold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="whitespace-nowrap shrink-0"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isCheckingHealth ? 'animate-spin' : ''}`} />
+              {isCheckingHealth ? (
+                <TwinOrbit size="xs" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
+              )}
               <span>{isCheckingHealth ? 'Auditing...' : 'Run Real Audit'}</span>
-            </button>
+            </Button>
 
-            {/* Export CSV Dropdown Button (Purple Pill) */}
+            {/* Export CSV Dropdown Button */}
             <div className="relative" ref={exportDropdownRef}>
-              <button
+              <Button
                 ref={exportBtnRef}
                 type="button"
+                variant="secondary"
+                size="sm"
                 onClick={toggleExportMenu}
                 aria-expanded={isExportMenuOpen}
-                className="ulm-btn-tactile h-9 px-3.5 rounded-xl bg-[#541A72] hover:bg-[#6A2290] text-white font-semibold text-xs border border-[#A66BC9]/40 transition-colors cursor-pointer inline-flex items-center gap-1.5 shadow-xs whitespace-nowrap shrink-0"
+                className="whitespace-nowrap shrink-0"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-[#FFD147]" />
+                <FileSpreadsheet className="w-3.5 h-3.5" strokeWidth={2} />
                 <span>Export CSV</span>
                 <ChevronDown
                   className={`w-3.5 h-3.5 opacity-80 transition-transform duration-200 ${
                     isExportMenuOpen ? 'rotate-180' : ''
                   }`}
+                  strokeWidth={2}
                 />
-              </button>
+              </Button>
 
               {isExportMenuOpen &&
                 typeof document !== 'undefined' &&
@@ -1246,6 +1493,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       }}
                       className="fixed z-[99999] rounded-2xl p-1.5 bg-white/[0.98] dark:bg-[#170E2C]/[0.98] backdrop-blur-2xl backdrop-saturate-[200%] border border-slate-300/90 dark:border-purple-400/35 shadow-[0_20px_50px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.85)] space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
                     >
+                      <button
+                        type="button"
+                        onClick={() => handleExportDataset('holdings')}
+                        className="w-full px-3.5 py-2 rounded-xl text-left text-[12px] font-['Plus_Jakarta_Sans'] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/[0.10] font-medium transition-all cursor-pointer flex items-center justify-between gap-3"
+                      >
+                        <span>Holdings Summary (All Groups)</span>
+                        <span className="font-mono text-[10px] text-purple-600 dark:text-amber-400">CSV</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleExportDataset('catalog')}
@@ -1292,16 +1547,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 )}
             </div>
 
-            {/* Print Official Report Button (Gold Pill) */}
-            <button
+            {/* Print Official Report Button */}
+            <Button
               type="button"
+              variant="default"
+              size="sm"
               onClick={() => setIsPrintModalOpen(true)}
-              className="ulm-btn-tactile h-9 px-4 rounded-xl bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] text-[#1A1A1A] font-extrabold text-xs shadow-sm border border-[#E0B450]/50 transition-all inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              className="whitespace-nowrap shrink-0"
               title="Open Official A4 Print Report"
             >
-              <Printer className="w-3.5 h-3.5 stroke-[2.5]" />
+              <Printer className="w-3.5 h-3.5" strokeWidth={2} />
               <span>Print Official Report</span>
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -1444,7 +1701,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             </div>
 
             <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-              <span>Rs. {totalFines.toLocaleString()} accrued fine</span>
+              <span>{formatLibraryCurrency(totalFines, liveSettings)} accrued fine</span>
               <span
                 className={`font-mono text-[10.5px] tabular-nums font-semibold ${
                   overdueLoans > 0
@@ -1646,36 +1903,44 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 </div>
               </div>
 
-              {/* Language Breakdown List with Animated scaleX Bars */}
-              <div className="space-y-2">
-                {languageDistribution.slice(0, 4).map((lang, idx) => {
+              {/* Language Breakdown List with Animated scaleX Bars (Full-Catalog, Scrollable) */}
+              <div className="space-y-2 max-h-[175px] overflow-y-auto pr-1 custom-scrollbar">
+                {visibleLanguages.map((lang, idx) => {
                   const dotColors = [
                     'bg-[#7E22CE] dark:bg-[#A855F7]',
                     'bg-emerald-500',
                     'bg-amber-500',
                     'bg-sky-400',
+                    'bg-pink-500',
+                    'bg-teal-400',
+                    'bg-indigo-500',
+                    'bg-orange-500',
                   ];
                   const barGradients = [
                     'bg-gradient-to-r from-[#7E22CE] to-[#A855F7]',
                     'bg-gradient-to-r from-emerald-600 to-emerald-400',
                     'bg-gradient-to-r from-amber-600 to-amber-400',
                     'bg-gradient-to-r from-sky-600 to-sky-400',
+                    'bg-gradient-to-r from-pink-600 to-pink-400',
+                    'bg-gradient-to-r from-teal-600 to-teal-400',
+                    'bg-gradient-to-r from-indigo-600 to-indigo-400',
+                    'bg-gradient-to-r from-orange-600 to-orange-400',
                   ];
                   return (
                     <div
                       key={lang.language}
                       className="space-y-1 pb-1.5 border-b border-slate-200/50 dark:border-white/[0.06] last:border-none last:pb-0"
                     >
-                      <div className="flex items-center justify-between text-xs">
-                        <div className="flex items-center gap-2">
+                      <div className="flex items-center justify-between text-xs gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
                           <span
-                            className={`w-2 h-2 rounded-full ${dotColors[idx % dotColors.length]}`}
+                            className={`w-2 h-2 rounded-full shrink-0 ${dotColors[idx % dotColors.length]}`}
                           />
-                          <span className="font-semibold text-slate-700 dark:text-slate-200">
+                          <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
                             {lang.language}
                           </span>
                         </div>
-                        <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300 font-semibold">
+                        <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300 font-semibold shrink-0">
                           {lang.copies.toLocaleString()} ({lang.pct}%)
                         </span>
                       </div>
@@ -1685,7 +1950,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                           className={`ulm-share-bar h-full rounded-full ${barGradients[idx % barGradients.length]}`}
                           style={{
                             width: `${lang.copies > 0 ? Math.max(3, lang.pct) : 0}%`,
-                            animationDelay: `${idx * 45}ms`,
+                            animationDelay: `${Math.min(idx, 10) * 40}ms`,
                           }}
                         />
                       </div>
@@ -1697,7 +1962,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
             {/* Footer */}
             <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-white/10 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              <span>Official Fine Rate: Rs. 10/day</span>
+              <span>Official Fine Rate: {formatLibraryCurrency(liveFineRate, liveSettings)}/day</span>
               <span className="font-bold text-emerald-600 dark:text-emerald-400">Sync: 100%</span>
             </div>
           </div>
@@ -1879,18 +2144,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   />
                 </div>
 
-                {/* Right (7 cols): Interactive Click-to-Isolate 3-Column Table (Category | Copies | Share) */}
-                <div className="sm:col-span-7 overflow-x-auto">
+                {/* Right (7 cols): Interactive Click-to-Isolate 3-Column Table (All Groups, Sticky Header) */}
+                <div
+                  className={`sm:col-span-7 overflow-x-auto custom-scrollbar ${
+                    isHoldingsExpanded ? '' : 'max-h-[270px] overflow-y-auto pr-1'
+                  }`}
+                >
                   <table className="w-full text-left text-xs border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200/80 dark:border-white/10 text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                        <th className="pb-2 min-w-[140px]">Category</th>
-                        <th className="pb-2 text-right">Copies</th>
-                        <th className="pb-2 text-right">Share</th>
+                    <thead className="sticky top-0 z-10 bg-white/90 dark:bg-[#1a1135]/95 backdrop-blur-md">
+                      <tr className="border-b border-slate-200/80 dark:border-white/10 text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        <th className="py-1.5 pb-2 min-w-[140px]">Category</th>
+                        <th className="py-1.5 pb-2 text-right">Copies</th>
+                        <th className="py-1.5 pb-2 text-right">Share</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200/60 dark:divide-white/[0.06]">
-                      {distributionItems.slice(0, 6).map((row, idx) => {
+                      {distributionItems.map((row, idx) => {
                         const isSelected = selectedHoldingLabel === row.label;
                         const isDimmed = selectedHoldingLabel !== null && !isSelected;
                         return (
@@ -1931,13 +2200,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                                     key={`rep-share-${distributionMode}-${distributionAnimTick}-${row.label}`}
                                     className="ulm-share-bar h-full rounded-full"
                                     style={{
-                                      width: `${row.copies > 0 ? Math.max(8, row.pct) : 0}%`,
+                                      width: `${row.copies > 0 ? Math.max(6, row.pct) : 0}%`,
                                       backgroundColor: row.color,
-                                      animationDelay: `${idx * 45}ms`,
+                                      animationDelay: `${Math.min(idx, 12) * 35}ms`,
                                     }}
                                   />
                                 </div>
-                                <span className="font-mono text-[11px] font-semibold tabular-nums text-purple-700 dark:text-amber-300 w-9 text-right shrink-0">
+                                <span className="font-mono text-[11px] font-semibold tabular-nums text-purple-700 dark:text-amber-300 w-11 text-right shrink-0">
                                   {row.pct}%
                                 </span>
                               </div>
@@ -1951,16 +2220,36 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-white/10 flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              <span>
-                Showing {Math.min(6, distributionItems.length)} of {distributionItems.length} groups
-              </span>
+            <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              <div className="flex items-center gap-2">
+                <span>Showing all {distributionItems.length} groups</span>
+                {distributionItems.length > 6 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsHoldingsExpanded((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-300/80 dark:border-white/15 bg-slate-100/80 dark:bg-white/[0.06] text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-white/[0.12] transition-colors cursor-pointer"
+                  >
+                    {isHoldingsExpanded ? (
+                      <>
+                        <Minimize2 className="w-2.5 h-2.5" />
+                        <span>Collapse</span>
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="w-2.5 h-2.5" />
+                        <span>Expand List</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => handleExportDataset('catalog')}
-                className="text-[#541A72] dark:text-[#FFD147] font-bold hover:underline cursor-pointer"
+                onClick={() => handleExportDataset('holdings')}
+                className="inline-flex items-center gap-1 text-[#541A72] dark:text-[#FFD147] font-bold hover:underline cursor-pointer"
               >
-                Export Holdings CSV →
+                <span>Export Holdings CSV</span>
+                <ArrowRight className="w-3 h-3" strokeWidth={2} />
               </button>
             </div>
           </div>
@@ -2032,23 +2321,31 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     </button>
                   </div>
 
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="icon-xs"
                     onClick={runRealAudit}
                     title="Run Real SQLite Audit"
-                    className="w-7 h-7 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 flex items-center justify-center text-emerald-600 dark:text-emerald-400 cursor-pointer"
+                    aria-label="Run Real SQLite Audit"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isCheckingHealth ? 'animate-spin' : ''}`} />
-                  </button>
+                    {isCheckingHealth ? (
+                      <TwinOrbit size="xs" aria-hidden="true" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
+                    )}
+                  </Button>
 
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="icon-xs"
                     onClick={handlePrintOverdueActionList}
                     title="Print Action List"
-                    className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-white/[0.06] hover:bg-slate-200 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
+                    aria-label="Print Action List"
                   >
-                    <Printer className="w-3.5 h-3.5" />
-                  </button>
+                    <Printer className="w-3.5 h-3.5" strokeWidth={2} />
+                  </Button>
                 </div>
               </div>
 
@@ -2060,13 +2357,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     <p className="text-xs font-bold text-slate-800 dark:text-white">
                       Click Run Real Audit to scan SQLite records
                     </p>
-                    <button
+                    <Button
                       type="button"
+                      variant="outline"
+                      size="sm"
                       onClick={runRealAudit}
-                      className="h-8 px-3 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-xs font-bold cursor-pointer"
                     >
                       Run Real Audit
-                    </button>
+                    </Button>
                   </div>
                 ) : (
                   <div className="rounded-xl bg-slate-900/[0.04] dark:bg-black/35 border border-slate-200/80 dark:border-white/10 px-3 py-2 font-mono text-xs divide-y divide-slate-200/70 dark:divide-white/[0.07]">
@@ -2135,7 +2433,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         </div>
                         <div className="text-right font-mono tabular-nums shrink-0">
                           <span className="text-rose-600 dark:text-rose-400 font-bold block">
-                            Rs. {item.fineDue}
+                            {formatLibraryCurrency(item.fineDue, liveSettings)}
                           </span>
                           <span className="text-[10px] text-slate-400">
                             {item.daysOverdue}d overdue
@@ -2146,22 +2444,24 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   </div>
 
                   <div className="flex items-center justify-end gap-2">
-                    <button
+                    <Button
                       type="button"
+                      variant="outline"
+                      size="xs"
                       onClick={() => handleExportDataset('overdue')}
-                      className="h-7 px-2.5 rounded-lg bg-slate-100 dark:bg-white/[0.06] text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer border border-slate-200 dark:border-white/10"
                     >
-                      <Download className="w-3 h-3" />
+                      <Download className="w-3 h-3" strokeWidth={2} />
                       <span>Export CSV</span>
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
+                      variant="destructive-outline"
+                      size="xs"
                       onClick={handlePrintOverdueActionList}
-                      className="h-7 px-2.5 rounded-lg bg-rose-500/15 text-rose-700 dark:text-rose-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer border border-rose-500/30"
                     >
-                      <Printer className="w-3 h-3" />
+                      <Printer className="w-3 h-3" strokeWidth={2} />
                       <span>Print Action List</span>
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
@@ -2207,28 +2507,30 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     Overdue Action List ({overdueActionList.length} Volumes) &amp; Database Invariant Ledger
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Borrowers with loans overdue beyond scheduled return date · Official campus fine: Rs. 10 / day
+                    Borrowers with loans overdue beyond scheduled return date · Official campus fine: {formatLibraryCurrency(liveFineRate, liveSettings)} / day
                   </p>
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  size="sm"
                   onClick={() => handleExportDataset('overdue')}
-                  className="h-8 px-3 rounded-xl bg-slate-100 dark:bg-white/[0.06] hover:bg-slate-200 dark:hover:bg-white/[0.12] text-slate-800 dark:text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer border border-slate-200 dark:border-white/10"
                 >
-                  <Download className="w-3.5 h-3.5" />
+                  <Download className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Export CSV</span>
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
+                  variant="destructive-outline"
+                  size="sm"
                   onClick={handlePrintOverdueActionList}
-                  className="h-8 px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer border border-rose-500/35"
                 >
-                  <Printer className="w-3.5 h-3.5" />
+                  <Printer className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Print Action List</span>
-                </button>
+                </Button>
               </div>
             </div>
 
@@ -2246,7 +2548,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/60 dark:divide-white/[0.06]">
-                    {overdueActionList.map((item) => (
+                    {paginatedOverdueList.map((item) => (
                       <tr key={item.id} className="hover:bg-slate-100/50 dark:hover:bg-white/[0.02]">
                         <td className="py-2.5 font-bold text-slate-900 dark:text-white" dir="auto">
                           {item.borrowerName}
@@ -2268,12 +2570,42 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                           <StatusPill label={`${item.daysOverdue} days`} variant="danger" />
                         </td>
                         <td className="py-2.5 text-right font-mono font-bold text-rose-600 dark:text-rose-400">
-                          Rs. {item.fineDue.toLocaleString()}
+                          {formatLibraryCurrency(item.fineDue, liveSettings)}
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                {overdueActionList.length > OVERDUE_PAGE_SIZE && (
+                  <div className="mt-3 flex items-center justify-between pt-2.5 border-t border-slate-200/70 dark:border-white/10 text-xs">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Showing {(safeOverduePage - 1) * OVERDUE_PAGE_SIZE + 1}–{Math.min(safeOverduePage * OVERDUE_PAGE_SIZE, overdueActionList.length)} of {overdueActionList.length} overdue items
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setOverduePage((p) => Math.max(1, p - 1))}
+                        disabled={safeOverduePage <= 1}
+                      >
+                        Prev
+                      </Button>
+                      <span className="font-mono font-bold text-slate-700 dark:text-white">
+                        {safeOverduePage} / {overdueTotalPages}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setOverduePage((p) => Math.min(overdueTotalPages, p + 1))}
+                        disabled={safeOverduePage >= overdueTotalPages}
+                      >
+                        Next
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="py-4 text-center text-xs text-slate-500 dark:text-slate-400">
@@ -2325,62 +2657,79 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       {/* =========================================================================
           OFFICIAL A4 PRINT REPORT MODAL (100% Preserved)
           ========================================================================= */}
-      {isPrintModalOpen && (
-        <div className="ulm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-xs">
-          <div className="ulm-modal-dialog w-full max-w-4xl max-h-[90vh] bg-white text-black rounded-[12px] shadow-2xl overflow-y-auto p-8 relative font-serif">
+      {isPrintModalOpen && typeof document !== 'undefined' && createPortal(
+        <div
+          className="ulm-modal-backdrop ulm-glass-backdrop fixed inset-0 z-[99999] flex items-center justify-center p-4 sm:p-6 bg-slate-900/20 dark:bg-[#060410]/55 backdrop-blur-md"
+          onClick={() => setIsPrintModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="ulm-modal-dialog ulm-glass-modal-65 w-full max-w-4xl max-h-[92vh] rounded-[26px] overflow-hidden flex flex-col relative"
+          >
             {/* Action Bar (Hidden in Print) */}
-            <div className="flex items-center justify-between pb-4 mb-6 border-b border-gray-300 print:hidden font-sans">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-gray-800">
-                  Official Report Print Preview (A4)
-                </span>
-                {pdfSavedToast && (
-                  <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold animate-in fade-in">
-                    ✓ PDF Saved Successfully
+            <div className="px-5 sm:px-6 py-4 border-b border-slate-300/70 dark:border-white/12 flex flex-wrap items-center justify-between gap-3 print:hidden font-sans shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-violet-600/12 border border-violet-600/20 text-violet-800 dark:bg-amber-400/15 dark:border-amber-400/30 dark:text-amber-300 flex items-center justify-center shrink-0">
+                  <Printer className="w-4 h-4" strokeWidth={2} />
+                </div>
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                    Official Report Print Preview (A4)
                   </span>
-                )}
+                  {pdfSavedToast && (
+                    <span className="inline-flex items-center gap-1 text-[11px] px-2.5 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-semibold animate-in fade-in">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                      <span>PDF Saved Successfully</span>
+                    </span>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <button
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
                   type="button"
+                  variant="default"
+                  size="sm"
                   onClick={handleSaveAsPdf}
                   disabled={isSavingPdf}
-                  className="ulm-btn-tactile px-4 py-2 bg-gradient-to-r from-[#BC881B] to-[#D4A02A] hover:from-[#D4A02A] hover:to-[#E0B450] text-[#1A1A1A] text-xs font-bold rounded cursor-pointer inline-flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-60"
                   title="Save and download this official report as PDF file"
                 >
-                  <FileDown className="w-3.5 h-3.5 stroke-[2.5]" />
+                  <FileDown className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>{isSavingPdf ? 'Saving PDF...' : 'Save this in PDF'}</span>
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
+                  variant="secondary"
+                  size="sm"
                   onClick={handlePrintReport}
-                  className="ulm-btn-tactile px-4 py-2 bg-black text-white text-xs font-bold rounded cursor-pointer inline-flex items-center gap-1.5 hover:bg-gray-800 transition-colors"
                 >
-                  <Printer className="w-3.5 h-3.5" />
+                  <Printer className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>Send to Printer</span>
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-sm"
                   onClick={() => setIsPrintModalOpen(false)}
-                  className="ulm-btn-tactile px-3 py-2 bg-gray-200 text-gray-800 text-xs font-semibold rounded cursor-pointer hover:bg-gray-300 transition-colors"
+                  aria-label="Close"
                 >
-                  Close
-                </button>
+                  <X className="w-4 h-4" strokeWidth={2} />
+                </Button>
               </div>
             </div>
 
             {/* Printable Content Container with subtle centered page watermark */}
-            <div
-              ref={reportPrintRef}
-              className="space-y-6 bg-white text-black relative overflow-hidden p-2"
-            >
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <div
+                ref={reportPrintRef}
+                className="space-y-6 bg-white text-black relative overflow-hidden p-6 sm:p-8 rounded-xl shadow-md font-serif"
+              >
               {/* Subtle Centered Page Watermark */}
               <div
                 aria-hidden="true"
                 className="pointer-events-none select-none absolute inset-0 z-0 flex items-center justify-center overflow-hidden"
               >
                 <img
-                  src={identity.customCrestUrl || ULM_OFFICIAL_CREST_DATA_URI}
+                  src={activeLogoSrc}
                   alt=""
                   draggable={false}
                   className="w-[300px] h-[300px] object-contain opacity-[0.06]"
@@ -2390,7 +2739,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               {/* Official Institutional Header */}
               <div className="relative z-10 flex items-center justify-center gap-4 border-b-2 border-black pb-4 mb-6">
                 <img
-                  src={identity.customCrestUrl || ULM_OFFICIAL_CREST_DATA_URI}
+                  src={activeLogoSrc}
                   alt={identity.universityName}
                   className="w-14 h-14 object-contain select-none"
                 />
@@ -2422,34 +2771,42 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       <td className="p-2 font-bold bg-gray-100 w-1/4">
                         Total Bibliographic Titles:
                       </td>
-                      <td className="p-2 w-1/4 font-mono font-bold">{counts.totalTitles}</td>
+                      <td className="p-2 w-1/4 font-mono font-bold">
+                        {counts.totalTitles.toLocaleString()}
+                      </td>
                       <td className="p-2 font-bold bg-gray-100 w-1/4">Total Physical Copies:</td>
-                      <td className="p-2 w-1/4 font-mono font-bold">{counts.totalCopies}</td>
+                      <td className="p-2 w-1/4 font-mono font-bold">
+                        {counts.totalCopies.toLocaleString()}
+                      </td>
                     </tr>
                     <tr className="border-b border-gray-300">
                       <td className="p-2 font-bold bg-gray-100">Volumes on Shelf:</td>
                       <td className="p-2 font-mono font-bold text-emerald-800">
-                        {counts.copiesOnShelf}
+                        {counts.copiesOnShelf.toLocaleString()}
                       </td>
                       <td className="p-2 font-bold bg-gray-100">Volumes on Loan:</td>
-                      <td className="p-2 font-mono font-bold">{counts.copiesOnLoan}</td>
+                      <td className="p-2 font-mono font-bold">
+                        {counts.copiesOnLoan.toLocaleString()}
+                      </td>
                     </tr>
                     <tr>
                       <td className="p-2 font-bold bg-gray-100">Active Borrowers:</td>
-                      <td className="p-2 font-mono font-bold">{counts.activeBorrowers}</td>
+                      <td className="p-2 font-mono font-bold">
+                        {counts.activeBorrowers.toLocaleString()}
+                      </td>
                       <td className="p-2 font-bold bg-gray-100">Overdue Volume Rate:</td>
                       <td className="p-2 font-mono font-bold text-red-800">
-                        {counts.overdueLoans} ({counts.overdueRatePercent}%)
+                        {counts.overdueLoans.toLocaleString()} ({counts.overdueRatePercent}%)
                       </td>
                     </tr>
                   </tbody>
                 </table>
               </div>
 
-              {/* Holdings Table */}
+              {/* Holdings Table (All Disciplines Across Full Catalog) */}
               <div className="mb-6">
                 <h3 className="text-sm font-bold uppercase border-b border-gray-400 pb-1 mb-2">
-                  2. Academic Discipline Holdings Breakdown
+                  2. Academic Discipline Holdings Breakdown ({disciplineStats.length} Groups)
                 </h3>
                 <table className="w-full text-xs border border-gray-400 border-collapse">
                   <thead>
@@ -2459,6 +2816,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       <th className="p-2 text-right">Total Copies</th>
                       <th className="p-2 text-right">On Shelf</th>
                       <th className="p-2 text-right">On Loan</th>
+                      <th className="p-2 text-right">Share</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2467,10 +2825,42 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         <td className="p-2 font-medium" dir="auto">
                           {d.category}
                         </td>
-                        <td className="p-2 text-right font-mono">{d.titles}</td>
-                        <td className="p-2 text-right font-mono font-bold">{d.totalCopies}</td>
-                        <td className="p-2 text-right font-mono">{d.available}</td>
-                        <td className="p-2 text-right font-mono">{d.onLoan}</td>
+                        <td className="p-2 text-right font-mono">{d.titles.toLocaleString()}</td>
+                        <td className="p-2 text-right font-mono font-bold">
+                          {d.totalCopies.toLocaleString()}
+                        </td>
+                        <td className="p-2 text-right font-mono">{d.available.toLocaleString()}</td>
+                        <td className="p-2 text-right font-mono">{d.onLoan.toLocaleString()}</td>
+                        <td className="p-2 text-right font-mono">{d.percentOfTotal}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Language Holdings Table (Full Catalog) */}
+              <div className="mb-6">
+                <h3 className="text-sm font-bold uppercase border-b border-gray-400 pb-1 mb-2">
+                  2B. Collection Language Distribution ({visibleLanguages.length} Languages)
+                </h3>
+                <table className="w-full text-xs border border-gray-400 border-collapse">
+                  <thead>
+                    <tr className="bg-gray-100 border-b border-gray-400 text-left">
+                      <th className="p-2">Language</th>
+                      <th className="p-2 text-right">Total Volumes</th>
+                      <th className="p-2 text-right">Catalog Share</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleLanguages.map((lang) => (
+                      <tr key={lang.language} className="border-b border-gray-300">
+                        <td className="p-2 font-medium" dir="auto">
+                          {lang.language}
+                        </td>
+                        <td className="p-2 text-right font-mono font-bold">
+                          {lang.copies.toLocaleString()}
+                        </td>
+                        <td className="p-2 text-right font-mono">{lang.pct}%</td>
                       </tr>
                     ))}
                   </tbody>
@@ -2491,7 +2881,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         <th className="p-2">Book Title</th>
                         <th className="p-2">Due Date</th>
                         <th className="p-2 text-center">Days Overdue</th>
-                        <th className="p-2 text-right">Fine (Rs)</th>
+                        <th className="p-2 text-right">
+                          Fine ({LibraryStorage.getSettings().currency_symbol || 'Rs.'})
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2508,7 +2900,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                           <td className="p-2 text-center font-mono font-bold text-red-800">
                             {o.daysOverdue}
                           </td>
-                          <td className="p-2 text-right font-mono font-bold">Rs {o.fineDue}</td>
+                          <td className="p-2 text-right font-mono font-bold">
+                            {formatLibraryCurrency(o.fineDue)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -2517,19 +2911,31 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               )}
 
               {/* Signature Block */}
-              <div className="pt-12 grid grid-cols-2 gap-12 font-sans text-xs">
-                <div className="border-t border-black pt-2 text-center">
-                  <p className="font-bold">Librarian / In-Charge Library</p>
-                  <p className="text-gray-600">{identity.universityName}</p>
+              <div className="pt-12 grid grid-cols-2 gap-12 font-sans text-xs items-end">
+                <div className="text-center flex flex-col items-center">
+                  {identity.signatory_signature_data_uri && (
+                    <img
+                      src={identity.signatory_signature_data_uri}
+                      alt={`${identity.signatoryTitle || 'Chief Librarian'} signature`}
+                      className="h-10 max-w-[160px] object-contain mb-1 select-none pointer-events-none"
+                      style={{ filter: 'grayscale(100%) contrast(140%)' }}
+                    />
+                  )}
+                  <div className="w-full border-t border-black pt-2 text-center">
+                    <p className="font-bold">{identity.signatoryTitle || 'Chief Librarian'}</p>
+                    <p className="text-gray-600">{identity.universityName}</p>
+                  </div>
                 </div>
                 <div className="border-t border-black pt-2 text-center">
                   <p className="font-bold">Head of Institution / Vice Chancellor</p>
                   <p className="text-gray-600">Administrative Seal &amp; Approval</p>
                 </div>
               </div>
+              </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

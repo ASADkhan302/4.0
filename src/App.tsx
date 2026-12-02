@@ -32,6 +32,14 @@ import { ExcelImportModal } from './components/modals/ExcelImportModal';
 import { BatchLabelPrintModal } from './components/modals/BatchLabelPrintModal';
 import { DataFilesDiffModal } from './components/modals/DataFilesDiffModal';
 import { IssueBookFlowModal } from './components/modals/IssueBookFlowModal';
+import { AdminPinModal } from './components/modals/AdminPinModal';
+import { printFineReceipt } from './services/printAndPdfEngine';
+import {
+  computeLoanFine,
+  formatLibraryCurrency,
+  getEffectiveFinePerDay,
+  getLocalTodayIso,
+} from './utils/circulationRules';
 import { AddEditBorrowerModal } from './components/modals/AddEditBorrowerModal';
 
 import { Book, Borrower, BorrowerStatus, Transaction, HistoryEntry, SystemSettings, NavigationTab, StorageLocationConfig } from './types/library';
@@ -53,9 +61,15 @@ import {
   markWorkstationSetupCompleted
 } from './services/libraryStorageAndMigration';
 import { initDisplayAndThemeSystem } from './services/displayResolutionManager';
-import { ULM_OFFICIAL_CREST_SRC, syncAppDesktopAndFaviconIcon } from './constants/ulmOfficialAssets';
-import { ULM_OFFICIAL_CREST_DATA_URI } from './constants/ulmOfficialCrest';
-import { useInstitutionalIdentity } from './utils/themeTransition';
+import { syncAppDesktopAndFaviconIcon } from './constants/ulmOfficialAssets';
+import {
+  DEFAULT_UNIVERSITY_EMBLEM_DATA_URI,
+  getActiveUniversityLogo,
+  getSanitizedShortCode,
+  hydrateInstitutionalIdentityFromIndexedDb,
+  resetInstitutionalIdentityToNeutral,
+  useInstitutionalIdentity,
+} from './utils/themeTransition';
 import {
   GlobalHeavyTaskOverlay,
   startHeavyTask,
@@ -63,6 +77,15 @@ import {
   finishHeavyTask,
   runHeavyLibraryTask,
 } from './utils/heavyTaskRunner';
+import {
+  SimpleLoadingOverlay,
+  LoadingGate,
+} from './components/modals/SimpleLoadingOverlay';
+import {
+  UnlimitedStorageDriver,
+  UNLIMITED_PAGE_SIZE,
+  MAX_IN_MEMORY_RECORDS_THRESHOLD,
+} from './services/unlimitedStorageDriver';
 
 export default function App() {
   const identity = useInstitutionalIdentity();
@@ -152,10 +175,7 @@ export default function App() {
   // Rule 1: First-Priority Setup Gate on Fresh Install (`ulm_setup_completed_v1 !== 'true'`) or after Factory Reset
   const initialNeedsSetup = useMemo(() => {
     try {
-      const setupFlag = localStorage.getItem('ulm_setup_completed_v1');
-      if (setupFlag === 'false') return true;
-      if (setupFlag !== 'true' && !isWorkstationAlreadyInstalledAndConfigured(0)) return true;
-      return false;
+      return localStorage.getItem('ulm_setup_completed_v1') !== 'true';
     } catch {
       return !isWorkstationAlreadyInstalledAndConfigured(0);
     }
@@ -164,7 +184,7 @@ export default function App() {
   const [isStorageSetupModalOpen, setIsStorageSetupModalOpen] = useState<boolean>(initialNeedsSetup);
   const [isStorageSetupResetMode, setIsStorageSetupResetMode] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('ulm_setup_completed_v1') === 'false';
+      return localStorage.getItem('ulm_setup_completed_v1') !== 'true';
     } catch {
       return false;
     }
@@ -177,38 +197,43 @@ export default function App() {
 
   // True Database Total Book Count (Queried from SQLite / IndexedDB without 5,000 localStorage limit)
   const [dbTotalBooksCount, setDbTotalBooksCount] = useState<number>(0);
+  const dbTotalBooksCountRef = useRef<number>(0);
+  dbTotalBooksCountRef.current = dbTotalBooksCount;
 
   const [booksToBulkDelete, setBooksToBulkDelete] = useState<Book[]>([]);
-
-  // Auto-mark setup completed if IndexedDB / SQLite hydrates with existing books (> 0)
-  useEffect(() => {
-    let explicitlyReset = false;
-    try {
-      explicitlyReset = localStorage.getItem('ulm_setup_completed_v1') === 'false';
-    } catch {}
-    if (explicitlyReset) return;
-    const currentBooks = Math.max(dbTotalBooksCount, books.length);
-    if (currentBooks > 0) {
-      markWorkstationSetupCompleted('existing_catalog_hydrated');
-      setIsStorageSetupModalOpen(false);
-      setIsWelcomeModalOpen(false);
-    }
-  }, [dbTotalBooksCount, books.length]);
+  const [pendingLocateBookId, setPendingLocateBookId] = useState<string | null>(null);
 
   const refreshTrueCount = useCallback(async () => {
     try {
-      const count = await getTrueDatabaseBookCount();
+      const [legacyCount, stats] = await Promise.all([
+        getTrueDatabaseBookCount().catch(() => 0),
+        UnlimitedStorageDriver.refreshStats().catch(() => null),
+      ]);
+      const count = Math.max(legacyCount, stats?.totalBooks || 0);
       if (count > 0) {
         setDbTotalBooksCount(count);
-        markWorkstationSetupCompleted('existing_catalog_hydrated');
       }
     } catch (_) {}
   }, []);
 
-  // Initialize Display Resolution Manager & Liquid Glass Theme Orchestrator
+  // Initialize Display Resolution Manager, Unlimited Disk-Backed Storage (navigator.storage.persist) & Universal Settings/Identity IDB Hydration
   useEffect(() => {
     initDisplayAndThemeSystem();
+    void UnlimitedStorageDriver.init();
+    void hydrateInstitutionalIdentityFromIndexedDb();
+    void LibraryStorage.hydrateSettingsFromIndexedDb().then((hydrated) => {
+      setSettings(hydrated);
+    });
   }, []);
+
+  // Sync window/document title & favicon/desktop icon whenever institutional identity changes
+  useEffect(() => {
+    const nextTitle = `${identity.universityName} — ${identity.libraryDepartmentName}`;
+    if (typeof document !== 'undefined') {
+      document.title = nextTitle;
+    }
+    syncAppDesktopAndFaviconIcon(getActiveUniversityLogo(identity), nextTitle);
+  }, [identity.universityName, identity.libraryDepartmentName, identity.customLogoDataUri, identity.customCrestUrl]);
 
   // Initialize BookSheetService and monitor waiting items
   useEffect(() => {
@@ -257,13 +282,14 @@ export default function App() {
     });
   }, [refreshTrueCount]);
 
-  // Sync document.title and Desktop/Favicon Icon with official ULM 2017 Crest or Custom Crest
+  // Sync document.title and Desktop/Favicon Icon with active university logo
   useEffect(() => {
-    const activeCrest = identity.customCrestUrl || settings.customLogoDataUri || ULM_OFFICIAL_CREST_SRC;
-    syncAppDesktopAndFaviconIcon(activeCrest);
-    const activeUniv = identity.universityName || settings.university_name || 'University of Lakki Marwat';
+    const activeCrest = getActiveUniversityLogo(identity);
+    const activeUniv = identity.universityName || settings.university_name || 'University Library Management System';
     const activeLib = identity.libraryDepartmentName || settings.library_name || 'Central Campus Library';
-    document.title = `${activeUniv} — ${activeLib}`;
+    const pageTitle = `${activeUniv} — ${activeLib}`;
+    syncAppDesktopAndFaviconIcon(activeCrest, pageTitle);
+    document.title = pageTitle;
   }, [identity, settings.university_name, settings.library_name, settings.customLogoDataUri]);
 
   const handleSplashComplete = useCallback(async () => {
@@ -340,75 +366,117 @@ export default function App() {
   }, []);
 
   // Reload all data from local repository & persistent IndexedDB directly
+  // Uses 200ms anti-flash LoadingGate & enforces strict 36-row RAM window when > 10,000 books
   const reloadData = useCallback(async (showLoadingOverlay = false) => {
-    if (showLoadingOverlay) {
-      await startHeavyTask(
-        'Loading Library Database',
-        'Hydrating catalog & circulation records from IndexedDB...',
-        0
-      );
-    }
-    try {
-      const isCleared = typeof window !== 'undefined' && localStorage.getItem('ulm_database_cleared') === 'true';
-      if (isCleared) {
-        setBooks([]);
-        setDbTotalBooksCount(0);
-      } else {
-        const dbBooks = await LibraryStorage.loadAllBooksFromDb();
-        if (showLoadingOverlay) {
-          updateHeavyTaskProgress(
-            dbBooks.length,
-            Math.max(1, dbBooks.length),
-            `Loaded ${dbBooks.length.toLocaleString()} volumes from IndexedDB...`
-          );
-        }
-        setBooks(dbBooks);
-        setDbTotalBooksCount(dbBooks.length);
-        if (dbBooks && dbBooks.length > 0) {
-          const serialInfo = computeNextSerial(dbBooks);
-          try {
-            localStorage.setItem('ulm_highest_serial_number_v1', String(serialInfo.maxSerial));
-            localStorage.setItem('ulm_catalog_total_count_v1', String(dbBooks.length));
-          } catch (_) {}
-          // Mirror to localStorage ONLY when <= 1500 books to prevent synchronous JSON.stringify hangs
-          if (dbBooks.length <= 1500) {
-            try {
-              const json = JSON.stringify(dbBooks);
-              localStorage.setItem('ulm_lms_books_v1', json);
-              localStorage.setItem('ulm_library_books_master_v1', json);
-            } catch (_) {}
-            LibraryStorage.syncBookAlmariPlacements(dbBooks);
+    const executeLoad = async () => {
+      try {
+        await LibraryStorage.hydrateAllFromIndexedDb();
+        const isCleared =
+          typeof window !== 'undefined' &&
+          localStorage.getItem('ulm_database_cleared') === 'true';
+        if (isCleared) {
+          setBooks([]);
+          setDbTotalBooksCount(0);
+        } else {
+          const [legacyCount, unlimitedStats] = await Promise.all([
+            getTrueDatabaseBookCount().catch(() => 0),
+            UnlimitedStorageDriver.refreshStats().catch(() => null),
+          ]);
+          const trueTotal = Math.max(legacyCount, unlimitedStats?.totalBooks || 0);
+
+          if (trueTotal > MAX_IN_MEMORY_RECORDS_THRESHOLD) {
+            // Strict 36-row paged window (< 120 MB RAM) — never load > 10,000 records into React state
+            const unlimitedPage = await UnlimitedStorageDriver.queryPage<Book>(
+              'books',
+              { sortBy: 'newest' },
+              { offset: 0, limit: UNLIMITED_PAGE_SIZE }
+            ).catch(() => null);
+
+            let firstWindow: Book[] = unlimitedPage?.rows || [];
+            if (firstWindow.length === 0 && typeof window !== 'undefined' && window.ulmLibraryApi) {
+              const legacyPage = await window.ulmLibraryApi
+                .queryBooks({ page: 1, pageSize: UNLIMITED_PAGE_SIZE })
+                .catch(() => null);
+              firstWindow = ((legacyPage?.items || []) as unknown as Book[]);
+            }
+            setBooks(firstWindow);
+            setDbTotalBooksCount(trueTotal);
+          } else {
+            let dbBooks = await LibraryStorage.loadAllBooksFromDb();
+            if (dbBooks.length === 0 && (unlimitedStats?.totalBooks || 0) > 0) {
+              const restoredFromUnlimited: Book[] = [];
+              await UnlimitedStorageDriver.iterateTableInChunks<Book>('books', 2000, async (chunk) => {
+                restoredFromUnlimited.push(...chunk);
+              });
+              dbBooks = restoredFromUnlimited;
+            }
+            setBooks(dbBooks);
+            setDbTotalBooksCount(Math.max(dbBooks.length, trueTotal));
+            if (dbBooks && dbBooks.length > 0) {
+              const serialInfo = computeNextSerial(dbBooks);
+              try {
+                localStorage.setItem('ulm_highest_serial_number_v1', String(serialInfo.maxSerial));
+                localStorage.setItem('ulm_catalog_total_count_v1', String(dbBooks.length));
+              } catch (_) {}
+              // Mirror placements in RAM only for small catalogs (zero localStorage record arrays)
+              if (dbBooks.length <= 1500) {
+                LibraryStorage.syncBookAlmariPlacements(dbBooks);
+              }
+            }
           }
         }
+      } catch (_) {
+        setBooks([]);
       }
-    } catch (_) {
-      setBooks([]);
-    } finally {
-      if (showLoadingOverlay) {
-        finishHeavyTask();
-      }
+      setBorrowers(LibraryStorage.getBorrowers());
+      setTransactions(LibraryStorage.getTransactions());
+      setHistory(LibraryStorage.getHistory());
+      setSettings(LibraryStorage.getSettings());
+      void refreshTrueCount();
+    };
+
+    if (showLoadingOverlay) {
+      await LoadingGate.run('Syncing data…', async () => {
+        await executeLoad();
+      });
+    } else {
+      await executeLoad();
     }
-    setBorrowers(LibraryStorage.getBorrowers());
-    setTransactions(LibraryStorage.getTransactions());
-    setHistory(LibraryStorage.getHistory());
-    setSettings(LibraryStorage.getSettings());
-    void refreshTrueCount();
   }, [refreshTrueCount]);
 
   useEffect(() => {
     void reloadData(!initialNeedsSetup);
   }, [reloadData, initialNeedsSetup]);
 
-  // Rule #5 & User Choice: Automatically repair legacy duplicate barcodes on launch
+  // Rule #5 & User Choice: Automatically repair legacy duplicate barcodes on launch (guarded against > 10k scale)
   useEffect(() => {
-    repairAllBookSeriesAndBarcodes().then(res => {
-      if (res.repairedCount > 0) {
-        console.log(`[ULM-Barcode] Auto-repaired ${res.repairedCount} books with unique sequential 13-digit barcodes`);
-        void reloadData(false);
+    let cancelled = false;
+    const runGuardedRepair = async () => {
+      try {
+        if (typeof window !== 'undefined' && localStorage.getItem('ulm_barcode_repair_done_v1') === 'true') {
+          return;
+        }
+        const [stats, legacyCount] = await Promise.all([
+          UnlimitedStorageDriver.getStats().catch(() => null),
+          getTrueDatabaseBookCount().catch(() => 0),
+        ]);
+        const effectiveTotal = Math.max(stats?.totalBooks || 0, legacyCount);
+        if (effectiveTotal > MAX_IN_MEMORY_RECORDS_THRESHOLD) {
+          return;
+        }
+        const res = await repairAllBookSeriesAndBarcodes();
+        if (!cancelled && res.repairedCount > 0) {
+          console.log(`[ULM-Barcode] Auto-repaired ${res.repairedCount} books with unique sequential 13-digit barcodes`);
+          void reloadData(false);
+        }
+      } catch (err) {
+        console.warn('[ULM-Barcode] Auto-repair note:', err);
       }
-    }).catch(err => {
-      console.warn('[ULM-Barcode] Auto-repair note:', err);
-    });
+    };
+    void runGuardedRepair();
+    return () => {
+      cancelled = true;
+    };
   }, [reloadData]);
 
   // Real-time reactive data sync: whenever books, loans, or imports change, refresh app state instantly
@@ -420,11 +488,55 @@ export default function App() {
       void reloadData(false);
     };
     const handleSyncEvent = (e: Event) => {
-      const custom = e as CustomEvent<{ books?: Book[]; loans?: Transaction[] }>;
+      const custom = e as CustomEvent<{
+        books?: Book[];
+        loans?: Transaction[];
+        totalBooksInDb?: number;
+        deletedIds?: string[];
+        reason?: string;
+      }>;
+      const inDiskPagedMode = dbTotalBooksCountRef.current > MAX_IN_MEMORY_RECORDS_THRESHOLD;
+
+      if (typeof custom.detail?.totalBooksInDb === 'number') {
+        setDbTotalBooksCount(custom.detail.totalBooksInDb);
+      }
+
+      if (Array.isArray(custom.detail?.deletedIds) && custom.detail.deletedIds.length > 0) {
+        const delSet = new Set(custom.detail.deletedIds.map((id) => String(id || '').trim()).filter(Boolean));
+        if (delSet.size > 0) {
+          setBooks((prev) => prev.filter((b) => !delSet.has(String(b.id || '').trim())));
+        }
+      }
+
       if (custom.detail?.books && Array.isArray(custom.detail.books)) {
-        // Always replace authoritatively — NEVER merge back stale deleted books
-        setBooks([...custom.detail.books]);
-        setDbTotalBooksCount(custom.detail.books.length);
+        if (custom.detail.reason === 'reset_to_zero' || custom.detail?.totalBooksInDb === 0) {
+          setBooks([]);
+          setDbTotalBooksCount(0);
+        } else if (custom.detail.reason === 'backup_restore') {
+          setBooks([...custom.detail.books]);
+          const nextTotal =
+            typeof (custom.detail as any)?.totalBooksInDb === 'number'
+              ? (custom.detail as any).totalBooksInDb
+              : typeof (custom.detail as any)?.totalDbBooksCount === 'number'
+              ? (custom.detail as any).totalDbBooksCount
+              : undefined;
+          if (typeof nextTotal === 'number') {
+            setDbTotalBooksCount(nextTotal);
+          }
+        } else if (inDiskPagedMode && custom.detail.books.length <= UNLIMITED_PAGE_SIZE) {
+          // Never collapse disk-paged total count to an in-memory window length (0 or 35/36)
+          if (typeof custom.detail?.totalBooksInDb !== 'number') {
+            void refreshTrueCount();
+          }
+        } else {
+          // Always replace authoritatively — NEVER merge back stale deleted books
+          setBooks([...custom.detail.books]);
+          setDbTotalBooksCount(
+            typeof custom.detail?.totalBooksInDb === 'number'
+              ? custom.detail.totalBooksInDb
+              : custom.detail.books.length
+          );
+        }
       }
       if (custom.detail?.loans && Array.isArray(custom.detail.loans)) {
         setTransactions([...custom.detail.loans]);
@@ -450,7 +562,7 @@ export default function App() {
       window.removeEventListener('storage', handleStorageEvent);
       window.removeEventListener('ulm-branding-sync', handleBrandingSync);
     };
-  }, [reloadData]);
+  }, [reloadData, refreshTrueCount]);
 
   // Global Keyboard shortcuts (e.g. Ctrl+K)
   useEffect(() => {
@@ -532,23 +644,149 @@ export default function App() {
     return res;
   };
 
-  const handleUpdateBook = (id: string, updates: Partial<Book>) => {
-    const res = LibraryStorage.updateBook(id, updates);
-    if (res.success) {
-      reloadData();
+  const handleUpdateBook = async (id: string, updates: Partial<Book>) => {
+    const almaris = AlmariService.getAlmaris();
+    const matchedAlmari = updates.almari_id
+      ? almaris.find((a) => a.id === updates.almari_id)
+      : undefined;
+    const resolvedCallNo = (
+      updates.dewey_call_number ??
+      updates.dewey_call_no ??
+      updates.call_number ??
+      ''
+    ).trim();
+
+    const normalizedUpdates: Partial<Book> = {
+      ...updates,
+      ...(resolvedCallNo
+        ? {
+            dewey_call_number: resolvedCallNo,
+            dewey_call_no: resolvedCallNo,
+            call_number: resolvedCallNo,
+          }
+        : {}),
+      ...(updates.almari_id !== undefined
+        ? {
+            almari_id: updates.almari_id,
+            almari_code: matchedAlmari ? matchedAlmari.code : updates.almari_code || '',
+            almari_name: matchedAlmari
+              ? matchedAlmari.name_en || matchedAlmari.code
+              : updates.almari_name || '',
+            cupboard: matchedAlmari ? matchedAlmari.code : updates.cupboard || '',
+          }
+        : {}),
+    };
+
+    const inDiskPagedMode = dbTotalBooksCountRef.current > MAX_IN_MEMORY_RECORDS_THRESHOLD;
+    let savedBook: Book | undefined;
+    let res: { success: boolean; message: string; book?: Book };
+
+    if (!inDiskPagedMode) {
+      res = LibraryStorage.updateBook(id, normalizedUpdates);
+      savedBook = res.book;
+    } else {
+      res = { success: false, message: '' };
+    }
+
+    // In Unlimited Paged Mode (or if legacy cache didn't contain the book), update authoritatively via UnlimitedStorageDriver
+    if (!savedBook) {
+      const existingFromState =
+        books.find((b) => b.id === id) ||
+        (bookToEdit && bookToEdit.id === id ? bookToEdit : undefined) ||
+        (selectedBookForDetails && selectedBookForDetails.id === id
+          ? selectedBookForDetails
+          : undefined);
+      const existingFromDriver =
+        existingFromState ||
+        (await UnlimitedStorageDriver.getByIndex<Book>('books', 'id', id).catch(() => null)) ||
+        undefined;
+
+      if (!existingFromDriver) {
+        return res.message
+          ? res
+          : { success: false, message: 'Book record not found in library database.' };
+      }
+
+      const now = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const effectiveCallNo = (
+        normalizedUpdates.dewey_call_number ||
+        normalizedUpdates.call_number ||
+        existingFromDriver.dewey_call_number ||
+        existingFromDriver.call_number ||
+        ''
+      ).trim();
+
+      savedBook = {
+        ...existingFromDriver,
+        ...normalizedUpdates,
+        book_name: (normalizedUpdates.book_name ?? existingFromDriver.book_name ?? '').trim(),
+        title: (normalizedUpdates.book_name ?? existingFromDriver.book_name ?? '').trim(),
+        dewey_call_number: effectiveCallNo,
+        dewey_call_no: effectiveCallNo,
+        call_number: effectiveCallNo,
+        updated_at: now,
+      };
+      res = { success: true, message: 'Book record updated successfully.', book: savedBook };
+    }
+
+    if (res.success && savedBook) {
+      // Authoritatively persist to UnlimitedStorageDriver (IndexedDB ulm_unlimited_db_v4 & native SQLite)
+      try {
+        await UnlimitedStorageDriver.upsertBatch('books', [
+          savedBook as unknown as Record<string, unknown>,
+        ]);
+        if (savedBook.almari_id && Number(savedBook.shelf_no) >= 1) {
+          await UnlimitedStorageDriver.upsertBatch('placements', [
+            {
+              book_id: savedBook.id,
+              almari_id: savedBook.almari_id,
+              shelf_no: Number(savedBook.shelf_no) || 1,
+              updated_at: new Date().toISOString(),
+            },
+          ]);
+        } else if (normalizedUpdates.almari_id === '') {
+          await UnlimitedStorageDriver.deleteByIds('placements', [savedBook.id]).catch(() => {});
+        }
+      } catch (err) {
+        console.warn('[ULM] UnlimitedStorageDriver edit upsert notice:', err);
+      }
+
+      // Immediately patch React books state & details modal so Barcode Studio never sees stale metadata
+      const finalBook = savedBook;
+      setBooks((prev) => prev.map((b) => (b.id === id ? { ...b, ...finalBook } : b)));
+      if (selectedBookForDetails && selectedBookForDetails.id === id) {
+        setSelectedBookForDetails((prev) => (prev ? { ...prev, ...finalBook } : null));
+      }
+      if (bookForPrint && bookForPrint.id === id) {
+        setBookForPrint((prev) => (prev ? { ...prev, ...finalBook } : null));
+      }
+
+      window.dispatchEvent(
+        new CustomEvent('ulm-library-sync', {
+          detail: {
+            updatedBooks: [finalBook],
+            reason: 'book_edit',
+            timestamp: Date.now(),
+          },
+        })
+      );
+
+      if (!inDiskPagedMode) {
+        void reloadData();
+      }
+
       playClickSound();
-      const metaLabel = updates.accession_no
-        ? `Acc #${updates.accession_no}${updates.barcode ? ` · ${updates.barcode}` : ''}`
-        : updates.barcode || undefined;
+      const metaLabel = finalBook.accession_no
+        ? `Acc #${finalBook.accession_no}${finalBook.barcode ? ` · ${finalBook.barcode}` : ''}`
+        : finalBook.barcode || undefined;
       notifyGlassToast({
         type: 'success',
         title: 'Book Record Updated',
-        message: updates.book_name ? `Updated "${updates.book_name}".` : 'Book record updated successfully.',
+        message: finalBook.book_name
+          ? `Updated "${finalBook.book_name}".`
+          : 'Book record updated successfully.',
         meta: metaLabel,
       });
-      if (selectedBookForDetails && selectedBookForDetails.id === id) {
-        setSelectedBookForDetails(prev => prev ? { ...prev, ...updates } : null);
-      }
     }
     return res;
   };
@@ -602,8 +840,50 @@ export default function App() {
           res.deletedBooks.map((b) => String(b.barcode || '').trim().toUpperCase()).filter(Boolean)
         );
 
-        setBooks(res.remainingBooks);
-        setDbTotalBooksCount(res.remainingBooks.length);
+        const inDiskPagedMode =
+          dbTotalBooksCountRef.current > MAX_IN_MEMORY_RECORDS_THRESHOLD ||
+          (typeof res.totalBooksInDb === 'number' &&
+            res.totalBooksInDb > MAX_IN_MEMORY_RECORDS_THRESHOLD);
+
+        if (inDiskPagedMode) {
+          // NEVER set dbTotalBooksCount to remainingBooks.length (35) in disk-paged mode!
+          setBooks((prev) =>
+            prev.filter((b) => {
+              const bId = String(b.id || '').trim();
+              const bBc = String(b.barcode || '').trim().toUpperCase();
+              return !deletedIds.has(bId) && (!bBc || !deletedBarcodes.has(bBc));
+            })
+          );
+          const freshStats = await UnlimitedStorageDriver.getStats().catch(() => null);
+          const authoritativeTotal =
+            typeof freshStats?.totalBooks === 'number'
+              ? freshStats.totalBooks
+              : typeof res.totalBooksInDb === 'number'
+              ? res.totalBooksInDb
+              : Math.max(0, dbTotalBooksCountRef.current - res.deletedCount);
+          setDbTotalBooksCount(authoritativeTotal);
+
+          // Refill Page 1 window cleanly to 36 cards in background
+          void UnlimitedStorageDriver.queryPage<Book>(
+            'books',
+            { sortBy: 'newest' },
+            { offset: 0, limit: UNLIMITED_PAGE_SIZE }
+          )
+            .then((pageRes) => {
+              if (pageRes && Array.isArray(pageRes.rows)) {
+                setBooks(pageRes.rows);
+              }
+            })
+            .catch(() => {});
+        } else {
+          setBooks(res.remainingBooks);
+          setDbTotalBooksCount(
+            typeof res.totalBooksInDb === 'number'
+              ? res.totalBooksInDb
+              : res.remainingBooks.length
+          );
+        }
+
         setTransactions(res.updatedLoans);
         setHistory(LibraryStorage.getHistory());
         setBookToDelete(null);
@@ -664,6 +944,12 @@ export default function App() {
     [books, transactions, selectedBookForDetails, bookToEdit]
   );
 
+  const [pendingBulkDeleteAction, setPendingBulkDeleteAction] = useState<{
+    targetBooks: Book[];
+    permanent: boolean;
+    forceCloseActiveLoans: boolean;
+  } | null>(null);
+
   const handleConfirmDeleteBook = async (
     targetBook: Book,
     permanent: boolean,
@@ -677,6 +963,10 @@ export default function App() {
     permanent: boolean,
     forceCloseActiveLoans: boolean = false
   ) => {
+    if (settings.admin_pin_hash && targetBooks.length > 1) {
+      setPendingBulkDeleteAction({ targetBooks, permanent, forceCloseActiveLoans });
+      return;
+    }
     await executeBooksDeletion(targetBooks, permanent, forceCloseActiveLoans);
   };
 
@@ -684,7 +974,8 @@ export default function App() {
   const handleAddBorrower = (borrowerData: Omit<Borrower, 'id' | 'created_at' | 'updated_at' | 'is_active'>) => {
     const res = LibraryStorage.addBorrower(borrowerData);
     if (res.success) {
-      reloadData();
+      setBorrowers(LibraryStorage.getBorrowers());
+      void reloadData();
       playClickSound();
       notifyGlassToast({
         type: 'success',
@@ -706,7 +997,8 @@ export default function App() {
   const handleUpdateBorrower = (id: string, updates: Partial<Borrower>) => {
     const res = LibraryStorage.updateBorrower(id, updates);
     if (res.success) {
-      reloadData();
+      setBorrowers(LibraryStorage.getBorrowers());
+      void reloadData();
       playClickSound();
       notifyGlassToast({
         type: 'success',
@@ -737,7 +1029,8 @@ export default function App() {
       }
     });
     if (imported > 0) {
-      reloadData();
+      setBorrowers(LibraryStorage.getBorrowers());
+      void reloadData();
       playSuccessBarcodeBeep();
       notifyGlassToast({
         type: 'success',
@@ -756,7 +1049,8 @@ export default function App() {
   const handleConfirmDeleteBorrower = (borrowerId: string, permanent: boolean) => {
     const res = LibraryStorage.deleteBorrower(borrowerId, permanent);
     if (res.success) {
-      reloadData();
+      setBorrowers(LibraryStorage.getBorrowers());
+      void reloadData();
       playClickSound();
       notifyGlassToast({
         type: 'danger',
@@ -781,11 +1075,46 @@ export default function App() {
     bookId: string,
     borrowerId: string,
     daysOrDueDate: number | string = 14,
-    options?: { overrideQuota?: boolean; overrideReason?: string }
+    options?: { overrideQuota?: boolean; overrideReason?: string; bookOverride?: Book }
   ) => {
-    const res = LibraryStorage.issueBook(bookId, borrowerId, daysOrDueDate, options);
+    const inMemoryMatch =
+      options?.bookOverride ||
+      books.find((b) => (b.id === bookId || b.barcode === bookId) && b.is_active !== false);
+    const effectiveOptions = inMemoryMatch
+      ? { ...options, bookOverride: inMemoryMatch }
+      : options;
+
+    const res = LibraryStorage.issueBook(bookId, borrowerId, daysOrDueDate, effectiveOptions);
     if (res.success) {
+      if (res.updatedBook) {
+        const patched = res.updatedBook;
+        setBooks((prev) =>
+          prev.map((item) =>
+            item.id === patched.id || (patched.barcode && item.barcode === patched.barcode)
+              ? { ...item, ...patched }
+              : item
+          )
+        );
+        setSelectedBookForDetails((prev) =>
+          prev && (prev.id === patched.id || (patched.barcode && prev.barcode === patched.barcode))
+            ? { ...prev, ...patched }
+            : prev
+        );
+        setBookForPrint((prev) =>
+          prev && (prev.id === patched.id || (patched.barcode && prev.barcode === patched.barcode))
+            ? { ...prev, ...patched }
+            : prev
+        );
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('ulm-library-sync', {
+              detail: { updatedBooks: [patched], reason: 'book_issue' },
+            })
+          );
+        }
+      }
       reloadData();
+      void UnlimitedStorageDriver.refreshStats().catch(() => {});
       playSuccessBarcodeBeep();
       notifyGlassToast({
         type: 'success',
@@ -812,9 +1141,24 @@ export default function App() {
     setIsIssueFlowOpen(true);
   };
 
+  const handleOpenBookDetailsById = (bookId: string) => {
+    const clean = String(bookId || '').trim();
+    if (!clean) return;
+    const localMatch = books.find((item) => item.id === clean || item.barcode === clean);
+    if (localMatch) {
+      setSelectedBookForDetails(localMatch);
+      return;
+    }
+    void UnlimitedStorageDriver.findBookByCodeOrId<Book>(clean)
+      .then((diskBook) => {
+        if (diskBook) setSelectedBookForDetails(diskBook);
+      })
+      .catch(() => {});
+  };
+
   const handleReturnBook = (transactionId: string) => {
     const txBefore = transactions.find(
-      t =>
+      (t) =>
         t.id === transactionId ||
         ((t.book_id === transactionId || t.barcode === transactionId) &&
           String(t.status || '').toUpperCase() !== 'RETURNED' &&
@@ -822,18 +1166,58 @@ export default function App() {
     );
     const res = LibraryStorage.returnBook(transactionId);
     if (res.success) {
-      reloadData();
-      playSuccessBarcodeBeep();
-      let fineMeta = 'On Time · Rs. 0';
-      if (txBefore?.due_date) {
-        const todayStr = new Date().toISOString().split('T')[0];
-        if (txBefore.due_date < todayStr) {
-          const diffMs = new Date(todayStr).getTime() - new Date(txBefore.due_date).getTime();
-          const diffDays = Number.isFinite(diffMs) && diffMs > 0 ? Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24))) : 0;
-          const fineRate = Number.isFinite(Number(settings.fine_per_day_pkr)) ? Math.max(0, Number(settings.fine_per_day_pkr)) : 50;
-          const fine = diffDays * fineRate;
-          fineMeta = fine > 0 ? `Overdue ${diffDays}d · Fine: Rs. ${fine}` : 'On Time · Rs. 0';
+      const targetBookId = res.transaction?.book_id || txBefore?.book_id || '';
+      const targetBarcode = res.transaction?.barcode || txBefore?.barcode || '';
+      if (targetBookId || targetBarcode) {
+        const nowStr = new Date().toISOString().replace('T', ' ').substring(0, 19);
+        const applyReturnPatch = (item: Book): Book => {
+          const totalQty = Math.max(1, Number(item.total_quantity ?? item.total_copies ?? 1) || 1);
+          return {
+            ...item,
+            available_quantity: totalQty,
+            available_copies: totalQty,
+            status: 'Available',
+            is_checked_out: false,
+            active_loan_id: undefined,
+            borrower_name: undefined,
+            due_date: undefined,
+            updated_at: nowStr,
+          };
+        };
+        setBooks((prev) =>
+          prev.map((item) =>
+            (targetBookId && item.id === targetBookId) ||
+            (targetBarcode && item.barcode === targetBarcode)
+              ? applyReturnPatch(item)
+              : item
+          )
+        );
+        setSelectedBookForDetails((prev) =>
+          prev &&
+          ((targetBookId && prev.id === targetBookId) ||
+            (targetBarcode && prev.barcode === targetBarcode))
+            ? applyReturnPatch(prev)
+            : prev
+        );
+        if (res.updatedBook && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('ulm-library-sync', {
+              detail: { updatedBooks: [res.updatedBook], reason: 'book_return' },
+            })
+          );
         }
+      }
+      reloadData();
+      void UnlimitedStorageDriver.refreshStats().catch(() => {});
+      playSuccessBarcodeBeep();
+      const liveSettings = LibraryStorage.getSettings();
+      let fineMeta = `On Time · ${formatLibraryCurrency(0, liveSettings)}`;
+      if (txBefore?.due_date) {
+        const fineRate = getEffectiveFinePerDay(liveSettings);
+        const breakdown = computeLoanFine(txBefore, fineRate, getLocalTodayIso());
+        fineMeta = breakdown.outstandingPkr > 0
+          ? `Overdue ${breakdown.overdueDays}d · Fine: ${formatLibraryCurrency(breakdown.outstandingPkr, liveSettings)}`
+          : `On Time · ${formatLibraryCurrency(0, liveSettings)}`;
       }
       notifyGlassToast({
         type: 'success',
@@ -852,9 +1236,82 @@ export default function App() {
     return res;
   };
 
+  const handleRenewLoan = (transactionId: string) => {
+    const res = LibraryStorage.renewLoan(transactionId, 14);
+    if (res.success) {
+      if (res.transaction) {
+        const renewedTx = res.transaction;
+        setBooks((prev) =>
+          prev.map((item) =>
+            item.id === renewedTx.book_id || (renewedTx.barcode && item.barcode === renewedTx.barcode)
+              ? { ...item, due_date: renewedTx.due_date }
+              : item
+          )
+        );
+      }
+      reloadData();
+      playSuccessBarcodeBeep();
+      notifyGlassToast({
+        type: 'success',
+        title: 'Loan Renewed (+14 Days)',
+        message: res.message,
+        meta: res.transaction?.due_date ? `New Due: ${res.transaction.due_date}` : undefined,
+      });
+    } else {
+      playErrorBeep();
+      notifyGlassToast({
+        type: 'warning',
+        title: 'Renewal Blocked',
+        message: res.message,
+      });
+    }
+  };
+
+  const handleSettleFine = async (transactionId: string, action: 'PAYMENT' | 'WAIVER') => {
+    const res = LibraryStorage.recordFineSettlement(transactionId, action);
+    if (res.success && res.entry) {
+      reloadData();
+      playSuccessBarcodeBeep();
+      notifyGlassToast({
+        type: 'success',
+        title: action === 'WAIVER' ? 'Overdue Fine Waived' : 'Fine Payment Recorded',
+        message: res.message,
+        meta: res.entry.receipt_no,
+      });
+      const member = borrowers.find(b => b.id === res.entry?.borrower_id);
+      await printFineReceipt({
+        receiptNo: res.entry.receipt_no,
+        action: res.entry.action,
+        amountPkr: res.entry.amount_pkr,
+        borrowerName: res.entry.borrower_name,
+        memberId: member?.university_id || member?.student_id || res.entry.borrower_id,
+        bookTitle: res.entry.book_name,
+        barcode: res.transaction?.barcode || '',
+        operator: res.entry.operator,
+        dateTime: res.entry.created_at,
+        note: res.entry.note,
+      });
+    } else {
+      playErrorBeep();
+      notifyGlassToast({
+        type: 'warning',
+        title: 'Fine Settlement Notice',
+        message: res.message,
+      });
+    }
+  };
+
+  // Memoized selected books list (only passed when explicit bookIds are selected for BatchLabelPrintModal)
+  const activeBooksForBatchPrint = useMemo(() => {
+    if (!isBatchLabelPrintOpen) return [];
+    if (batchPrintBookIds.length === 0) return [];
+    const idSet = new Set(batchPrintBookIds);
+    return books.filter((b) => b.is_active !== false && idSet.has(b.id));
+  }, [books, isBatchLabelPrintOpen, batchPrintBookIds]);
+
   // Quick Export
   const handleQuickExport = () => {
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getLocalTodayIso();
     const data = books.filter(b => b.is_active).map(b => ({
       Barcode: b.barcode,
       ISBN: b.isbn,
@@ -866,7 +1323,8 @@ export default function App() {
       Shelf: b.shelf,
       DeweyCallNumber: b.dewey_call_number,
     }));
-    const exportFilename = `ULM_LMS_Catalog_Export_${todayStr}.csv`;
+    const shortCodePrefix = getSanitizedShortCode(identity);
+    const exportFilename = `${shortCodePrefix}_LMS_Catalog_Export_${todayStr}.csv`;
     LibraryStorage.exportCsv(data, exportFilename);
     notifyGlassToast({
       type: 'success',
@@ -890,10 +1348,17 @@ export default function App() {
   const handleClearDemoData = async () => {
     await LibraryStorage.clearAllDatabaseStores();
     const res = LibraryStorage.clearDemoData();
+    resetInstitutionalIdentityToNeutral(true);
     try {
-      localStorage.setItem('ulm_setup_completed_v1', 'false');
+      localStorage.removeItem('ulm_setup_completed_v1');
+      localStorage.removeItem('ulm_institutional_identity_v1');
+      localStorage.removeItem('ulm_library_repo_path_v1');
+      localStorage.setItem('ulm_factory_reset_empty_v1', 'true');
     } catch (_) {}
+    setSettings(LibraryStorage.getSettings());
     setBooks([]);
+    setBorrowers([]);
+    setTransactions([]);
     setDbTotalBooksCount(0);
     await reloadData();
     playClickSound();
@@ -1018,7 +1483,7 @@ export default function App() {
             {/* 5. Liquid Amber Orb (center) */}
             <div className="w-[500px] h-[500px] rounded-full ulm-ambient-amber-orb absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none opacity-60" />
 
-            {/* Official ULM 2017 Crest Full-Application Background Watermark */}
+            {/* Universal University Logo Full-Application Background Watermark */}
             <div
               id="app-bg-watermark"
               aria-hidden="true"
@@ -1026,12 +1491,12 @@ export default function App() {
               style={{ left: '15rem', top: '3.75rem' }}
             >
               <img
-                src={identity.customCrestUrl || settings.customLogoDataUri || ULM_OFFICIAL_CREST_SRC}
+                src={getActiveUniversityLogo(identity)}
                 alt={`${identity.universityName} Watermark`}
                 draggable={false}
                 onError={(e) => {
                   e.currentTarget.onerror = null;
-                  e.currentTarget.src = ULM_OFFICIAL_CREST_SRC;
+                  e.currentTarget.src = DEFAULT_UNIVERSITY_EMBLEM_DATA_URI;
                 }}
                 className="ulm-app-bg-watermark w-[380px] h-[380px] md:w-[460px] md:h-[460px] object-contain opacity-[0.045] dark:opacity-[0.055] pointer-events-none select-none z-0"
               />
@@ -1051,7 +1516,13 @@ export default function App() {
             books={books}
             transactions={transactions}
             totalDbBooksCount={totalBooksCount}
+            isSplashActive={showSplash}
             onNavigateToAlmaris={() => handleTabChange('almaris')}
+            onLocateBookInAlmari={(book) => {
+              setSelectedBookForDetails(null);
+              setPendingLocateBookId(book.id || book.barcode);
+              handleTabChange('almaris');
+            }}
             onSelectBook={(book) => setSelectedBookForDetails(book)}
             onEditBook={(book) => {
               setBookToEdit(book);
@@ -1087,6 +1558,9 @@ export default function App() {
           <AlmariErrorBoundary fallbackTitle="Error loading Almaris & Shelves" onReset={() => handleTabChange('almaris')}>
             <AlmariView
               books={books}
+              transactions={transactions}
+              initialLocateBookId={pendingLocateBookId}
+              onConsumeLocateBookId={() => setPendingLocateBookId(null)}
               onUpdateBooks={(updatedBooks) => {
                 setBooks(updatedBooks);
               }}
@@ -1114,10 +1588,9 @@ export default function App() {
               handleOpenIssueFlow(null, null);
             }}
             onReturnBook={handleReturnBook}
-            onOpenBookDetails={(bookId) => {
-              const b = books.find(item => item.id === bookId);
-              if (b) setSelectedBookForDetails(b);
-            }}
+            onRenewLoan={handleRenewLoan}
+            onSettleFine={(txId, action) => void handleSettleFine(txId, action)}
+            onOpenBookDetails={handleOpenBookDetailsById}
             onOpenBorrowerDetails={(borrowerId) => setSelectedBorrowerIdForDetails(borrowerId)}
           />
         )}
@@ -1137,10 +1610,7 @@ export default function App() {
               handleOpenIssueFlow(null, b || null);
             }}
             onReturnLoan={handleReturnBook}
-            onOpenBookDetails={(bookId: string) => {
-              const b = books.find(item => item.id === bookId);
-              if (b) setSelectedBookForDetails(b);
-            }}
+            onOpenBookDetails={handleOpenBookDetailsById}
             onBatchImportBorrowers={handleBatchImportBorrowers}
             onReloadData={reloadData}
           />
@@ -1169,10 +1639,7 @@ export default function App() {
             onOpenAddBorrower={() => {
               setIsAddPersonFromFlowOpen(true);
             }}
-            onOpenBookDetails={(bookId) => {
-              const b = books.find(item => item.id === bookId);
-              if (b) setSelectedBookForDetails(b);
-            }}
+            onOpenBookDetails={handleOpenBookDetailsById}
             onQuickLoan={() => {
               setActiveTab('circulation');
             }}
@@ -1214,10 +1681,14 @@ export default function App() {
             onResetToZeroComplete={async () => {
               await resetEntireDatabaseToZero();
               AlmariService.clearAllToZero();
+              resetInstitutionalIdentityToNeutral(true);
               try {
+                localStorage.removeItem('ulm_setup_completed_v1');
+                localStorage.removeItem('ulm_institutional_identity_v1');
+                localStorage.removeItem('ulm_library_repo_path_v1');
                 localStorage.setItem('ulm_factory_reset_empty_v1', 'true');
-                localStorage.setItem('ulm_setup_completed_v1', 'false');
               } catch (_) {}
+              setSettings(LibraryStorage.getSettings());
               setBooks([]);
               setBorrowers([]);
               setTransactions([]);
@@ -1225,7 +1696,15 @@ export default function App() {
               setDbTotalBooksCount(0);
               window.dispatchEvent(
                 new CustomEvent('ulm-library-sync', {
-                  detail: { books: [], members: [], loans: [], almaris: [], bookGroups: [] },
+                  detail: {
+                    books: [],
+                    members: [],
+                    loans: [],
+                    almaris: [],
+                    bookGroups: [],
+                    totalBooksInDb: 0,
+                    reason: 'reset_to_zero',
+                  },
                 })
               );
               window.dispatchEvent(new CustomEvent('ulm-library-data-changed'));
@@ -1237,14 +1716,14 @@ export default function App() {
               notifyGlassToast({
                 type: 'danger',
                 title: 'Workstation Reset to Zero',
-                message: 'All books, members, loans, Almaris & groups purged cleanly.',
+                message: 'All data & branding purged cleanly. Launching 4-step Onboarding Wizard.',
               });
             }}
             onPlayBootAnimation={handleReplaySplash}
             onOpenStorageModal={() => setIsStorageModalOpen(true)}
             onOpenWelcomeModal={() => {
               setIsWelcomeModalOpen(false);
-              setIsStorageSetupResetMode(true);
+              setIsStorageSetupResetMode(false);
               setIsStorageSetupModalOpen(true);
             }}
           />
@@ -1295,6 +1774,11 @@ export default function App() {
           setSelectedBookForDetails(null);
           handleDeleteBookRequest(book);
         }}
+        onLocateInAlmari={(book) => {
+          setSelectedBookForDetails(null);
+          setPendingLocateBookId(book.id || book.barcode);
+          handleTabChange('almaris');
+        }}
       />
 
       {/* Delete Book Confirmation Modal (Single & Bulk) */}
@@ -1318,6 +1802,8 @@ export default function App() {
         isOpen={!!selectedBorrowerIdForDetails}
         onClose={() => setSelectedBorrowerIdForDetails(null)}
         onReturnLoan={handleReturnBook}
+        onRenewLoan={handleRenewLoan}
+        onSettleFine={(txId, action) => void handleSettleFine(txId, action)}
         onOpenBookDetails={(bookId) => {
           const b = books.find(item => item.id === bookId);
           if (b) setSelectedBookForDetails(b);
@@ -1405,19 +1891,25 @@ export default function App() {
         }}
       />
 
-      {/* Single Unified Authoritative Workstation Setup & Post-Reset Initialization Modal */}
+      {/* Single Unified Authoritative 4-Step First-Run & Post-Reset Onboarding Wizard */}
       <WorkstationSetupModal
         isOpen={isStorageSetupModalOpen || isWelcomeModalOpen}
         isResetMode={isStorageSetupResetMode}
+        isFirstRunRequired={
+          isStorageSetupResetMode ||
+          (typeof window !== 'undefined' &&
+            localStorage.getItem('ulm_setup_completed_v1') !== 'true')
+        }
         onClose={() => {
-          markWorkstationSetupCompleted('dismissed');
           setIsStorageSetupModalOpen(false);
+          setIsStorageSetupResetMode(false);
           setIsWelcomeModalOpen(false);
         }}
         onNavigateToCatalog={() => {
           handleTabChange('catalog');
         }}
         onCompleteMessage={(msg) => {
+          setSettings(LibraryStorage.getSettings());
           reloadData();
           void refreshTrueCount();
           notifyGlassToast({
@@ -1428,7 +1920,9 @@ export default function App() {
         }}
         onConfigured={(_path, action) => {
           markWorkstationSetupCompleted(action || 'configured');
+          setSettings(LibraryStorage.getSettings());
           setIsStorageSetupModalOpen(false);
+          setIsStorageSetupResetMode(false);
           setIsWelcomeModalOpen(false);
           reloadData();
           void refreshTrueCount();
@@ -1439,10 +1933,35 @@ export default function App() {
       <BatchLabelPrintModal
         isOpen={isBatchLabelPrintOpen}
         bookIds={batchPrintBookIds.length > 0 ? batchPrintBookIds : undefined}
-        books={books.filter(b => b.is_active)}
+        books={activeBooksForBatchPrint}
         onClose={() => {
           setIsBatchLabelPrintOpen(false);
         }}
+      />
+
+      {/* Admin PIN Gate for Bulk Book Deletion */}
+      <AdminPinModal
+        isOpen={Boolean(pendingBulkDeleteAction)}
+        title="Authorize Bulk Book Deletion"
+        description={
+          pendingBulkDeleteAction
+            ? `Enter your Librarian Admin PIN to permanently process deletion of ${pendingBulkDeleteAction.targetBooks.length.toLocaleString()} selected volumes.`
+            : ''
+        }
+        expectedPinHash={settings.admin_pin_hash || ''}
+        confirmLabel="Authorize & Delete"
+        onVerified={() => {
+          const pending = pendingBulkDeleteAction;
+          setPendingBulkDeleteAction(null);
+          if (pending) {
+            void executeBooksDeletion(
+              pending.targetBooks,
+              pending.permanent,
+              pending.forceCloseActiveLoans
+            );
+          }
+        }}
+        onCancel={() => setPendingBulkDeleteAction(null)}
       />
 
       {/* External Library Data Files Diff Modal */}
@@ -1524,7 +2043,10 @@ export default function App() {
         />
       )}
 
-      {/* Full-Viewport BackgroundGradientAnimation Heavy Task Processing Overlay */}
+      {/* Minimal 65% Frosted Crystal Loading Overlay (> 200ms Anti-Flash LoadingGate) */}
+      <SimpleLoadingOverlay />
+
+      {/* Legacy Heavy Task Processing Overlay (kept for backward compatibility) */}
       <GlobalHeavyTaskOverlay />
 
     </div>

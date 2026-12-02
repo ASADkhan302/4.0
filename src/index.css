@@ -5,6 +5,18 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme inline {
+  --color-destructive-foreground: var(--destructive-foreground);
+}
+
+:root {
+  --destructive-foreground: var(--color-red-700);
+}
+
+.dark {
+  --destructive-foreground: var(--color-red-400);
+}
+
 @layer base {
   :root {
     color-scheme: dark;
@@ -279,8 +291,8 @@ small {
   line-height: 1.4;
 }
 
-/* Enforce no text below 12px across legacy Tailwind utility classes (excluding CR80 cards and KPI micro-labels) */
-:is(.text-\[7px\], .text-\[8px\], .text-\[8\.5px\], .text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\], .text-\[11px\], .text-\[11\.5px\]):not(.cr80-card *):not(.ulm-kpi-label) {
+/* Enforce no text below 12px across legacy Tailwind utility classes (excluding CR80 cards, KPI micro-labels, and FlipClock badges) */
+:is(.text-\[7px\], .text-\[8px\], .text-\[8\.5px\], .text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\], .text-\[11px\], .text-\[11\.5px\]):not(.cr80-card *):not(.ulm-kpi-label):not(.ulm-flip-clock *) {
   font-size: 12px !important;
 }
 
@@ -297,7 +309,14 @@ label {
   line-height: 1.4;
 }
 
-:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not(.ulm-scanner-bare-input):not(.ulm-inline-input):not(.ulm-compact-control), select:not(.ulm-inline-select):not(.w-auto):not(.ulm-compact-control), textarea) {
+label.ulm-inline-pill-label {
+  display: inline-flex !important;
+  align-items: center !important;
+  margin-bottom: 0 !important;
+  line-height: 1 !important;
+}
+
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input):not(.ulm-inline-input):not(.ulm-compact-control), select:not(.ulm-inline-select):not(.w-auto):not(.ulm-compact-control), textarea) {
   width: 100%;
   height: 40px;
   background-color: var(--control-bg) !important;
@@ -343,11 +362,11 @@ select.w-auto {
   line-height: 1.5;
 }
 
-:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not(.ulm-scanner-bare-input), select, textarea):hover {
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input), select, textarea):hover {
   border-color: var(--border-hover) !important;
 }
 
-:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not(.ulm-scanner-bare-input), select, textarea):focus {
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input), select, textarea):focus {
   border-color: var(--accent) !important;
   box-shadow: var(--focus-ring) !important;
   outline: none !important;
@@ -384,8 +403,8 @@ select.w-auto {
    - Icon buttons: gentle scale to 1.08 on hover.
    ========================================================================== */
 
-button,
-[role="button"] {
+button:not([data-slot="button"]):not([role="switch"]),
+[role="button"]:not([data-slot="button"]) {
   font-family: var(--font-sans);
   border-radius: 8px;
   transition: transform 80ms var(--ease-out),
@@ -398,14 +417,14 @@ button,
   overflow: hidden;
 }
 
-button:active:not(:disabled),
+button:active:not(:disabled):not([role="switch"]),
 [role="button"]:active:not([aria-disabled="true"]) {
   transform: scale(0.97) !important;
   transition-duration: 80ms;
 }
 
-button:disabled,
-[role="button"][aria-disabled="true"],
+button:disabled:not([data-slot="button"]),
+[role="button"][aria-disabled="true"]:not([data-slot="button"]),
 input:disabled,
 select:disabled,
 textarea:disabled {
@@ -432,7 +451,7 @@ button:not(.absolute):not(.fixed),
   position: relative;
 }
 
-button,
+button:not([role="switch"]):not([role="checkbox"]),
 [role="button"],
 .btn {
   isolation: isolate !important;
@@ -441,6 +460,29 @@ button,
   min-height: 32px;
   min-width: 0;
   white-space: nowrap;
+}
+
+/* Pill toggle switches: preserve sleek rounded-full track geometry & smooth thumb motion */
+button[role="switch"] {
+  border-radius: 9999px !important;
+  min-height: 0 !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  user-select: none;
+  touch-action: manipulation;
+}
+button[role="switch"]:active:not(:disabled) {
+  transform: none !important;
+}
+
+/* Square table/card checkboxes: preserve crisp 1:1 square geometry without 32px vertical stretch */
+button[role="checkbox"] {
+  min-height: 0 !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  user-select: none;
+  touch-action: manipulation;
 }
 
 /* Ensure all text labels and icons are strictly ABOVE decorative elements */
@@ -461,9 +503,9 @@ button::after {
   pointer-events: none !important;
 }
 
-/* Size Variants */
+/* Size Variants (excluding Cnippet buttons) */
 .btn-sm,
-button.h-8:not(.w-8):not(.p-0) {
+button.h-8:not(.w-8):not(.p-0):not([data-slot="button"]) {
   height: 32px !important;
   min-height: 32px !important;
   padding: 0 12px;
@@ -472,7 +514,7 @@ button.h-8:not(.w-8):not(.p-0) {
 }
 
 .btn-md,
-button.h-9:not(.w-9):not(.p-0) {
+button.h-9:not(.w-9):not(.p-0):not([data-slot="button"]) {
   height: 36px !important;
   min-height: 36px !important;
   padding: 0 14px;
@@ -481,8 +523,8 @@ button.h-9:not(.w-9):not(.p-0) {
 }
 
 .btn-lg,
-button.h-10:not(.w-10):not(.p-0),
-button.h-11:not(.w-11):not(.p-0) {
+button.h-10:not(.w-10):not(.p-0):not([data-slot="button"]),
+button.h-11:not(.w-11):not(.p-0):not([data-slot="button"]) {
   height: 40px !important;
   min-height: 40px !important;
   padding: 0 16px;
@@ -493,8 +535,8 @@ button.h-11:not(.w-11):not(.p-0) {
 /* 1. Primary Button: Gold #BC881B, text #1A1A1A (8.5:1 contrast) */
 .btn-primary,
 .btn-gold,
-button.bg-amber-500,
-button[type="submit"]:not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline) {
+button.bg-amber-500:not([data-slot="button"]),
+button[type="submit"]:not([data-slot="button"]):not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline) {
   background-color: var(--gold) !important;
   color: var(--text-on-gold) !important;
   font-weight: 700 !important;
@@ -511,8 +553,8 @@ button[type="submit"]:not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.
 
 .btn-primary:hover:not(:disabled):not(:active),
 .btn-gold:hover:not(:disabled):not(:active),
-button.bg-amber-500:hover:not(:disabled):not(:active),
-button[type="submit"]:not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline):hover:not(:disabled):not(:active) {
+button.bg-amber-500:not([data-slot="button"]):hover:not(:disabled):not(:active),
+button[type="submit"]:not([data-slot="button"]):not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline):hover:not(:disabled):not(:active) {
   background-color: var(--gold-hover) !important;
   color: var(--text-on-gold) !important;
   transform: translateY(-1px);
@@ -521,8 +563,8 @@ button[type="submit"]:not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.
 
 .btn-primary:active:not(:disabled),
 .btn-gold:active:not(:disabled),
-button.bg-amber-500:active:not(:disabled),
-button[type="submit"]:not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline):active:not(:disabled) {
+button.bg-amber-500:not([data-slot="button"]):active:not(:disabled),
+button[type="submit"]:not([data-slot="button"]):not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline):active:not(:disabled) {
   background-color: var(--gold-pressed) !important;
   color: var(--text-on-gold) !important;
   transform: scale(0.98);
@@ -530,8 +572,8 @@ button[type="submit"]:not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.
 
 .btn-primary:disabled,
 .btn-gold:disabled,
-button.bg-amber-500:disabled,
-button[type="submit"]:not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline):disabled {
+button.bg-amber-500:not([data-slot="button"]):disabled,
+button[type="submit"]:not([data-slot="button"]):not(.btn-secondary):not(.btn-danger):not(.btn-ghost):not(.btn-dark):not(.btn-outline):disabled {
   background-color: #382C10 !important;
   color: #8F7635 !important;
   border-color: transparent !important;
@@ -839,7 +881,7 @@ input[type="time"]::-webkit-calendar-picker-indicator {
 
 .modal-backdrop,
 .ulm-modal-backdrop,
-.fixed.inset-0.z-50:has([class*="max-w-"]) {
+.fixed.inset-0.z-50:not(.ulm-glass-backdrop):has([class*="max-w-"]) {
   background-color: rgba(2, 6, 23, 0.60) !important;
   backdrop-filter: blur(8px) saturate(150%) !important;
   -webkit-backdrop-filter: blur(8px) saturate(150%) !important;
@@ -852,7 +894,7 @@ html.light-theme .modal-backdrop,
 html.light-theme .ulm-modal-backdrop,
 body.light-mode .modal-backdrop,
 body.light-mode .ulm-modal-backdrop,
-html.light-theme .fixed.inset-0:has([class*="max-w-"]) {
+html.light-theme .fixed.inset-0:not(.ulm-glass-backdrop):has([class*="max-w-"]) {
   background: rgba(15, 23, 42, 0.16) !important;
   background-image: none !important;
   backdrop-filter: blur(8px) saturate(150%) !important;
@@ -861,7 +903,7 @@ html.light-theme .fixed.inset-0:has([class*="max-w-"]) {
 }
 
 .modal-dialog,
-.fixed.inset-0.z-50 > div[class*="max-w-"]:not(.ulm-preserve-glass) {
+.fixed.inset-0.z-50 > div[class*="max-w-"]:not(.ulm-preserve-glass):not(.ulm-glass-modal-65) {
   border-radius: 16px;
   border: 1px solid var(--border-subtle);
   background-color: var(--ulm-card-bg, #150E22);
@@ -871,9 +913,9 @@ html.light-theme .fixed.inset-0:has([class*="max-w-"]) {
   animation: modalDialogScaleIn 150ms var(--ease-out) forwards;
 }
 
-/* Gold hairline on top of modals */
+/* Gold hairline on top of legacy modals (excluded on 65% Frosted Crystal modals) */
 .modal-dialog::before,
-.fixed.inset-0.z-50 > div[class*="max-w-"]::before {
+.fixed.inset-0.z-50 > div[class*="max-w-"]:not(.ulm-glass-modal-65)::before {
   content: '';
   position: absolute;
   top: 0;
@@ -1036,6 +1078,16 @@ table td {
   border-left: none !important;
   border-right: none !important;
   padding: 0 16px !important;
+}
+
+table th.ulm-checkbox-col,
+table td.ulm-checkbox-col {
+  width: 48px !important;
+  min-width: 48px !important;
+  max-width: 48px !important;
+  padding: 0 12px !important;
+  text-align: center !important;
+  vertical-align: middle !important;
 }
 
 /* Staggered entrance for the first 10 rows (20ms each) */
@@ -2079,15 +2131,15 @@ html.light-theme body {
 }
 
 /* 1A. Convert ALL hardcoded dark backgrounds to crisp White Glass in Light Mode —
-       EXCEPT intentional dark previews marked .ulm-preserve-dark, .ulm-preserve-glass, .ulm-dark-plaque and official .cr80-card */
-html.light-theme [class*="bg-[#0"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-[#1"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-[#2"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-slate-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-zinc-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-neutral-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-gray-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-black/"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *) {
+       EXCEPT intentional dark previews, Cnippet buttons, and 65% Frosted Crystal modals */
+html.light-theme [class*="bg-[#0"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-[#1"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-[#2"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-slate-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-zinc-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-neutral-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-gray-9"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-black/"]:not(.fixed.inset-0):not(.modal-backdrop):not(.ulm-modal-backdrop):not(.ulm-glass-backdrop):not(.ulm-glass-modal-65):not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *) {
   background-color: var(--ulm-card-bg) !important;
   background-image: linear-gradient(135deg, rgba(255,255,255,0.96) 0%, rgba(248,250,252,0.88) 100%) !important;
   border-color: var(--ulm-border-subtle) !important;
@@ -2096,42 +2148,42 @@ html.light-theme [class*="bg-black/"]:not(.fixed.inset-0):not(.modal-backdrop):n
 }
 
 /* Inner panels, Shelf Rack Inspector boxes, and table headers in Light Mode */
-html.light-theme [class*="bg-slate-8"]:not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
-html.light-theme [class*="bg-zinc-8"]:not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *) {
+html.light-theme [class*="bg-slate-8"]:not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *),
+html.light-theme [class*="bg-zinc-8"]:not([data-slot="button"]):not(.ulm-preserve-dark):not(.ulm-preserve-dark *):not(.ulm-preserve-glass):not(.ulm-preserve-glass *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card):not(.cr80-card *) {
   background-color: #F1F5F9 !important;
   border-color: rgba(15, 23, 42, 0.14) !important;
   color: #0F172A !important;
 }
 
 /* 1B. Fix ALL white/light text classes on White Glass surfaces */
-html.light-theme .text-white:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *):not([class*="bg-purple-"]):not([class*="bg-[#541A72]"]):not([class*="bg-emerald-6"]):not([class*="bg-emerald-7"]):not([class*="bg-rose-6"]):not([class*="bg-amber-6"]):not([class*="from-[#B8731B]"]):not([class*="from-[#541A72]"]):not([class*="from-[#1C0F2B]"]):not([class*="from-[#2D124D]"]),
-html.light-theme .text-slate-50:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-slate-100:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-slate-200:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-zinc-100:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-zinc-200:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *) {
+html.light-theme .text-white:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *):not([class*="bg-[#4c1d95]"]):not([class*="bg-[#5b21b6]"]):not([class*="bg-violet-"]):not([class*="bg-purple-"]):not([class*="bg-[#541A72]"]):not([class*="bg-emerald-6"]):not([class*="bg-emerald-7"]):not([class*="bg-rose-6"]):not([class*="bg-amber-6"]):not([class*="from-[#B8731B]"]):not([class*="from-[#541A72]"]):not([class*="from-[#1C0F2B]"]):not([class*="from-[#2D124D]"]),
+html.light-theme .text-slate-50:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-slate-100:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-slate-200:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-zinc-100:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-zinc-200:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *) {
   color: #0F172A !important;
 }
 
-html.light-theme .text-slate-300:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-zinc-300:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *) {
+html.light-theme .text-slate-300:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-zinc-300:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *) {
   color: #1E293B !important;
 }
 
-html.light-theme .text-slate-400:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-slate-500:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-zinc-400:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
-html.light-theme .text-zinc-500:not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *) {
+html.light-theme .text-slate-400:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-slate-500:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-zinc-400:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *),
+html.light-theme .text-zinc-500:not([data-slot="button"]):not([data-slot="button"] *):not(.ulm-preserve-dark *):not(.ulm-dark-plaque):not(.ulm-dark-plaque *):not(.cr80-card *) {
   color: #475569 !important;
 }
 
 /* 1C. Form Inputs, Selects & Textareas in Light Mode */
-html.light-theme input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not(.ulm-scanner-bare-input),
+html.light-theme input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input),
 html.light-theme select,
 html.light-theme textarea {
-  background-color: rgba(255, 255, 255, 0.85) !important;
+  background-color: rgba(255, 255, 255, 0.88) !important;
   color: #0F172A !important;
-  border: 1.5px solid #CBD5E1 !important;
+  border: 1px solid rgba(203, 213, 225, 0.9) !important;
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04) !important;
 }
 
@@ -2383,8 +2435,481 @@ html.light-theme .ulm-preserve-dark .ulm-cover-gold {
     clip-path: none !important;
     filter: none !important;
   }
+  .ulm-laser-carrier,
+  .ulm-laser-core {
+    animation: none !important;
+    opacity: 0 !important;
+  }
   .ulm-card-hover:hover,
   .ulm-btn-tactile:active {
     transform: none !important;
+  }
+}
+
+/* ============================================================================
+   UNIFIED 65% FROSTED CRYSTAL MODAL SURFACE & CALIBRATED FORM CONTROLS
+   (White Mode & Dark Mode)
+   ============================================================================ */
+.ulm-glass-modal-65 {
+  background: rgba(255, 255, 255, 0.65) !important;
+  background-image: none !important;
+  backdrop-filter: blur(28px) saturate(150%) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(150%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.82) !important;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
+  color: #0f172a;
+}
+
+.dark .ulm-glass-modal-65 {
+  background: rgba(22, 16, 44, 0.65) !important;
+  background-image: none !important;
+  backdrop-filter: blur(28px) saturate(150%) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(150%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.16) !important;
+  color: #f8fafc;
+}
+
+input[type="search"]::-webkit-search-decoration,
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-results-button,
+input[type="search"]::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+/* Calibrated high-contrast form inputs over 65% Frosted Crystal glass */
+.ulm-glass-modal-65 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input),
+.ulm-glass-modal-65 select,
+.ulm-glass-modal-65 textarea {
+  border-radius: 0.75rem !important;
+  font-size: 13px !important;
+  background-color: rgba(255, 255, 255, 0.88) !important;
+  border: 1px solid rgba(203, 213, 225, 0.9) !important;
+  color: #0f172a !important;
+}
+
+.ulm-glass-modal-65 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input):focus,
+.ulm-glass-modal-65 select:focus,
+.ulm-glass-modal-65 textarea:focus {
+  border-color: #7c3aed !important;
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.15) !important;
+}
+
+.dark .ulm-glass-modal-65 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input),
+.dark .ulm-glass-modal-65 select,
+.dark .ulm-glass-modal-65 textarea {
+  background-color: rgba(11, 7, 27, 0.8) !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  color: #ffffff !important;
+}
+
+.dark .ulm-glass-modal-65 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(.ulm-scanner-bare-input):focus,
+.dark .ulm-glass-modal-65 select:focus,
+.dark .ulm-glass-modal-65 textarea:focus {
+  border-color: rgba(251, 191, 36, 0.8) !important;
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.15) !important;
+}
+
+/* Preserve Cnippet tactile button focus rings without legacy overrides */
+[data-slot="button"]:focus-visible {
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.5) !important;
+}
+.dark [data-slot="button"]:focus-visible {
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.5) !important;
+}
+
+.ulm-glass-modal-65 label {
+  color: #334155 !important;
+}
+.dark .ulm-glass-modal-65 label {
+  color: #e2e8f0 !important;
+}
+
+/* Protect solid Primary & Destructive buttons from Light/White Mode dark-text overrides */
+html:not(.dark) [data-slot="button"][data-variant="default"],
+html:not(.dark) [data-slot="button"][data-variant="default"] *,
+html:not(.dark) [data-slot="button"][data-variant="destructive"],
+html:not(.dark) [data-slot="button"][data-variant="destructive"] *,
+html:not(.dark) button[class*="bg-[#4c1d95]"]:not([class*="bg-[#4c1d95]/"]),
+html:not(.dark) button[class*="bg-[#4c1d95]"]:not([class*="bg-[#4c1d95]/"]) *,
+html:not(.dark) button[class*="bg-violet-600"]:not([class*="bg-violet-600/"]),
+html:not(.dark) button[class*="bg-violet-600"]:not([class*="bg-violet-600/"]) *,
+html:not(.dark) button[class*="bg-violet-700"]:not([class*="bg-violet-700/"]),
+html:not(.dark) button[class*="bg-violet-700"]:not([class*="bg-violet-700/"]) *,
+html:not(.dark) button[class*="bg-purple-600"]:not([class*="bg-purple-600/"]),
+html:not(.dark) button[class*="bg-purple-600"]:not([class*="bg-purple-600/"]) *,
+html:not(.dark) button[class*="bg-purple-700"]:not([class*="bg-purple-700/"]),
+html:not(.dark) button[class*="bg-purple-700"]:not([class*="bg-purple-700/"]) *,
+html:not(.dark) button[class*="bg-rose-600"]:not([class*="bg-rose-600/"]),
+html:not(.dark) button[class*="bg-rose-600"]:not([class*="bg-rose-600/"]) * {
+  color: #ffffff !important;
+}
+
+html:not(.dark) [data-slot="button"][data-variant="default"] svg,
+html:not(.dark) [data-slot="button"][data-variant="destructive"] svg {
+  color: #ffffff !important;
+  stroke: currentColor !important;
+}
+
+/* ============================================================================
+   SUBTLE OPTICAL LASER SCANNER OVERLAY (Barcode Scanner View Active Sessions)
+   ============================================================================ */
+@keyframes ulmLaserScannerSweep {
+  0% {
+    transform: translate3d(0, 2%, 0);
+    opacity: 0;
+  }
+  8% {
+    opacity: 1;
+  }
+  46% {
+    opacity: 1;
+  }
+  50% {
+    transform: translate3d(0, 96%, 0);
+    opacity: 0.85;
+  }
+  54% {
+    opacity: 1;
+  }
+  92% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(0, 2%, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes ulmLaserBeamBreath {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.ulm-laser-stage {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  z-index: 20;
+  transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ulm-laser-carrier {
+  position: absolute;
+  inset: 0;
+  will-change: transform, opacity;
+  animation: ulmLaserScannerSweep 5.4s cubic-bezier(0.42, 0, 0.58, 1) infinite;
+  animation-play-state: paused;
+}
+
+.ulm-laser-stage[data-scanning="true"] .ulm-laser-carrier {
+  animation-play-state: running;
+}
+
+.ulm-laser-stage[data-burst="true"] .ulm-laser-carrier {
+  animation-duration: 2.2s;
+}
+
+.ulm-laser-halo {
+  position: absolute;
+  top: -24px;
+  left: 0;
+  right: 0;
+  height: 50px;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(225, 29, 72, 0.05) 35%,
+    rgba(225, 29, 72, 0.11) 50%,
+    rgba(124, 58, 237, 0.045) 68%,
+    transparent 100%
+  );
+}
+
+.dark .ulm-laser-halo {
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(244, 63, 94, 0.06) 35%,
+    rgba(251, 113, 133, 0.14) 50%,
+    rgba(255, 209, 71, 0.06) 68%,
+    transparent 100%
+  );
+}
+
+.ulm-laser-core {
+  position: absolute;
+  top: 0;
+  left: 2%;
+  right: 2%;
+  height: 1.5px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(225, 29, 72, 0.35) 14%,
+    rgba(225, 29, 72, 0.72) 50%,
+    rgba(225, 29, 72, 0.35) 86%,
+    transparent 100%
+  );
+  box-shadow:
+    0 0 8px rgba(225, 29, 72, 0.32),
+    0 0 18px rgba(124, 58, 237, 0.14);
+  animation: ulmLaserBeamBreath 1.8s ease-in-out infinite;
+}
+
+.dark .ulm-laser-core {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(251, 113, 133, 0.42) 14%,
+    rgba(255, 228, 230, 0.88) 50%,
+    rgba(251, 113, 133, 0.42) 86%,
+    transparent 100%
+  );
+  box-shadow:
+    0 0 10px rgba(244, 63, 94, 0.55),
+    0 0 22px rgba(255, 209, 71, 0.22);
+}
+
+.ulm-laser-stage[data-burst="true"] .ulm-laser-core {
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(16, 185, 129, 0.5) 14%,
+    rgba(167, 243, 208, 0.95) 50%,
+    rgba(16, 185, 129, 0.5) 86%,
+    transparent 100%
+  );
+  box-shadow:
+    0 0 12px rgba(16, 185, 129, 0.55),
+    0 0 24px rgba(16, 185, 129, 0.28);
+}
+
+.ulm-laser-stage[data-burst="true"] .ulm-laser-halo {
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(16, 185, 129, 0.06) 35%,
+    rgba(16, 185, 129, 0.14) 50%,
+    rgba(16, 185, 129, 0.05) 68%,
+    transparent 100%
+  );
+}
+
+/* ==========================================================================
+   UNIVERSAL ALL-FORMAT IMPORT LOADING OVERLAY — SHIMMER & RING PULSE
+   ========================================================================== */
+@keyframes ulmImportShimmerSweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(240%);
+  }
+}
+
+@keyframes ulmImportRingPulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  75% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+.ulm-import-ring-pulse {
+  animation: ulmImportRingPulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  pointer-events: none;
+}
+
+.ulm-import-shimmer-bar {
+  overflow: hidden;
+}
+
+.ulm-import-shimmer-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.38) 50%,
+    transparent 100%
+  );
+  animation: ulmImportShimmerSweep 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ulm-import-ring-pulse,
+  .ulm-import-shimmer-bar::after {
+    animation: none !important;
+  }
+}
+
+/* ==========================================================================
+   ANIMATED GRADIENT OPERATION OVERLAY — AMBIENT GPU ORB KEYFRAMES
+   ========================================================================== */
+@keyframes moveHorizontal {
+  0% { transform: translateX(-45%) translateY(-10%); }
+  50% { transform: translateX(45%) translateY(10%); }
+  100% { transform: translateX(-45%) translateY(-10%); }
+}
+@keyframes moveInCircle {
+  0% { transform: rotate(0deg); }
+  50% { transform: rotate(180deg); }
+  100% { transform: rotate(360deg); }
+}
+@keyframes moveVertical {
+  0% { transform: translateY(-45%); }
+  50% { transform: translateY(45%); }
+  100% { transform: translateY(-45%); }
+}
+
+.animate-first { animation: moveVertical 26s ease infinite; }
+.animate-second { animation: moveInCircle 18s reverse infinite; }
+.animate-third { animation: moveInCircle 34s linear infinite; }
+.animate-fourth { animation: moveHorizontal 32s ease infinite; }
+.animate-fifth { animation: moveInCircle 20s ease infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-first,
+  .animate-second,
+  .animate-third,
+  .animate-fourth,
+  .animate-fifth {
+    animation: none !important;
+  }
+}
+
+/* ==========================================================================
+   FIRST-RUN WELCOME GATE — EXECUTIVE ENTRANCE & CHOICE CARD MICRO-ANIMATIONS
+   ========================================================================== */
+@keyframes ulmFadeUpSpring {
+  0% { opacity: 0; transform: translateY(16px) scale(0.98); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes ulmGentleFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+@keyframes ulmSheenSweep {
+  0% { transform: translateX(-140%) skewX(-22deg); opacity: 0; }
+  25% { opacity: 1; }
+  100% { transform: translateX(260%) skewX(-22deg); opacity: 0; }
+}
+
+.ulm-anim-enter {
+  animation: ulmFadeUpSpring 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ulm-welcome-crest-float {
+  animation: ulmGentleFloat 4.2s ease-in-out infinite;
+}
+
+.ulm-welcome-choice-card {
+  position: relative;
+  overflow: hidden;
+  white-space: normal !important;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 0.25s ease,
+              box-shadow 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              background 0.25s ease;
+  will-change: transform;
+}
+.ulm-welcome-choice-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(280px circle at var(--mx, 50%) var(--my, 50%), rgba(124, 58, 237, 0.15), transparent 68%);
+  opacity: 0;
+  transition: opacity 0.28s ease;
+  pointer-events: none;
+}
+html.dark .ulm-welcome-choice-card::before {
+  background: radial-gradient(280px circle at var(--mx, 50%) var(--my, 50%), rgba(251, 191, 36, 0.18), transparent 68%);
+}
+.ulm-welcome-choice-card::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 45%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.18), transparent);
+  transform: translateX(-160%) skewX(-22deg);
+  opacity: 0;
+  pointer-events: none;
+}
+.ulm-welcome-choice-card:hover {
+  transform: translateY(-4px);
+}
+.ulm-welcome-choice-card:hover::before {
+  opacity: 1;
+}
+.ulm-welcome-choice-card:hover::after {
+  animation: ulmSheenSweep 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.ulm-welcome-choice-card:active {
+  transform: translateY(-1px) scale(0.985);
+  transition-duration: 0.1s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ulm-anim-enter,
+  .ulm-welcome-crest-float,
+  .ulm-welcome-choice-card::after {
+    animation: none !important;
+  }
+  .ulm-welcome-choice-card {
+    transition: none !important;
+  }
+}
+
+/* ==========================================================================
+   EXECUTIVE 3D FLIP CLOCK WIDGET — MECHANICAL SPLIT-FLAP KEYFRAMES
+   ========================================================================== */
+@keyframes flip-top-anim {
+  0% { transform: rotateX(0deg); z-index: 30; }
+  50%, 100% { transform: rotateX(-90deg); z-index: 10; }
+}
+@keyframes flip-bottom-anim {
+  0%, 50% { transform: rotateX(90deg); z-index: 10; }
+  100% { transform: rotateX(0deg); z-index: 30; }
+}
+.animate-flip-top {
+  animation: flip-top-anim 0.55s ease-in forwards;
+}
+.animate-flip-bottom {
+  animation: flip-bottom-anim 0.55s ease-out forwards;
+}
+.flip-perspective {
+  perspective: 900px;
+}
+.flip-backface-hidden {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-flip-top,
+  .animate-flip-bottom {
+    animation: none !important;
   }
 }

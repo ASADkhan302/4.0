@@ -20,6 +20,59 @@ export interface DesktopFolderResult {
   error?: string;
 }
 
+export interface DesktopDbPageCursor {
+  offset?: number;
+  limit?: number;
+  page?: number;
+  lastKey?: string | number | null;
+}
+
+export interface DesktopDbPageResult<T = Record<string, unknown>> {
+  rows: T[];
+  total: number;
+  nextCursor: number | null;
+  hasMore: boolean;
+}
+
+export interface DesktopDbStatsCounters {
+  totalBooks: number;
+  distinctTitles?: number;
+  totalVolumes?: number;
+  availableBooks: number;
+  issuedBooks: number;
+  totalBorrowers: number;
+  activeLoans: number;
+  overdueLoans: number;
+  byGroup: Record<string, number>;
+  byDiscipline: Record<string, number>;
+  byLanguage: Record<string, number>;
+  byMonth: Record<string, number>;
+  updatedAt?: string;
+}
+
+export interface DesktopSqlDbAPI {
+  queryPage: <T = Record<string, unknown>>(
+    table: string,
+    filters?: Record<string, unknown>,
+    cursor?: DesktopDbPageCursor
+  ) => Promise<DesktopDbPageResult<T>>;
+  getByIndex: <T = Record<string, unknown>>(
+    table: string,
+    indexName: string,
+    value: string | number
+  ) => Promise<T | null>;
+  upsertBatch: (
+    table: string,
+    records: Array<Record<string, unknown>>
+  ) => Promise<{ inserted: number; updated: number }>;
+  deleteByIds: (
+    table: string,
+    ids: string[]
+  ) => Promise<{ deleted: number }>;
+  getStats: () => Promise<DesktopDbStatsCounters>;
+  wipeAll: () => Promise<{ ok: boolean }>;
+}
+
 export interface DesktopBridgeAPI {
   isDesktop: true;
   platform: 'win32' | 'darwin' | 'linux';
@@ -39,6 +92,9 @@ export interface DesktopBridgeAPI {
   saveBinaryFile: (defaultName: string, base64Data: string) => Promise<boolean>;
   printCurrentView: () => Promise<void>;
   windowControl?: (action: DesktopWindowControlAction) => void;
+
+  // Native Disk SQLite (WAL + FTS5) Bridge for Windows .exe (Library.ulmlib)
+  db?: DesktopSqlDbAPI;
 
   // Optional legacy desktop bridge compatibility hooks
   selectLibraryFolder?: () => Promise<string | DesktopFolderResult | null>;
@@ -61,3 +117,4 @@ declare global {
 }
 
 export {};
+
